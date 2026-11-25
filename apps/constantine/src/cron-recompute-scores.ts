@@ -21,6 +21,8 @@ const BATCH_SIZE = 100;
 const HISTORY_RETENTION_DAYS = 90;
 const HOT_THRESHOLD = 60;
 const HALF_LIFE_DAYS = 7;
+/** Gönderimden sonraki bu kadar saniye içindeki açılma = güvenlik tarayıcısı / önizleme (insan değil). */
+export const MAKINE_ACILMA_SN = 120;
 
 const SEGMENT_WEIGHTS: Record<string, number> = {
   '5star_chain': 30,
@@ -148,6 +150,10 @@ export async function runRecomputeScores(): Promise<RecomputeScoresResult> {
         INNER JOIN email_threads t ON t.id = m.thread_id
         WHERE t.lead_id = ${lead.id}
           AND ev.occurred_at >= ${since30dIso}
+          -- 24 Kas 2026 (Mert): gönderimden sonraki ilk 2 dk'daki açılmalar makine (tarayıcı/önizleme),
+          -- skoru şişirip lead'i yanlışlıkla "sıcak" yapıyordu — sayılmaz.
+          AND NOT (ev.event_type = 'opened'
+                   AND ev.occurred_at <= COALESCE(m.sent_at, m.created_at) + make_interval(secs => ${MAKINE_ACILMA_SN}))
       `;
 
       const counts: EventCounts = { delivered: 0, opened: 0, clicked: 0, replied: 0, bounced: 0 };

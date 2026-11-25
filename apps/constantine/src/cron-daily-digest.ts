@@ -6,7 +6,7 @@
  * 2. Eligible recipients (super_admin/partner + email + active + opt-in)
  * 3. Per recipient ortak data fetch:
  *    a. Bugün planlı aktiviteler (activity_events.metadata.due_at TR 00:00-23:59)
- *    b. Son 24 saatte sıcaklanmış lead'ler (score >= 60 + score_computed_at > now-24h)
+ *    b. Son 24 saatte sıcaklanmış lead'ler (score >= 60, 24 saat önceki skor < 60, opted_out/cold değil)
  *    c. Çürüyen deal'lar (rotting eşiğini aşmış, won/lost değil)
  *    d. Stale lead'ler (last_contacted_at > 30 gün önce)
  * 4. composeDigestPayload → HTML + text + subject
@@ -141,6 +141,7 @@ async function fetchPlannedToday(bounds: TrDayBounds): Promise<DigestPlannedActi
 
 async function fetchHotLeads(now: Date): Promise<DigestHotLead[]> {
   const since24hIso = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+  const since60hIso = new Date(now.getTime() - 60 * 60 * 60 * 1000).toISOString();
   const rows = await sql<Array<{
     id: string;
     company_name: string;
@@ -148,11 +149,23 @@ async function fetchHotLeads(now: Date): Promise<DigestHotLead[]> {
     segment: string | null;
     score_computed_at: string | null;
   }>>`
-    SELECT id, company_name, score, segment, score_computed_at
-    FROM leads
-    WHERE score >= 60
-      AND score_computed_at > ${since24hIso}
-    ORDER BY score DESC
+    SELECT l.id, l.company_name, l.score, l.segment, l.score_computed_at
+    FROM leads l
+    WHERE l.score >= 60
+      -- 24 Kas 2026 (Mert): "yeni sıcak" = son 24 saatte 60'ı GEÇEN. Eskiden score_computed_at'e
+      -- bakılıyordu; günlük yeniden hesap onu her gün tazelediği için 60 üstü herkes her gün "yeni" görünüyordu.
+      -- 24 saat önce zaten sıcak mıydı: eşikten önceki 36 saatte (cron her lead'i ≤24 saatte bir
+      -- hesaplar, en az bir snapshot düşer) 60+ snapshot varsa "yeni" değil. MAX/EXISTS mantığı
+      -- lead birleştirmede taşınan başka lead'in snapshot'larına karşı da sağlam.
+      AND NOT EXISTS (
+            SELECT 1 FROM lead_scores ls
+            WHERE ls.lead_id = l.id AND ls.total >= 60
+              AND ls.computed_at <= ${since24hIso}
+              AND ls.computed_at > ${since60hIso})
+      -- Opt-out ve "hayır" diyenler (cevap sınıfı cold → temperature cold) sıcak değildir.
+      AND l.status IS DISTINCT FROM 'opted_out'
+      AND l.temperature IS DISTINCT FROM 'cold'
+    ORDER BY l.score DESC
     LIMIT 20
   `;
   return rows.map((l) => ({
