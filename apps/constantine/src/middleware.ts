@@ -104,6 +104,13 @@ export function checkTableAccess(table: string, op: 'read' | 'write', auth?: Aut
     if (op === 'read' && ANON_READ_TABLES.has(table)) return { ok: true };
     return { ok: false, reason: 'Auth gerek' };
   }
+  // Silinen kayıt arşivi (0016/0017): REST'e yazmaya kapalı (yalnız DB tetikleyicisi yazar),
+  // okuma yalnız yönetici — silinmiş müşteri/finans satırlarının tamamını taşır.
+  if (table === 'deleted_records') {
+    if (op === 'write') return { ok: false, reason: 'Arşiv REST ile değiştirilemez' };
+    if (auth.role !== 'super_admin') return { ok: false, reason: 'Arşivi yalnız yönetici görebilir' };
+    return { ok: true };
+  }
   if (SERVICE_ROLE_ALL && auth.role === 'service_role') return { ok: true };
   // İlk geçiş: authenticated her şeyi yapabilir. Sonra daraltacağız.
   return { ok: true };

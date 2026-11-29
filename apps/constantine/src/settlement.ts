@@ -20,7 +20,7 @@
  *   "Kalan bizim pay" = our_share_try − (kapora cebimize girdiyse) deposit_try×ratio
  */
 import type { Context } from 'hono';
-import { sql } from './db.js';
+import { sql, withRequestContext } from './db.js';
 import { requireAuth } from './middleware.js';
 
 const CONSTANTINE_BOAT_ID = '222a10f8-6d66-41ec-9162-198d26d84cde';
@@ -437,7 +437,9 @@ export async function handleSettlementTransferDelete(c: Context) {
     if (!/^[0-9a-f-]{36}$/i.test(id)) {
       return c.json({ error: 'id geçersiz' }, 400);
     }
-    const result = await sql`DELETE FROM partner_transactions WHERE id = ${id} RETURNING id`;
+    // İstek bağlamıyla sil: arşiv tetikleyicisi (0016) silen kişiyi auth.uid()'den yazar.
+    const result = await withRequestContext({ userId: access.userId, role: requireAuth(c)?.role }, (tx) =>
+      tx`DELETE FROM partner_transactions WHERE id = ${id} RETURNING id`);
     if (!result.length) return c.json({ error: 'not found' }, 404);
     return c.json({ ok: true, deleted_id: id });
   } catch (e: any) {
