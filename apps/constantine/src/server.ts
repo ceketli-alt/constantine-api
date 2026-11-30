@@ -13,6 +13,7 @@ import './load-env.js'; // ← MUST BE FIRST: .env'i tüm diğer import'lardan �
 import { Server as HttpServer } from 'node:http'; // kapanışta soket drenajı için (bkz. shutdown)
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
 import { secureHeaders } from 'hono/secure-headers';
@@ -64,6 +65,7 @@ import {
   beginAttempt, recordInvalidInput, recordSuccess, unlockAccount, clientIp,
   isValidLoginInput, normEmail, LOGIN_FAILED_MESSAGE, LOGIN_LOCKED_MESSAGE,
 } from './login-guard.js';
+import { parseRpcAllowlist, isRpcAllowed } from './rpc-allowlist.js';
 
 // Var olmayan hesapta da Argon2 doğrulaması yapılsın diye (süre farkı olmasın).
 const DUMMY_HASH: Promise<string> = hashPassword('login-guard-dummy-' + Math.random());
@@ -297,6 +299,7 @@ app.all('/rest/v1/:table', async (c) => {
 // /rest/v1/rpc/:fn — Postgres function çağrısı
 // ─────────────────────────────────────────────────────────
 const RPC_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const RPC_ALLOWLIST = parseRpcAllowlist(process.env.RPC_ALLOWLIST);
 
 app.post('/rest/v1/rpc/:fn', async (c) => {
   const fn = c.req.param('fn');
@@ -312,6 +315,13 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
   // Frontend'deki TÜM rpc çağrıları giriş arkasında (agency portalı ve kaptan
   // onboarding sayfaları RPC kullanmıyor, kendi tokenli fonksiyon uçlarını kullanıyor).
   if (!auth) return c.json({ message: 'Auth gerek', code: 'unauthorized' }, 401);
+  // 2026-11-30: yalnız uygulamanın kullandığı fonksiyonlar çağrılabilir (RPC_ALLOWLIST, .env).
+  // Öncesinde giriş yapmış herkes public şemadaki 45 fonksiyonun hepsini çağırabiliyordu;
+  // ör. `_restore_archived_row` (arşivden geri yükleme yardımcısı) herhangi bir tabloya
+  // istenen satırı yazabiliyordu. Liste yoksa (aynı kodu kullanan başka uygulama) eski davranış.
+  if (!isRpcAllowed(fn, RPC_ALLOWLIST)) {
+    return c.json({ message: 'Bu fonksiyon çağrılamaz', code: 'forbidden' }, 403);
+  }
   let body: Record<string, any> = {};
   try { body = await c.req.json(); } catch {}
   const params = body && typeof body === 'object' ? body : {};
@@ -443,6 +453,18 @@ app.post('/functions/v1/admin-unlock-login', async (c) => {
   return c.json({ ok: true, user_id: userId, was_locked: wasLocked });
 });
 
+// Rol kapısı: girişsiz → 401, rol dışı → 403. Rol, giriş anındaki token'dan gelir.
+const ADMIN = ['super_admin'] as const;
+const SALES = ['super_admin', 'partner'] as const; // satış uygulamasının kapısıyla aynı
+function onlyRoles(roles: readonly string[], h: (c: Context) => Response | Promise<Response>) {
+  return async (c: Context) => {
+    const auth = requireAuth(c);
+    if (!auth) return c.json({ error: 'unauthorized' }, 401);
+    if (!roles.includes(auth.role)) return c.json({ error: 'forbidden' }, 403);
+    return h(c);
+  };
+}
+
 // Unsubscribe — RFC 8058 one-click (POST, mail sağlayıcısı) + footer linki (GET, insan). Auth YOK (tokenli).
 app.get('/functions/v1/unsubscribe', (c) => handleUnsubscribe(c));
 app.post('/functions/v1/unsubscribe', (c) => handleUnsubscribe(c));
@@ -451,7 +473,7 @@ app.post('/functions/v1/unsubscribe', (c) => handleUnsubscribe(c));
 app.post('/functions/v1/email-inbound', (c) => handleResendInbound(c));
 
 // Reply classify — inbound mesajı Claude Haiku 4.5 ile 6 kategoride sınıflandır
-app.post('/functions/v1/reply-classify', (c) => handleReplyClassify(c));
+app.post('/functions/v1/reply-classify', onlyRoles(SALES, (c) => handleReplyClassify(c)));
 
 // Reply draft — inbound yanıta Claude ile yanıt taslağı üret (human-in-the-loop, GÖNDERMEZ)
 app.post('/functions/v1/reply-draft', (c) => handleReplyDraft(c));
@@ -460,7 +482,7 @@ app.post('/functions/v1/reply-draft', (c) => handleReplyDraft(c));
 app.post('/functions/v1/generate-icebreaker', (c) => handleGenerateIcebreaker(c));
 
 // İYS check — opt-out registry kontrolü (stub mode + 30-gün cache)
-app.post('/functions/v1/iys-check', (c) => handleIysCheck(c));
+app.post('/functions/v1/iys-check', onlyRoles(SALES, (c) => handleIysCheck(c)));
 
 app.post('/functions/v1/enroll-leads', (c) => handleEnrollLeads(c));
 
@@ -475,16 +497,20 @@ app.post('/functions/v1/boat-onboarding', (c) => handleBoatOnboarding(c));
 // Partner talebini tekneciye yönlendirme maili (admin, super_admin/partner)
 app.post('/functions/v1/agency-forward-notify', (c) => handleAgencyForwardNotify(c));
 
-// Cron jobs (manuel tetikleme için endpoint, scheduler aynı zamanda otomatik çalıştırır)
-app.post('/functions/v1/cron-tick-warmup', (c) => handleWarmupTick(c));
-app.post('/functions/v1/cron-recompute-scores', (c) => handleRecomputeScores(c));
-app.post('/functions/v1/cron-overdue', async (c) => c.json(await (await import('./cron-scheduler.js')).runOverdueTick()));
-app.post('/functions/v1/cron-recurring', async (c) => c.json(await (await import('./cron-scheduler.js')).runRecurringTick()));
-app.post('/functions/v1/cron-daily-digest', (c) => handleCronDailyDigest(c));
-app.post('/functions/v1/cron-weekly-digest', (c) => handleCronWeeklyDigest(c));
+// Cron jobs (manuel tetikleme için endpoint, scheduler aynı zamanda otomatik çalıştırır —
+// scheduler bu uçları HTTP ile çağırmaz, fonksiyonları doğrudan çalıştırır).
+// 2026-11-30: girişsiz açıktı (ör. warmup sayacını sıfırlıyor, personele özet maili atıyordu);
+// artık yalnız yönetici tetikleyebilir.
+app.post('/functions/v1/cron-tick-warmup', onlyRoles(ADMIN, (c) => handleWarmupTick(c)));
+app.post('/functions/v1/cron-recompute-scores', onlyRoles(ADMIN, (c) => handleRecomputeScores(c)));
+app.post('/functions/v1/cron-overdue', onlyRoles(ADMIN, async (c) => c.json(await (await import('./cron-scheduler.js')).runOverdueTick())));
+app.post('/functions/v1/cron-recurring', onlyRoles(ADMIN, async (c) => c.json(await (await import('./cron-scheduler.js')).runRecurringTick())));
+app.post('/functions/v1/cron-daily-digest', onlyRoles(ADMIN, (c) => handleCronDailyDigest(c)));
+app.post('/functions/v1/cron-weekly-digest', onlyRoles(ADMIN, (c) => handleCronWeeklyDigest(c)));
 
-// Operations daily digest (TR 09:00) — Gmail OAuth ile system_email_credentials üzerinden gönderim
-app.post('/functions/v1/daily-digest', (c) => handleDailyDigest(c));
+// Operations daily digest (TR 09:00) — Gmail OAuth ile system_email_credentials üzerinden gönderim.
+// Elle tetikleme yalnız Ayarlar → Sistem Mail'deki test düğmesinden (yönetici).
+app.post('/functions/v1/daily-digest', onlyRoles(ADMIN, (c) => handleDailyDigest(c)));
 
 // WhatsApp send (Meta Cloud API template) + inbound webhook (verify + quick-reply parser)
 app.post('/functions/v1/wp-send', (c) => handleWpSend(c));
@@ -494,8 +520,8 @@ app.post('/functions/v1/wp-webhook', (c) => handleWpWebhook(c));
 // Mail provider metrics (Resend / future adapter) — `Reports` sayfası için
 app.get('/functions/v1/mail-metrics', (c) => handleMailMetrics(c));
 app.post('/functions/v1/mail-metrics', (c) => handleMailMetrics(c));
-app.get('/functions/v1/mail-health', (c) => handleMailHealth(c));
-app.post('/functions/v1/mail-health', (c) => handleMailHealth(c));
+app.get('/functions/v1/mail-health', onlyRoles(SALES, (c) => handleMailHealth(c)));
+app.post('/functions/v1/mail-health', onlyRoles(SALES, (c) => handleMailHealth(c)));
 app.get('/functions/v1/mail-events', (c) => handleMailEvents(c));
 app.post('/functions/v1/mail-events', (c) => handleMailEvents(c));
 

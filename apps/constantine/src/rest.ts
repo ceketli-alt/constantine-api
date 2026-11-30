@@ -23,6 +23,11 @@ import type { Context } from 'hono';
 import { sql, withRequestContext } from './db.js';
 import { parseQuery, buildSelectSQL, buildCountSQL, buildInsertSQL, buildPatchSQL, buildDeleteSQL } from './pgrst-parser.js';
 import { checkTableAccess, requireAuth } from './middleware.js';
+import {
+  getRlsConfig, resolveRlsDecision, restOpFor, queryShape,
+  shadowRead, shadowWriteProbe, reportShadowWrite, type ShadowMeta,
+} from './rls.js';
+import type { RequestDbOptions } from './db.js';
 
 // DİKKAT: buraya SADECE içeriği herkese açık olabilecek tablolar girer.
 // `agency_tokens` 2026-08-19'da BURADAN ÇIKARILDI: satırlarının kendisi kimlik
@@ -55,9 +60,18 @@ function safeStringify(data: unknown): string {
   });
 }
 
+/** 0019 guard sürümü (constantine_user olarak; rls.ts 60 sn önbellekler). Yalnız RLS_MODE açıkken çağrılır. */
+async function guardVersionProbe(): Promise<number | null> {
+  const r = await (sql as any)`SELECT public.app_guard_version() AS v`;
+  const v = Number(r?.[0]?.v);
+  return Number.isFinite(v) ? v : null;
+}
+
 export async function handleRest(c: Context, method: string, table: string): Promise<Response> {
   const auth = c.get('auth');
-  const op: 'read' | 'write' = method === 'GET' ? 'read' : 'write';
+  // HEAD (supabase-js `{ count: 'exact', head: true }`) bir OKUMADIR; 2026-11-30'a kadar 'write'
+  // sayılıyordu (anonim public_boats HEAD'i ve yönetici deleted_records HEAD'i 403 alıyordu).
+  const op = restOpFor(method);
   const access = checkTableAccess(table, op, auth);
   if (!access.ok) return c.json({ message: access.reason ?? 'Yetki yok', code: 'forbidden' }, 403);
 
@@ -84,6 +98,17 @@ export async function handleRest(c: Context, method: string, table: string): Pro
     jwt: auth?.raw,
   };
 
+  // RLS geçişi (0019, rls.ts). RLS_MODE tanımsız/off → rls='off': dbOpts ve shadow yok,
+  // aşağıdaki her dal bugünkü kodun aynısını çalıştırır.
+  const rlsCfg = getRlsConfig();
+  const rls = rlsCfg.mode === 'off' ? 'off' : await resolveRlsDecision(rlsCfg, table, auth, guardVersionProbe);
+  const dbOpts: RequestDbOptions | undefined = rls === 'enforce'
+    ? { dbRole: 'crm_rest', rlsGuc: 'enforce', skipRoleIfDbAdmin: auth?.role === 'super_admin' }
+    : undefined;
+  const shadow: ShadowMeta | null = rls === 'shadow'
+    ? { user: auth?.userId ?? '', role: auth?.role ?? '', method, table, query: queryShape(url.searchParams) }
+    : null;
+
   // NOT (2026-08-19): aşağıdaki tüm `.unsafe(...)` çağrıları `{ simple: false }` taşır.
   // postgres.js protokolü şöyle seçiyor: `simple = 'simple' in options ? options.simple
   // : args.length === 0` — yani PARAMETRESİZ bir sorgu otomatik olarak *simple protocol*
@@ -98,11 +123,15 @@ export async function handleRest(c: Context, method: string, table: string): Pro
         const { sqlText } = buildSelectSQL(table, pq, params);
         const rows = await (tx as any).unsafe(sqlText, params, { simple: false });
         let total: number | undefined;
+        let countText: string | undefined;
+        const cparams: unknown[] = [];
         if (countExact) {
-          const cparams: unknown[] = [];
-          const { sqlText: countText } = buildCountSQL(table, pq, cparams);
+          ({ sqlText: countText } = buildCountSQL(table, pq, cparams));
           const cres = await (tx as any).unsafe(countText, cparams, { simple: false });
           total = Number(cres[0]?.count ?? 0);
+        }
+        if (shadow) {
+          await shadowRead(tx as any, rlsCfg, shadow, { sqlText, params, countText, countParams: cparams, realRows: rows, realTotal: total });
         }
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
@@ -121,7 +150,7 @@ export async function handleRest(c: Context, method: string, table: string): Pro
           return new Response(JSON.stringify({ code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'Results contain ' + rows.length + ' rows' }), { status: 406, headers });
         }
         return new Response(safeStringify(rows), { status: 200, headers });
-      });
+      }, dbOpts);
     }
 
     if (method === 'POST') {
@@ -130,7 +159,9 @@ export async function handleRest(c: Context, method: string, table: string): Pro
       return await withRequestContext(ctx, async (tx) => {
         const params: unknown[] = [];
         const { sqlText } = buildInsertSQL(table, rows, params, prefer.includes('resolution=ignore-duplicates') ? 'ignore' : undefined);
+        const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const inserted = await (tx as any).unsafe(sqlText, params, { simple: false });
+        if (shadow && probe) reportShadowWrite(shadow, probe, inserted);
         // PostgREST: INSERT → 201 Created. Body null değil; representation yoksa boş array konvansiyonu.
         // Not: 201 null-body status değil, '' yerine null da kabul olur ama '[]' supabase-js client
         // .single()/array beklentilerine daha az sürpriz.
@@ -146,7 +177,7 @@ export async function handleRest(c: Context, method: string, table: string): Pro
           return new Response(JSON.stringify({ code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'Results contain ' + inserted.length + ' rows' }), { status: 406, headers: { 'Content-Type': 'application/json' } });
         }
         return new Response(safeStringify(inserted), { status: 201, headers: { 'Content-Type': 'application/json' } });
-      });
+      }, dbOpts);
     }
 
     if (method === 'PATCH') {
@@ -154,7 +185,9 @@ export async function handleRest(c: Context, method: string, table: string): Pro
       return await withRequestContext(ctx, async (tx) => {
         const params: unknown[] = [];
         const { sqlText } = buildPatchSQL(table, pq, body, params);
+        const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const updated = await (tx as any).unsafe(sqlText, params, { simple: false });
+        if (shadow && probe) reportShadowWrite(shadow, probe, updated);
         // Fetch spec: 204 No Content MUST have null body. '' bile undici Response constructor'da
         // TypeError atar. representation yoksa null body + 204 dön.
         if (!returnRepresentation) {
@@ -168,14 +201,16 @@ export async function handleRest(c: Context, method: string, table: string): Pro
           return new Response(JSON.stringify({ code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'Results contain ' + updated.length + ' rows' }), { status: 406, headers: { 'Content-Type': 'application/json' } });
         }
         return new Response(safeStringify(updated), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      });
+      }, dbOpts);
     }
 
     if (method === 'DELETE') {
       return await withRequestContext(ctx, async (tx) => {
         const params: unknown[] = [];
         const { sqlText } = buildDeleteSQL(table, pq, params);
+        const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const deleted = await (tx as any).unsafe(sqlText, params, { simple: false });
+        if (shadow && probe) reportShadowWrite(shadow, probe, deleted);
         if (!returnRepresentation) {
           return new Response(null, { status: 204 });
         }
@@ -187,7 +222,7 @@ export async function handleRest(c: Context, method: string, table: string): Pro
           return new Response(JSON.stringify({ code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'Results contain ' + deleted.length + ' rows' }), { status: 406, headers: { 'Content-Type': 'application/json' } });
         }
         return new Response(safeStringify(deleted), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      });
+      }, dbOpts);
     }
 
     return c.json({ message: `Method ${method} desteklenmiyor`, code: 'method_not_allowed' }, 405);
