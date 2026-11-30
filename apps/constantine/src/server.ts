@@ -60,6 +60,13 @@ import {
   hashPassword,
   setUserPassword,
 } from './auth.js';
+import {
+  beginAttempt, recordInvalidInput, recordSuccess, unlockAccount, clientIp,
+  isValidLoginInput, normEmail, LOGIN_FAILED_MESSAGE, LOGIN_LOCKED_MESSAGE,
+} from './login-guard.js';
+
+// Var olmayan hesapta da Argon2 doğrulaması yapılsın diye (süre farkı olmasın).
+const DUMMY_HASH: Promise<string> = hashPassword('login-guard-dummy-' + Math.random());
 
 const PORT = Number(process.env.PORT ?? 4001);
 const CORS_ORIGINS = (process.env.CORS_ORIGINS ?? '*').split(',').map((s) => s.trim());
@@ -118,16 +125,37 @@ app.post('/auth/v1/token', async (c) => {
   if (grant === 'password') {
     const { email, password } = body ?? {};
     if (!email || !password) return c.json({ error: 'invalid_request', error_description: 'email + password gerekli' }, 400);
-    const user = await lookupUserByEmail(String(email));
-    if (!user) return c.json({ error: 'invalid_grant', error_description: 'Hesap bulunamadı' }, 400);
-    if (!user.active) return c.json({ error: 'invalid_grant', error_description: 'Hesap pasif' }, 403);
 
-    // Lokal Argon2 hash check (legacy Supabase fallback kaldırıldı — Faz 4)
-    let ok = false;
-    if (user.password_hash && user.password_hash.startsWith('$argon2')) {
-      ok = await verifyPassword(String(password), user.password_hash);
+    // Giriş koruması (Karar 10): hesap ve IP sayacı, tek tip hata mesajı.
+    // Deneme şifre kontrolünden ÖNCE ve await olmadan sayılır (eşzamanlı istek kapıyı aşamasın).
+    const ip = clientIp((n) => c.req.header(n));
+    const locked = (retryAfterSec: number) => {
+      c.header('Retry-After', String(retryAfterSec));
+      return c.json({ error: 'too_many_attempts', error_description: LOGIN_LOCKED_MESSAGE }, 429);
+    };
+    if (!isValidLoginInput(email, password)) {
+      const g = recordInvalidInput(ip);
+      if (!g.ok) return locked(g.retryAfterSec);
+      return c.json({ error: 'invalid_grant', error_description: LOGIN_FAILED_MESSAGE }, 400);
     }
-    if (!ok) return c.json({ error: 'invalid_grant', error_description: 'Şifre yanlış' }, 400);
+    const gate = beginAttempt(String(email), ip);
+    if (!gate.ok) return locked(gate.retryAfterSec);
+
+    const user = await lookupUserByEmail(normEmail(String(email)));
+    // Lokal Argon2 hash check (legacy Supabase fallback kaldırıldı — Faz 4).
+    // Hesap yoksa da sahte hash ile doğrulama yapılır: yanıt süresi hesabın varlığını ele vermesin.
+    let ok = false;
+    if (user?.password_hash && user.password_hash.startsWith('$argon2')) {
+      ok = await verifyPassword(String(password), user.password_hash);
+    } else {
+      await verifyPassword(String(password), await DUMMY_HASH);
+    }
+    if (!user || !ok) {
+      return c.json({ error: 'invalid_grant', error_description: LOGIN_FAILED_MESSAGE }, 400);
+    }
+    recordSuccess(gate.attempt);
+    // Pasif bilgisi yalnız şifreyi bilen kişiye gösterilir.
+    if (!user.active) return c.json({ error: 'invalid_grant', error_description: 'Hesap pasif' }, 403);
 
     const session = { id: user.id, email: user.email, role: user.role ?? 'authenticated', active: user.active };
     const access_token = await issueAccessToken(session);
@@ -362,6 +390,7 @@ app.post('/functions/v1/admin-set-password', async (c) => {
 
   try {
     await setUserPassword(userId, newPassword);
+    unlockAccount(target[0].email); // şifre sıfırlanan hesabın giriş kilidi de kalkar
     try {
       await sql`
         INSERT INTO activity_events (user_id, event_type, category, points, target_type, target_id, metadata)
@@ -378,6 +407,40 @@ app.post('/functions/v1/admin-set-password', async (c) => {
     console.error('[admin-set-password] failed:', e);
     return c.json({ error: 'internal_error', message: e?.message ?? 'unknown' }, 500);
   }
+});
+
+// Admin: giriş kilidini aç (sadece super_admin) — Settings → StaffPanel'den.
+// Kilit 15 dk sonra kendiliğinden de açılır (login-guard.ts).
+app.post('/functions/v1/admin-unlock-login', async (c) => {
+  const auth = requireAuth(c);
+  if (!auth?.userId) return c.json({ error: 'unauthorized' }, 401);
+  const callerProf = await sql`SELECT role::text AS role FROM profiles WHERE id = ${auth.userId} LIMIT 1`;
+  if (callerProf[0]?.role !== 'super_admin') {
+    return c.json({ error: 'forbidden', detail: 'Sadece super_admin giriş kilidi açabilir' }, 403);
+  }
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const userId: string | undefined = body?.user_id;
+  if (!userId || typeof userId !== 'string') {
+    return c.json({ error: 'invalid_request', detail: 'user_id gerekli' }, 400);
+  }
+  const target = await sql<Array<{ id: string; email: string }>>`
+    SELECT id, email FROM auth.users WHERE id = ${userId} LIMIT 1
+  `;
+  if (!target[0]) return c.json({ error: 'user_not_found' }, 404);
+  const wasLocked = unlockAccount(target[0].email);
+  try {
+    await sql`
+      INSERT INTO activity_events (user_id, event_type, category, points, target_type, target_id, metadata)
+      VALUES (
+        ${auth.userId}::uuid, 'admin_login_unlock', 'critical', 0, 'profile', ${userId}::uuid,
+        ${sql.json({ target_email: target[0].email, was_locked: wasLocked })}
+      )
+    `;
+  } catch (e: any) {
+    console.warn('[admin-unlock-login] audit insert skipped:', e?.message);
+  }
+  return c.json({ ok: true, user_id: userId, was_locked: wasLocked });
 });
 
 // Unsubscribe — RFC 8058 one-click (POST, mail sağlayıcısı) + footer linki (GET, insan). Auth YOK (tokenli).
