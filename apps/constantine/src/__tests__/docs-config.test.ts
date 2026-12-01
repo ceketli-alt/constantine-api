@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   authzInputsEnforced, checkReadiness, createReadiness, docsFlagOn, parseDocsConfig, resetDocsFlagWarning,
+  DOCS_AUTHZ_EXTRA,
   READINESS_RETRY_MS, type DbProbe, type DbProbeResult,
 } from '../docs/config.js';
 import { writeCanaryFile } from '../docs/blobstore.js';
@@ -20,6 +21,8 @@ import { DOCS_ROUTES, registerDocsRoutes } from '../docs/routes.js';
 const UID = process.getuid?.() ?? 0;
 const SA = '00000000-0000-4000-8000-0000000000a1';
 const ENFORCE4 = 'expenses,breakdowns,boat_assignments,profiles';
+/** Dört yetki girdisi tablosu + DOCS_AUTHZ_EXTRA (T-AZ-14 envanteri: recurring_expense_templates). */
+const ENFORCE_OK = `${ENFORCE4},recurring_expense_templates`;
 const DB_OK: DbProbeResult = { docsTable: true, guardVersion: 2, crmRestUsage: false };
 const probeOf = (r: Partial<DbProbeResult> = {}): DbProbe => async () => ({ ...DB_OK, ...r });
 
@@ -43,7 +46,7 @@ async function fixture(): Promise<Fx> {
     root, keyDir, keyringFile, k1,
     env: {
       DOCS_STORE: 'on', DOCS_DIR: root, DOCS_KEYRING_FILE: keyringFile, DOCS_KEK_ID: '1',
-      RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: ENFORCE4,
+      RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: ENFORCE_OK,
     },
   };
 }
@@ -206,6 +209,21 @@ describe('T-CFG-02 dizin ve boyut', () => {
     fx.env.DOCS_MAX_BYTES = '1048576';
     expect(await stepOf(fx.env)).toBe('ok');
   });
+  it("DOCS_IMAGE_REENCODE=im: work/ yok, mod 0755 ya da sahibi yanlış → 'dir'; nobody 0700 → hazır (§3.1)", async () => {
+    const fx = await fixture();
+    const env = { ...fx.env, DOCS_IMAGE_REENCODE: 'im' };
+    const step = async (workUid: number) => {
+      const r = await checkReadiness({ env, dbProbe: probeOf(), expectedUid: UID, workUid });
+      return r.ok ? 'ok' : r.step;
+    };
+    expect(await step(UID)).toBe('dir');                         // work/ yok
+    await mkdir(path.join(fx.root, 'work'), { mode: 0o755 });
+    expect(await step(UID)).toBe('dir');                         // mod
+    await chmod(path.join(fx.root, 'work'), 0o700);
+    expect(await step(UID + 1)).toBe('dir');                     // sahibi
+    expect(await step(UID)).toBe('ok');
+    expect(await stepOf(fx.env)).toBe('ok');                     // eklenti kapalıyken work/ aranmaz
+  });
   it("geçersiz sayısal/seçenekli env → 'config'", async () => {
     const fx = await fixture();
     for (const [k, v] of [['DOCS_MIN_FREE_MB', '-1'], ['DOCS_SCANNER', 'yes'], ['DOCS_IMAGE_REENCODE', 'on'], ['DOCS_SCANNER_FAIL', 'x'], ['DOCS_AUDIT_IP', '1']] as const) {
@@ -314,13 +332,81 @@ describe('T-CFG-04 yetki girdileri zorlanıyor mu (SEC-1)', () => {
     expect(await stepOf(fx.env, probeOf({ guardVersion: 1 }))).toBe('db');
     expect(authzInputsEnforced(fx.env, 1)).toBe(false);
   });
-  it("enforce + dördü ya da '*' + guard 2 → hazır", async () => {
+  it('DOCS_AUTHZ_EXTRA (T-AZ-14): dört tablo enforce ama recurring_expense_templates shadow → 503 authz_inputs_not_enforced', async () => {
+    const fx = await fixture();
+    expect(await stepOf({ ...fx.env, RLS_ENFORCE_TABLES: ENFORCE4 })).toBe('authz_inputs_not_enforced');
+    expect(authzInputsEnforced({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: ENFORCE4 }, 2)).toBe(false);
+    expect(authzInputsEnforced({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: ENFORCE_OK }, 2)).toBe(true);
+    expect(DOCS_AUTHZ_EXTRA.map((x) => (x.kind === 'table' ? x.table : x.key))).toEqual(['recurring_expense_templates']);
+    // RLS_RPC_CHECKS=enforce bu yolu kapatmaz (app_rpc_check generate_* için rol şartı koymaz): şart değil
+    expect(authzInputsEnforced({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: ENFORCE_OK, RLS_RPC_CHECKS: 'shadow', RLS_FN_CHECKS: 'shadow' }, 2)).toBe(true);
+  });
+  it("enforce + dördü (+ DOCS_AUTHZ_EXTRA) ya da '*' + guard 2 → hazır", async () => {
     const fx = await fixture();
     expect(await stepOf(fx.env)).toBe('ok');
     expect(await stepOf({ ...fx.env, RLS_ENFORCE_TABLES: '*' })).toBe('ok');
-    expect(await stepOf({ ...fx.env, RLS_ENFORCE_TABLES: ` ${ENFORCE4.split(',').join(' , ')} ,leads` })).toBe('ok');
+    expect(await stepOf({ ...fx.env, RLS_ENFORCE_TABLES: ` ${ENFORCE_OK.split(',').join(' , ')} ,leads` })).toBe('ok');
     expect(await stepOf({ ...fx.env, RLS_MODE: 'ENFORCE' })).toBe('ok');   // rls.ts parseRlsMode küçük harfe çevirir
     expect(authzInputsEnforced({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: '*' }, 3)).toBe(true);
+  });
+});
+
+describe('§2.3 adım 5 bugünkü canlı env ile (1 Ara 2026: RLS_MODE=shadow) → kapalı', () => {
+  /**
+   * /var/www/api/apps/constantine/.env'deki RLS_* satırlarının 1 Ara 2026 değerleri (SPEC-DOCS O16;
+   * salt okumayla doğrulandı): RLS_ENFORCE_TABLES tanımsız. Depo bu env'le AÇILMAMALI: diğer her
+   * hazırlık adımı (dizin, anahtarlık, canary, DB 0021 + guard 2) geçse bile adım 5 düşer.
+   */
+  const LIVE_RLS_ENV = {
+    RLS_MODE: 'shadow',
+    RLS_SHADOW_SAMPLE: '1',
+    RLS_SHADOW_TIMEOUT_MS: '500',
+    RLS_RPC_CHECKS: 'shadow',
+    RLS_FN_CHECKS: 'shadow',
+  } as const;
+
+  async function liveLikeEnv() {
+    const fx = await fixture();
+    const env: Record<string, string | undefined> = { ...fx.env, ...LIVE_RLS_ENV };
+    delete env.RLS_ENFORCE_TABLES;
+    return env;
+  }
+
+  it('her şey hazır + canlı RLS env → adım authz_inputs_not_enforced (başka adım değil)', async () => {
+    const env = await liveLikeEnv();
+    expect(env.RLS_ENFORCE_TABLES).toBeUndefined();
+    const r = await checkReadiness({ env, dbProbe: probeOf(), expectedUid: UID });
+    expect(r).toEqual({ ok: false, step: 'authz_inputs_not_enforced' });
+    expect(authzInputsEnforced(env, 2)).toBe(false);
+    // kontrol: aynı fikstür yalnız RLS satırları enforce'a alınınca hazır (fark gerçekten adım 5)
+    expect(await stepOf({ ...env, RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: ENFORCE_OK })).toBe('ok');
+  });
+
+  it('tüm 8 uç 503 docs_unavailable, API ayakta, tek satır `[docs] hazır değil: authz_inputs_not_enforced`; 60 sn içinde yeniden ölçülmez', async () => {
+    const env = await liveLikeEnv();
+    let probes = 0;
+    const probe: DbProbe = async () => { probes++; return DB_OK; };
+    const { app, clock } = mkApp(env, probe);
+    await expectAll503(app);
+    await expectAll503(app);
+    expect(notReadyLines()).toEqual(['[docs] hazır değil: authz_inputs_not_enforced']);
+    expect(probes).toBe(1);
+    clock.t += READINESS_RETRY_MS;
+    await expectAll503(app);
+    expect(notReadyLines()).toEqual(['[docs] hazır değil: authz_inputs_not_enforced', '[docs] hazır değil: authz_inputs_not_enforced']);
+    expect(probes).toBe(2);
+  });
+
+  it('canlıya yakın ara durumlar da kapalı: enforce ama tablo listesi yok / yalnız boat_assignments,profiles (P7 W3) / dört tablo (şablon tablosu yok)', async () => {
+    const env = await liveLikeEnv();
+    for (const patch of [
+      { RLS_MODE: 'enforce' },
+      { RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: 'boat_assignments,profiles' },
+      { RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: ENFORCE4 },
+      { RLS_MODE: 'shadow', RLS_ENFORCE_TABLES: '*' },
+    ]) {
+      expect(await stepOf({ ...env, ...patch })).toBe('authz_inputs_not_enforced');
+    }
   });
 });
 

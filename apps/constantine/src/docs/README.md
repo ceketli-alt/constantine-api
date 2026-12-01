@@ -23,20 +23,22 @@ modüller arası sözleşmeyi anlatır; kural şartnamededir.
 | Dosya | Durum | Sorumluluk |
 |---|---|---|
 | `types.ts` | tam | Ortak tipler, `PARENTS` (§6.2), `DOCS_LIMITS` (§2.1 kod içi sabitler), sanitize/authz/işleyici sözleşmeleri |
-| `config.ts` | tam | `docsFlagOn` (§2.1–2.2), `parseDocsConfig`, hazırlık `checkReadiness` / `createReadiness` (§2.3 adım 1–5, 60 sn memo), `DOCS_AUTHZ_EXTRA` |
+| `config.ts` | tam | `docsFlagOn` (§2.1–2.2), `parseDocsConfig`, hazırlık `checkReadiness` / `createReadiness` (§2.3 adım 1–5, 60 sn memo), `DOCS_AUTHZ_EXTRA` (T-AZ-14 envanteri: `recurring_expense_templates` enforce şartı); `DOCS_IMAGE_REENCODE=im` iken `work/` (nobody 0700) denetimi |
 | `keyring.ts` | tam | Anahtarlık okuma (`<id>:<base64>`, mod ≤0600, sahibi root, `DOCS_KEK_ID` zorunlu) |
 | `crypto.ts` | tam | Zarf şifreleme (§3.4): HKDF, AES-256-GCM, `wrapped_dek` 60 bayt, `content_mac`, canary, parmak izi |
 | `blobstore.ts` | tam | Disk düzeni (§3.1), `pathFor`, atomik yazma (§3.3), `storeEncrypted` / `storeThenCommit` / `loadDecrypted`, `statfs`, canary dosyaları |
 | `names.ts` | tam | `cleanDisplayName` (§3.2) |
 | `log.ts` | tam | `[docs]` işlem/olay satırları (§11), `hazır değil` satırı |
-| `http.ts` | tam | `DocsHttpError`, `docsError`, `docsJson` (no-store), `normUuid`, `toDocJson` (§5.2) |
-| `routes.ts` | tam | `DOCS_ROUTES` (8 rota), ortak ön adımlar (§5 1–4), işlem satırı, `registerDocsRoutes` |
-| `handlers/status.ts` | tam | `GET /docs/v1/status` |
-| `handlers/{files-list,files-upload,content,delete,restore,purge,stats}.ts` | **stub** | 503 `docs_unavailable` (kapalı başarısızlık) |
-| `sanitize.ts` | **stub** | her girdiyi reddeder (boş → 400, diğer → 415 `unknown`) |
-| `authz.ts` | **stub** (`fingerprintOk` tam) | her yoklama 503 `docs_unavailable` fırlatır |
+| `http.ts` | tam | `DocsHttpError`, `docsError`, `docsJson` (no-store), `normUuid`, `toDocJson` (§5.2), §8 içerik başlıkları |
+| `routes.ts` | tam | `DOCS_ROUTES` (8 rota), ortak ön adımlar (§5 1–4), işlem satırı, `registerDocsRoutes(app, { env, sql, readiness, rate, rt })` |
+| `routes-shared.ts` | tam | `DocsRuntime` (tx, yoklamalar, kovalar, temizleyici, statfs, RSS, `scan`, `reencoder`; testte sahtelenir), satır okuma, `access_log`, `denyIn` ret kalıbı |
+| `handlers/*.ts` | tam | status, liste + çöp listesi, yükleme (§5.4 adım 1–14), indirme, silme/gizleme, restore/yeniden bağla, purge, stats |
+| `authz.ts` | tam | `withDocsTx` (§6.3), `asCrmRest`, V/W/C/P/G yoklamaları, `measureParent`, saf `rules` (liste `can_delete` = DELETE kararı, MAT-3) |
+| `limits.ts` | tam | §5.6 kovaları, semaforlar (alım 3 / işleme 1 / indirme 2), kullanıcı yükleme kilidi, RSS bekçisi (420 MB), `readBodyGuarded`, `streamWithRelease` |
+| `sanitize*.ts`, `pdf-lexer.ts`, `pdf-lint.ts` | tam | §7.1 sniff, jpeg-strip-v1, png-strip-v1, pdf-lint-v2 |
+| `reencode.ts` | tam, varsayılan kapalı | §7.4 ImageMagick kum havuzu (`DOCS_IMAGE_REENCODE=im`); yükleme adım 10'a bağlı (`rt.reencoder` yoksa ilk görüntüde `<DOCS_DIR>/work` ile kurulur). Ek `-im6` (şartname `+im6`; §4.1 kısıtı `+`'ya izin vermiyor) |
+| `clamd.ts` | tam, varsayılan kapalı | §7.6 INSTREAM istemcisi (şartnamede `scanner.ts`); yükleme adım 11 `scanUpload(..., rt.scan ?? createClamdScan(DOCS_SCANNER_SOCKET))`; `off` iken soket açılmaz |
 | `maint.ts` | tam | Bakım betiği (§10): gece işi, `--dry-run`, `--init --key`, `--purge-user [--yes]`, `LAST_MAINT`; ayrı süreç, aşağıya bkz. |
-| `limits.ts`, `scanner.ts` | yok | sonraki ajanlar |
 
 ## Sözleşmeler
 
@@ -54,8 +56,7 @@ export function sanitize(bytes: Uint8Array, declaredKind: DocKind): SanitizeResu
 - Saf ve eşzamanlı; fs/ağ/log/zamanlayıcı yok; girdi tamponunu değiştirmez.
 - Tür ilk baytlardan (§7.1). `declaredKind` yalnız politika içindir; MIME'yi belirlemez.
 - `sanitizer` DB kısıtına uymalı: `^[a-z0-9-]{1,32}$` (`jpeg-strip-v1`, `png-strip-v1`, `pdf-lint-v2`;
-  ImageMagick eklentisi `+im6` ekler → kısıt `+`'ya izin vermiyor, eklenti yazılırsa `-im6` gibi
-  uyumlu bir ek seçilmeli ya da migration değişmeli — şartname §7.4 ile §4.1 arasında çelişki).
+  ImageMagick eklentisi `-im6` ekler: şartname §7.4 `+im6` der ama §4.1 kısıtı `+`'ya izin vermez).
 - İşleyici eşlemesi: `status/code/detected/reason` doğrudan `DocsHttpError(status, code, {detected|reason})`.
 
 ### (b) `authz.ts` (§6.2, §6.3)
@@ -97,7 +98,7 @@ UUID değil 404 → `parent_kind`/`parent_id` eksik 400 → `parent_kind` harita
 415/422 → `reject`; işleyici `ctx.log.op` ile ezebilir. 401 ve hazırlık 503'ü satır yazmaz.
 `status` ve `stats` işlem satırı yazmaz. 5 sn'yi aşan istek `[docs] slow`.
 
-Kova sözleşmesi (`limits` ajanı): `deps.rate: (bucket: 'upload'|'read', auth, c) => RateDenial | null`.
+Kova sözleşmesi (`limits.ts`): `deps.rate: (bucket: 'upload'|'read', auth, c) => RateDenial | null`.
 Rotaların kovası `DOCS_ROUTES[].bucket`'ta (`status`, `stats`, `restore`, `purge`: yok).
 Eşzamanlılık semaforları, kullanıcı yükleme kilidi, RSS bekçisi işleyici içinde (§5.4, §5.6).
 
@@ -113,15 +114,38 @@ Eşzamanlılık semaforları, kullanıcı yükleme kilidi, RSS bekçisi işleyic
 
 ## Testler
 
+Birim (PG'siz, varsayılan koşu): `CI=true npx vitest run`.
+
 | Dosya | Kapsam |
 |---|---|
 | `__tests__/docs-flag-off.test.ts` | T-OFF-01, T-OFF-04 (gerçek server.ts; 8 bayrak değeri) |
 | `__tests__/docs-import-pure.test.ts` | T-OFF-02 |
-| `__tests__/docs-config.test.ts` | T-CFG-01…04, ortak ön adımlar, log biçimi |
+| `__tests__/docs-config.test.ts` | T-CFG-01…04, DOCS_AUTHZ_EXTRA, bugünkü canlı RLS env'i (shadow) → `authz_inputs_not_enforced`, `work/` denetimi, ortak ön adımlar |
 | `__tests__/docs-crypto.test.ts` | T-C-01…06, T-D-01…03, §3.2, §11 |
-| `__tests__/docs-migration-pg.test.ts` | T-MG-01, T-MG-02, §4.1 kısıtları (`RLS_TEST_DATABASE_URL` yoksa atlanır) |
-| `__tests__/docs-maint.test.ts` | T-J-03, T-J-04 (gerçek rsync), T-J-05 fs kısmı, T-J-06 a/b, T-J-07 eşikleri, kilit, bütünlük, LAST_MAINT |
-| `__tests__/docs-maint-pg.test.ts` | T-J-01, T-J-02, T-J-03/04/05 DB'li, T-J-07 uyarılar + `--purge-user` (`RLS_TEST_DATABASE_URL` yoksa atlanır) |
+| `__tests__/docs-sanitize.test.ts`, `docs-pdf-lint.test.ts`, `docs-plugins.test.ts` | §7, §12.5 (T-F-01…13) |
+| `__tests__/docs-authz.test.ts`, `docs-http.test.ts`, `docs-http-cors.test.ts` | §12.3 PG'siz kısım (sahte DB `docs-fake.ts`), §12.7, eklenti bağlantısı (§7.4/§7.6 uçta) |
+| `__tests__/docs-maint.test.ts` | §12.8 birim |
+| `__tests__/docs-mem.test.ts` | T-H-06 bellek tepesi, ayrı süreç (`DOCS_TEST_MEM=1`; betik `docs-mem-measure.ts`) |
+
+Gerçek PG (atılabilir küme; `RLS_TEST_DATABASE_URL` yoksa atlanır). 0021'i düşürüp kuran birden çok dosya
+aynı kümeyi paylaştığı için **`--no-file-parallelism` şart**:
+
+```
+src/__tests__/rls-testdb-setup.sh
+RLS_TEST_DATABASE_URL="$(src/__tests__/rls-testdb-setup.sh url)" CI=true npx vitest run --no-file-parallelism
+src/__tests__/rls-testdb-setup.sh stop
+```
+
+| Dosya | Kapsam |
+|---|---|
+| `__tests__/docs-migration-pg.test.ts` | T-MG-01, T-MG-02, §4.1 kısıtları |
+| `__tests__/docs-authz-pg.test.ts` | T-AZ-01 tam matris (10 kişi × 13 üst kayıt), T-AZ-02/03/04a/04b/05, T-AZ-07 SQL düzeyi, T-AZ-08/09/12/13/16 |
+| `__tests__/docs-authz-rest-pg.test.ts` | T-AZ-14 (gerçek REST, enforce saldırıları + shadow pozitif kontrolü + şablon yolu), T-AZ-15, T-AZ-11 |
+| `__tests__/docs-e2e-pg.test.ts` | uçtan uca: gerçek hazırlık + temizleyici + şifreli disk; yükle → ret → listele → indir → gizle → SA restore → sil → purge |
+| `__tests__/docs-handlers-pg.test.ts` | uç SQL'leri, T-AZ-07 uçta, F/G |
+| `__tests__/docs-maint-pg.test.ts` | §12.8 PG |
+
+Ortak PG yardımcıları: `__tests__/docs-pg-helpers.ts` (canlı küme reddi, fikstür kişileri, `seedDoc`).
 
 ## Bakım betiği (`maint.ts`, §10)
 

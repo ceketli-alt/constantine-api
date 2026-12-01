@@ -10,14 +10,18 @@
  *  6. alım semaforu (3) → gövde (Content-Length/akış sınırı 413, 240 sn / 16 KiB/s → 408) → tek `file`
  *  7. işleme semaforu (1, ≤10 sn sıra) → 503 busy
  *  8–9. sanitize (sniff + temizleyici) → 415 / 422 (access_log reject)
- *  10. DOCS_IMAGE_REENCODE=im: eklenti bu sürümde yok → 503 docs_unavailable (kapalı başarısız)
- *  11. DOCS_SCANNER=clamd: tarama (FOUND 422, hata closed → 503 / open → scan_status 'error')
+ *  10. DOCS_IMAGE_REENCODE=im: görüntü ImageMagick kum havuzunda yeniden kodlanır (reencode.ts),
+ *      çıktı yeniden sniff + §7.2'den geçer; kuyruk dolu → 503 busy, zaman aşımı → 422 sanitize_timeout
+ *  11. DOCS_SCANNER=clamd: tarama (clamd.ts scanUpload; FOUND 422, hata closed → 503 / open → scan_status 'error')
  *  12. şifrele + atomik yaz; işleme semaforu bırakılır
  *  13. Tx-2: yoklama + sayı yeniden (TOCTOU), parmak izi V'den → INSERT + access_log upload;
  *      ret ya da hata → dosya unlink (23514 → 500 internal)
  *  14. 201 Doc
  */
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { createClamdScan, scanUpload } from '../clamd.js';
+import { createReencoder, reencodeAndResanitize } from '../reencode.js';
 import { measureParent, rules } from '../authz.js';
 import { storeEncrypted, unlinkObject } from '../blobstore.js';
 import { docsJson, toDocJson, DocsHttpError } from '../http.js';
@@ -26,10 +30,10 @@ import {
 } from '../limits.js';
 import { cleanDisplayName } from '../names.js';
 import {
-  DOC_COLS, denyIn, err, unwrap, writeAccess, type DocsCtx, type DocsFullHandler, type ScanResult,
+  DOC_COLS, denyIn, err, unwrap, writeAccess, type DocsCtx, type DocsFullHandler,
 } from '../routes-shared.js';
 import {
-  DOCS_LIMITS, PARENTS, isDocKind, kindAllowed, type DocRow, type DocsTx, type ParentKind, type ScanStatus,
+  DOCS_LIMITS, PARENTS, isDocKind, kindAllowed, type DocRow, type DocsTx, type ParentKind, type SanitizeFail,
 } from '../types.js';
 import type { Context } from 'hono';
 
@@ -78,6 +82,19 @@ async function logReject(c: Context, ctx: DocsCtx, pk: ParentKind, pid: string, 
   try {
     await ctx.deps.rt.withTx(ctx.auth, (tx) => writeAccess(tx, c, ctx, { action: 'reject', pk, parentId: pid, reason }));
   } catch { /* denetim satırı en iyi çaba; ret cevabı değişmez */ }
+}
+
+/** Temizleyici reddi → access_log `reject` yazar, 415/422 (boş dosya 400) hatasını DÖNER (çağıran fırlatır). */
+async function rejectFrom(c: Context, ctx: DocsCtx, pk: ParentKind, pid: string, s: SanitizeFail): Promise<DocsHttpError> {
+  if (s.status === 415) {
+    await logReject(c, ctx, pk, pid, `type_${s.detected}`);
+    return err(415, 'unsupported_type', { detected: s.detected });
+  }
+  if (s.status === 422) {
+    await logReject(c, ctx, pk, pid, s.reason);
+    return err(422, 'rejected_content', { reason: s.reason });
+  }
+  return err(400, 'bad_request');
 }
 
 export const handleUpload: DocsFullHandler = async (c, ctx) => {
@@ -135,39 +152,32 @@ export const handleUpload: DocsFullHandler = async (c, ctx) => {
     if (!relProc) throw err(503, 'busy', { retry_after: BUSY_RETRY_S });
 
     // 8–9. sniff + temizleyici
-    const s = rt.sanitize(input, kind);
-    if (!s.ok) {
-      if (s.status === 415) {
-        await logReject(c, ctx, pk, pid, `type_${s.detected}`);
-        throw err(415, 'unsupported_type', { detected: s.detected });
-      }
-      if (s.status === 422) {
-        await logReject(c, ctx, pk, pid, s.reason);
-        throw err(422, 'rejected_content', { reason: s.reason });
-      }
-      throw err(400, 'bad_request');
-    }
+    const s0 = rt.sanitize(input, kind);
+    if (!s0.ok) throw await rejectFrom(c, ctx, pk, pid, s0);
+    let s = s0;
     ctx.log.mime = s.mime;
 
-    // 10. yeniden kodlama eklentisi bu sürümde yazılmadı (§1.3, S4) → kapalı başarısız
-    if (cfg.imageReencode !== 'off') throw err(503, 'docs_unavailable');
-
-    // 11. tarayıcı
-    let scanStatus: ScanStatus = 'not_scanned';
-    if (cfg.scanner === 'clamd') {
-      let r: ScanResult = 'error';
-      if (rt.scan) { try { r = await rt.scan(s.bytes); } catch { r = 'error'; } }
-      if (r === 'found') {
-        await logReject(c, ctx, pk, pid, 'malware_detected');
-        throw err(422, 'rejected_content', { reason: 'malware_detected' });
+    // 10. yeniden kodlama eklentisi (§7.4; PDF dokunulmaz)
+    if (cfg.imageReencode === 'im' && s.mime !== 'application/pdf') {
+      rt.reencoder ??= createReencoder({ workDir: path.join(root, 'work') });
+      const r = await reencodeAndResanitize(s, kind, rt.reencoder, rt.sanitize);
+      if (!r.ok) {
+        if (r.status === 503) throw err(503, 'busy', { retry_after: r.retry_after });
+        throw await rejectFrom(c, ctx, pk, pid, r);
       }
-      if (r === 'error') {
-        if (cfg.scannerFail === 'closed') throw err(503, 'scanner_unavailable');
-        scanStatus = 'error';
-      } else {
-        scanStatus = 'clean';
-      }
+      s = r;
     }
+
+    // 11. tarayıcı (§7.6; off → soket açılmaz)
+    const sc = await scanUpload(s.bytes, cfg, rt.scan ?? createClamdScan(cfg.scannerSocket));
+    if (!sc.ok) {
+      if (sc.status === 422) {
+        await logReject(c, ctx, pk, pid, sc.reason);
+        throw err(422, 'rejected_content', { reason: sc.reason });
+      }
+      throw err(503, 'scanner_unavailable');
+    }
+    const scanStatus = sc.scanStatus;
 
     // 12. şifrele + atomik yaz
     const id = randomUUID();

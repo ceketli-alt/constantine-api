@@ -11,6 +11,7 @@ import { readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { asciiFallbackName, contentDisposition, contentHeaders, rfc5987 } from '../docs/http.js';
 import { BODY_EXTRA_BYTES, RATE_LIMITS, Semaphore, WindowCounter, createDocsLimits } from '../docs/limits.js';
+import type { Reencoder, ReencodeOutcome } from '../docs/reencode.js';
 import {
   BOAT_A, FakeWorld, H, mkApp, mkFx, objectCount, req, rmFx, uid, upload,
   type FUser, type Fx, type TestApp,
@@ -506,11 +507,33 @@ describe('§5.4 boru hattı ret dalları', () => {
     expect([...new Uint8Array(await dl.arrayBuffer())]).toEqual([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
   });
 
-  it('DOCS_IMAGE_REENCODE=im (eklenti yok) → 503 docs_unavailable', async () => {
+  it('§7.4 DOCS_IMAGE_REENCODE=im: görüntü yeniden kodlanır (sanitizer -im6, inen bayt yeni çıktı); PDF dokunulmaz; kuyruk dolu 503 busy; zaman aşımı 422 + reject', async () => {
     const f2 = await mkFx({ DOCS_IMAGE_REENCODE: 'im' });
+    const OUT = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 9]);
+    const run = vi.fn(async (): Promise<ReencodeOutcome> => ({ ok: true, bytes: OUT }));
+    const reencoder: Reencoder = { run, busy: { active: 0, queued: 0 } };
     const m = mkWorld();
-    expect((await upload(mkApp(m.w, f2), m.cap, m.b, 'photo')).b.code).toBe('docs_unavailable');
-    expect(m.w.docs).toHaveLength(0);
+    const t = mkApp(m.w, f2, { rt: { reencoder } });
+    const r = await upload(t, m.cap, m.b, 'photo', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]), 'a.jpg');
+    expect(r.s).toBe(201);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(m.w.docs[0]!.sanitizer).toBe('jpeg-strip-v1-im6');
+    const dl = await t.app.request(`/docs/v1/files/${r.b.id}/content`, { headers: H(m.cap) });
+    expect([...new Uint8Array(await dl.arrayBuffer())]).toEqual([...OUT]);
+    // PDF yeniden kodlanmaz
+    expect((await upload(t, m.cap, m.b, 'document', PDF())).s).toBe(201);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(m.w.docs[1]!.sanitizer).toBe('pdf-lint-v2');
+    // kuyruk dolu → 503 busy (retry_after gövdede); zaman aşımı → 422 sanitize_timeout + access_log reject
+    run.mockResolvedValueOnce({ ok: false, status: 503, code: 'busy', retry_after: 5 });
+    const busy = await upload(t, m.cap, m.b, 'photo', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1]), 'b.jpg');
+    expect(busy).toMatchObject({ s: 503, b: { code: 'busy', retry_after: 5 } });
+    run.mockResolvedValueOnce({ ok: false, status: 422, code: 'rejected_content', reason: 'sanitize_timeout' });
+    const to = await upload(t, m.cap, m.b, 'photo', Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1]), 'c.jpg');
+    expect(to).toMatchObject({ s: 422, b: { code: 'rejected_content', reason: 'sanitize_timeout' } });
+    expect(m.w.access.filter((a) => a.action === 'reject').map((a) => a.reason)).toEqual(['sanitize_timeout']);
+    expect(m.w.docs).toHaveLength(2);
+    expect(await objectCount(f2.root)).toBe(2);
     await rmFx(f2);
   });
 

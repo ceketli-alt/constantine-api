@@ -160,13 +160,37 @@ export function defaultDbProbe(sql: any): DbProbe {
   };
 }
 
+/** §2.3 adım 5 ek şartı: ya bir env değeri ya da RLS_ENFORCE_TABLES'ta zorlanan bir tablo. */
+export type AuthzExtra =
+  | { kind: 'env'; key: string; value: string }
+  | { kind: 'table'; table: string; why: string };
+
 /**
- * §2.3 adım 5 ek şartları (T-AZ-14 envanteri sonucu). Bu dört tabloya RPC ya da /functions/v1
- * üzerinden kontrolsüz yazan yol bulunursa ilgili env şartı buraya eklenir, ör.
- *   { key: 'RLS_RPC_CHECKS', value: 'enforce' }.
- * Envanter henüz yapılmadı (yetki ajanı): liste boş.
+ * §2.3 adım 5 ek şartları (DOCS_AUTHZ_EXTRA): T-AZ-14 envanterinin sonucu (1 Ara 2026, kod + pg_proc
+ * okuması; ayrıntı belge-deposu/DOGRULA-RAPOR-v1.md):
+ *
+ *  - RPC_ALLOWLIST'teki 26 fonksiyondan bu dört tabloya yazan TEK yol `generate_recurring_expenses`
+ *    (SECURITY DEFINER → `_rpc0020_generate_recurring_expenses`): `recurring_expense_templates`
+ *    satırlarından `expenses`'e INSERT eder; `boat_id := default_boat_id`, `created_by := şablonun
+ *    created_by`'ı, `status` `auto_approve`'a göre `approved` olabilir. Aynı fonksiyon her gece
+ *    cron-scheduler'dan da (constantine_user) çağrılır. `app_rpc_check` bu ad için rol şartı koymaz
+ *    (yalnız pasif hesap) → `RLS_RPC_CHECKS=enforce` bu yolu KAPATMAZ. Yolu kapatan şablon tablosunun
+ *    yazma kuralıdır: enforce'ta `crm_recurring_expense_templates_ins/upd` yalnız SA ya da
+ *    `default_boat_id` teknesinin ortağı. Şablon tablosu RLS_ENFORCE_TABLES dışında kalırsa
+ *    (RLS_MODE=enforce'ta rol kapısı tayfa/kaptan/muhasebeyi durdurur ama) başka teknenin ORTAĞI
+ *    REST'le yabancı tekneye şablon yazıp (created_by := kendisi) o teknede yeni bir gidere "sahip"
+ *    olur (V, kendi girdiği gider dalı) ve oraya yüklenen fişleri görür; shadow'da bunu girişli
+ *    herkes yapar. Bu yüzden şablon tablosu da enforce'ta olmalı (docs-authz-rest-pg.test.ts).
+ *  - /functions/v1 altında bu dört tabloya doğrudan yazan işleyici yok. `cron-recurring` (yalnız ADMIN)
+ *    aynı `generate_recurring_expenses`'i çağırır: kaynak yine şablon tablosu, aynı şartla kapanır.
+ *    `admin-set-password` (yalnız SA) yeni auth.users açabilir → handle_new_user → atamasız profil;
+ *    yetki açmaz.
+ *  - Bu dört tabloya yazan tetikleyici (başka tablodan) yok; `restore_deleted_record` /
+ *    `_restore_archived_row` RPC_ALLOWLIST'te değil.
  */
-export const DOCS_AUTHZ_EXTRA: ReadonlyArray<{ key: string; value: string }> = [];
+export const DOCS_AUTHZ_EXTRA: ReadonlyArray<AuthzExtra> = [
+  { kind: 'table', table: 'recurring_expense_templates', why: 'generate_recurring_expenses → expenses (created_by/boat_id şablondan)' },
+];
 
 /** Yetkinin dayandığı tablolar (§2.3 adım 5, SEC-1). */
 export const AUTHZ_INPUT_TABLES = ['expenses', 'breakdowns', 'boat_assignments', 'profiles'] as const;
@@ -177,7 +201,10 @@ export function authzInputsEnforced(env: Env, guardVersion: number | null): bool
   if (cfg.mode !== 'enforce') return false;
   for (const t of AUTHZ_INPUT_TABLES) if (!isEnforcedTable(cfg, t)) return false;
   if (guardVersion === null || guardVersion < REQUIRED_GUARD_VERSION) return false;
-  for (const x of DOCS_AUTHZ_EXTRA) if ((env[x.key] ?? '').trim().toLowerCase() !== x.value) return false;
+  for (const x of DOCS_AUTHZ_EXTRA) {
+    if (x.kind === 'table' && !isEnforcedTable(cfg, x.table)) return false;
+    if (x.kind === 'env' && (env[x.key] ?? '').trim().toLowerCase() !== x.value) return false;
+  }
   return true;
 }
 
@@ -195,6 +222,8 @@ export interface ReadinessDeps {
   now?: () => number;
   /** Dizin ve anahtarlık sahibi (üretimde root = 0). */
   expectedUid?: number;
+  /** DOCS_IMAGE_REENCODE=im iken `work/` sahibi (üretimde nobody = 65534, §3.1). */
+  workUid?: number;
 }
 
 export const READINESS_RETRY_MS = 60_000;
@@ -226,6 +255,9 @@ export async function checkReadiness(deps: ReadinessDeps): Promise<Readiness> {
     await checkOwnedDir(root, uid);
     await checkOwnedDir(path.join(root, 'objects'), uid);
     await checkOwnedDir(path.join(root, 'tmp'), uid);
+    // §3.1 work/ (nobody 0700) yalnız yeniden kodlama eklentisi açıkken gerekir; yoksa ImageMagick
+    // geçici dosya yazamaz ve her görüntü 422 alırdı → kapalı başarısızlık burada.
+    if (cfg.imageReencode === 'im') await checkOwnedDir(path.join(root, 'work'), deps.workUid ?? 65534);
 
     // 2. Anahtarlık + DOCS_KEK_ID
     const keyring = await readKeyring({ file: cfg.keyringFile, kekIdRaw: cfg.kekIdRaw, expectedUid: uid });

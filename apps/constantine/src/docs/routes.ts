@@ -177,6 +177,7 @@ export function registerDocsRoutes(app: Hono<any, any, any>, opts: RegisterOpts 
     freeMb: o.freeMb ?? ((root: string) => defaultFreeMb(root)),
     rss: o.rss ?? defaultRss,
     scan: o.scan,
+    reencoder: o.reencoder,
     readLastMaint: o.readLastMaint ?? readLastMaintFile,
   };
   const deps: DocsDepsFull = { env, sql, now, readiness, rate: opts.rate ?? limits.rate, rt };

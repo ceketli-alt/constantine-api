@@ -8,11 +8,12 @@ import type { Context } from 'hono';
 import type { DocsProbes } from './authz.js';
 import { DocsHttpError, type DocsErrorCode } from './http.js';
 import type { DocsLimits } from './limits.js';
+import type { Reencoder } from './reencode.js';
 import type {
   DocKind, DocRow, DocsAuth, DocsDeps, DocsRequestCtx, DocsTx, ParentKind, SanitizeFn,
 } from './types.js';
 
-/** Tarayıcı eklentisi sözleşmesi (§7.6; scanner.ts). */
+/** Tarayıcı eklentisi sözleşmesi (§7.6; clamd.ts `createClamdScan` bu imzayı döner). */
 export type ScanResult = 'clean' | 'found' | 'error';
 export type ScanFn = (bytes: Uint8Array) => Promise<ScanResult>;
 
@@ -25,8 +26,16 @@ export interface DocsRuntime {
   freeMb: (root: string) => Promise<number>;
   /** process RSS (bayt). */
   rss: () => number;
-  /** DOCS_SCANNER=clamd iken bağlanır; yoksa tarama "error" sayılır (§7.6 FAIL kipi). */
+  /**
+   * §7.6 tarayıcı. Verilmezse DOCS_SCANNER=clamd iken `createClamdScan(DOCS_SCANNER_SOCKET)`
+   * (clamd.ts) kullanılır; DOCS_SCANNER=off iken hiç çağrılmaz (soket açılmaz).
+   */
   scan?: ScanFn;
+  /**
+   * §7.4 yeniden kodlayıcı (semafor 1 + kuyruk 3 örnek başına). Verilmezse DOCS_IMAGE_REENCODE=im
+   * iken ilk görüntü yüklemesinde `createReencoder({ workDir: <DOCS_DIR>/work })` bir kez kurulur.
+   */
+  reencoder?: Reencoder;
   /** `LAST_MAINT` (bakım durumu JSON'u; yoksa null). */
   readLastMaint: (root: string) => Promise<unknown>;
 }
