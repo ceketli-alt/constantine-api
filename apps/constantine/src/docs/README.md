@@ -1,4 +1,4 @@
-# src/docs — özel belge deposu (SPEC-DOCS Sürüm 2)
+# src/docs — özel belge deposu (SPEC-DOCS Sürüm 3)
 
 Şartname: `/root/crystall-erp-uyarlama/belge-deposu/SPEC-DOCS.md`. Bu dosya modül sınırlarını ve
 modüller arası sözleşmeyi anlatır; kural şartnamededir.
@@ -11,6 +11,8 @@ modüller arası sözleşmeyi anlatır; kural şartnamededir.
   `mkdir`, zamanlayıcı, `console` yok. `docs-import-pure.test.ts` dizindeki her dosyayı kendiliğinden
   import edip bunu ölçer; yeni dosya da kapsanır.
 - `maint.ts` `server.ts` tarafından **hiç** import edilmez.
+- `pdf-lint-worker-entry.mjs` düz JS'tir ve yalnız worker olarak yüklenir (üst düzeyde çözümleme kancası
+  kurar); hiçbir modül onu import etmez. Worker yalnız bayrak açıkken bir PDF yüklemesinde başlar.
 - Golden snapshot değişmez (`vitest -u` yasak); `rls-off-golden.test.ts` `OFF_KEYS`'e yalnız
   `DOCS_STORE` eklendi.
 - `[docs]` satırına dosya adı, `parent_id`, IP, gövde, hata yığını yazılmaz: yalnız `log.ts`
@@ -34,8 +36,9 @@ modüller arası sözleşmeyi anlatır; kural şartnamededir.
 | `routes-shared.ts` | tam | `DocsRuntime` (tx, yoklamalar, kovalar, temizleyici, statfs, RSS, `scan`, `reencoder`; testte sahtelenir), satır okuma, `access_log`, `denyIn` ret kalıbı |
 | `handlers/*.ts` | tam | status, liste + çöp listesi, yükleme (§5.4 adım 1–14), indirme, silme/gizleme, restore/yeniden bağla, purge, stats |
 | `authz.ts` | tam | `withDocsTx` (§6.3), `asCrmRest`, V/W/C/P/G yoklamaları, `measureParent`, saf `rules` (liste `can_delete` = DELETE kararı, MAT-3) |
-| `limits.ts` | tam | §5.6 kovaları, semaforlar (alım 3 / işleme 1 / indirme 2), kullanıcı yükleme kilidi, RSS bekçisi (420 MB), `readBodyGuarded`, `streamWithRelease` |
-| `sanitize*.ts`, `pdf-lexer.ts`, `pdf-lint.ts` | tam | §7.1 sniff, jpeg-strip-v1, png-strip-v1, pdf-lint-v2 |
+| `limits.ts` | tam | §5.6 kovaları, semaforlar (alım 3 / işleme 1 / indirme 2), kullanıcı yükleme kilidi, **[v3]** kullanıcı indirme kilidi (1), RSS bekçisi (420 MB), `readBodyGuarded`, `streamWithRelease` |
+| `sanitize*.ts`, `pdf-lexer.ts`, `pdf-lint.ts` | tam | §7.1 sniff, jpeg-strip-v1, png-strip-v1, pdf-lint-v2 (**[v3]** okuyucu ofsetleri başlığa denk gelmeli, sözcük çözümleyici gözüyle gizli başlık, doğrusal zaman + yapı tavanları) |
+| `pdf-lint-worker.ts`, `pdf-lint-worker-entry.mjs` | tam | **[v3, SEC-2]** `lintPdfIsolated`: PDF denetimi ayrı worker_thread'de, 5 sn duvar saati + yığın tavanı; yükleme yolu `sanitizeIsolated` ile kullanır |
 | `reencode.ts` | tam, varsayılan kapalı | §7.4 ImageMagick kum havuzu (`DOCS_IMAGE_REENCODE=im`); yükleme adım 10'a bağlı (`rt.reencoder` yoksa ilk görüntüde `<DOCS_DIR>/work` ile kurulur). Ek `-im6` (şartname `+im6`; §4.1 kısıtı `+`'ya izin vermiyor) |
 | `clamd.ts` | tam, varsayılan kapalı | §7.6 INSTREAM istemcisi (şartnamede `scanner.ts`); yükleme adım 11 `scanUpload(..., rt.scan ?? createClamdScan(DOCS_SCANNER_SOCKET))`; `off` iken soket açılmaz |
 | `maint.ts` | tam | Bakım betiği (§10): gece işi, `--dry-run`, `--init --key`, `--purge-user [--yes]`, `LAST_MAINT`; ayrı süreç, aşağıya bkz. |
@@ -54,6 +57,8 @@ export function sanitize(bytes: Uint8Array, declaredKind: DocKind): SanitizeResu
 ```
 
 - Saf ve eşzamanlı; fs/ağ/log/zamanlayıcı yok; girdi tamponunu değiştirmez.
+- **[v3, SEC-2]** Yükleme yolunun varsayılanı `sanitizeIsolated(bytes, kind)`: aynı sonuç, ama PDF denetimi
+  worker'da ve süre sınırlı (aşım → 422 `pdf_too_complex`). `SanitizeFn` bu yüzden Promise dönebilir.
 - Tür ilk baytlardan (§7.1). `declaredKind` yalnız politika içindir; MIME'yi belirlemez.
 - `sanitizer` DB kısıtına uymalı: `^[a-z0-9-]{1,32}$` (`jpeg-strip-v1`, `png-strip-v1`, `pdf-lint-v2`;
   ImageMagick eklentisi `-im6` ekler: şartname §7.4 `+im6` der ama §4.1 kısıtı `+`'ya izin vermez).
@@ -123,6 +128,7 @@ Birim (PG'siz, varsayılan koşu): `CI=true npx vitest run`.
 | `__tests__/docs-config.test.ts` | T-CFG-01…04, DOCS_AUTHZ_EXTRA, bugünkü canlı RLS env'i (shadow) → `authz_inputs_not_enforced`, `work/` denetimi, ortak ön adımlar |
 | `__tests__/docs-crypto.test.ts` | T-C-01…06, T-D-01…03, §3.2, §11 |
 | `__tests__/docs-sanitize.test.ts`, `docs-pdf-lint.test.ts`, `docs-plugins.test.ts` | §7, §12.5 (T-F-01…13) |
+| `__tests__/docs-pdf-worker.test.ts` | **[v3, SEC-2]** worker'da denetim, süre aşımı, olay döngüsü serbest |
 | `__tests__/docs-authz.test.ts`, `docs-http.test.ts`, `docs-http-cors.test.ts` | §12.3 PG'siz kısım (sahte DB `docs-fake.ts`), §12.7, eklenti bağlantısı (§7.4/§7.6 uçta) |
 | `__tests__/docs-maint.test.ts` | §12.8 birim |
 | `__tests__/docs-mem.test.ts` | T-H-06 bellek tepesi, ayrı süreç (`DOCS_TEST_MEM=1`; betik `docs-mem-measure.ts`) |
@@ -158,8 +164,9 @@ Ortak PG yardımcıları: `__tests__/docs-pg-helpers.ts` (canlı küme reddi, fi
 - Tek DB bağlantısı (`max: 1`, `lock_timeout` 5 sn); `--dry-run` ve `--purge-user` (yalnız liste)
   oturumu `default_transaction_read_only` ile açar. Her adım ayrı try; hata sayılır, sonraki adım çalışır.
 - Kilit: cron'daki `flock` + `<DOCS_DIR>/maint.lock` (O_EXCL, pid; sahibi ölmüşse devralınır).
-- Ek koruma (yalnız daraltır): satırsız dosya silme (adım 4) ve aynada satırsız budama (adım 5b) aday
-  sayısı `max(20, dosyaların yarısı)`'nı aşarsa silmez, ALARM yazar (boş tablo / yanlış DB'ye karşı).
+- Ek koruma (yalnız daraltır): satırsız dosya silme (adım 4) ve aynada satırsız budama (adım 5b), aday
+  varken satır özeti boşsa ya da aday sayısı dosyaların en az yarısıysa silmez, ALARM yazar (boş tablo /
+  yanlış DB'ye karşı). **[v3, REG-3]** Alt sınır yok; adım 4 takılırsa aynı koşuda 5b de atlanır.
 - Çıkış: 0 (tamam ya da yalnız kota uyarısı), 1 (adım hatası, ALARM, kilit dolu), 2 (argüman).
 - Çıktı `[docs-maint] …`; hata yalnız kod (`42P01`, `ENOENT`); dosya adı, `parent_id`, SQL ayrıntısı yok.
 

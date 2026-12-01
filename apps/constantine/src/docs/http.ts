@@ -13,7 +13,7 @@ export type DocsErrorCode =
   | 'body_timeout' | 'too_many_files' | 'parent_missing' | 'not_deleted' | 'purged' | 'too_large'
   | 'unsupported_type' | 'rejected_content' | 'rate_limited' | 'daily_quota' | 'trash_quota'
   | 'upload_in_progress' | 'integrity_error' | 'internal' | 'busy' | 'docs_unavailable'
-  | 'scanner_unavailable' | 'insufficient_storage';
+  | 'scanner_unavailable' | 'insufficient_storage' | 'method_not_allowed';
 
 /** Kısa Türkçe mesajlar (kullanıcıya gösterilebilir; ad/yol/SQL yok). */
 export const DOCS_MESSAGES: Record<DocsErrorCode, string> = {
@@ -40,6 +40,7 @@ export const DOCS_MESSAGES: Record<DocsErrorCode, string> = {
   docs_unavailable: 'Belge deposu şu an kullanılamıyor.',
   scanner_unavailable: 'Dosya taraması şu an yapılamıyor.',
   insufficient_storage: 'Depolama alanı yetersiz.',
+  method_not_allowed: 'Bu yöntem desteklenmiyor.',
 };
 
 export interface DocsErrorExtra {

@@ -327,10 +327,18 @@ describe('T-CFG-04 yetki girdileri zorlanıyor mu (SEC-1)', () => {
       expect(notReadyLines()).toEqual(['[docs] hazır değil: authz_inputs_not_enforced']);
     });
   }
-  it('app_guard_version()=1 → 503 (adım 4 db)', async () => {
+  it('app_guard_version()=1 → 503, log authz_inputs_not_enforced (Sürüm 3 CONF-2: §12.2 T-CFG-04 ile aynı)', async () => {
     const fx = await fixture();
-    expect(await stepOf(fx.env, probeOf({ guardVersion: 1 }))).toBe('db');
+    expect(await stepOf(fx.env, probeOf({ guardVersion: 1 }))).toBe('authz_inputs_not_enforced');
     expect(authzInputsEnforced(fx.env, 1)).toBe(false);
+    logs = [];
+    await expectAll503(mkApp(fx.env, probeOf({ guardVersion: 1 })).app);
+    expect(notReadyLines()).toEqual(['[docs] hazır değil: authz_inputs_not_enforced']);
+  });
+  it('app_guard_version() ölçülemiyor (null) → 503 (adım 4 db)', async () => {
+    const fx = await fixture();
+    expect(await stepOf(fx.env, probeOf({ guardVersion: null }))).toBe('db');
+    expect(authzInputsEnforced(fx.env, null)).toBe(false);
   });
   it('DOCS_AUTHZ_EXTRA (T-AZ-14): dört tablo enforce ama recurring_expense_templates shadow → 503 authz_inputs_not_enforced', async () => {
     const fx = await fixture();

@@ -154,7 +154,7 @@ export async function reencodeAndResanitize(
   first: SanitizeOk,
   kind: DocKind,
   reencoder: Reencoder,
-  sanitize: (b: Uint8Array, k: DocKind) => SanitizeResult,
+  sanitize: (b: Uint8Array, k: DocKind) => SanitizeResult | Promise<SanitizeResult>,
 ): Promise<ReencodeFlowResult> {
   if (first.mime === 'application/pdf') return first;
   const r = await reencoder.run(first.bytes, first.mime);
@@ -162,7 +162,7 @@ export async function reencodeAndResanitize(
     if (r.status === 503) return r;
     return { ok: false, status: 422, code: 'rejected_content', reason: r.reason } satisfies SanitizeFail;
   }
-  const second = sanitize(r.bytes, kind);
+  const second = await sanitize(r.bytes, kind);
   if (!second.ok) return second;
   if (second.mime !== first.mime) return { ok: false, status: 422, code: 'rejected_content', reason: 'image_corrupt' };
   return { ...second, sanitizer: `${first.sanitizer}${REENCODE_SUFFIX}` };

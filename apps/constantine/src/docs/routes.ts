@@ -29,7 +29,7 @@ import { DocsHttpError, docsError, docsErrorFrom, normUuid } from './http.js';
 import { createDocsLimits, defaultRss } from './limits.js';
 import { logDocsEvent, logDocsOp } from './log.js';
 import type { DocsCtx, DocsDepsFull, DocsFullHandler, DocsRuntime } from './routes-shared.js';
-import { sanitize as defaultSanitize } from './sanitize.js';
+import { sanitizeIsolated as defaultSanitize } from './sanitize.js';
 import { DOCS_LIMITS, isParentKind, type DocsAuth, type DocsDeps, type DocsLogFields, type DocsOp, type RateBucket } from './types.js';
 import { handleStatus } from './handlers/status.js';
 import { handleList } from './handlers/files-list.js';
@@ -118,6 +118,13 @@ function opFor(r: DocsRoute, status: number, log: Partial<DocsLogFields>): DocsO
 }
 
 async function runDocsRoute(c: Context, r: DocsRoute, deps: DocsDepsFull): Promise<Response> {
+  // [Sürüm 3, SEC-3/REG-1] Hono HEAD'i GET işleyicisiyle cevaplar ve gövde akışını okumadan atar: indirme
+  // semaforu 120 sn tutulur, belge çözülür, yanıltıcı `download` satırı yazılır. HEAD hiçbir işe girmeden
+  // (giriş, tx, semafor, çözme, log) 405 alır.
+  if (c.req.method === 'HEAD') {
+    c.header('Allow', r.method);
+    return docsError(c, 405, 'method_not_allowed');
+  }
   const t0 = deps.now();
   const log: Partial<DocsLogFields> = {};
   let res: Response;

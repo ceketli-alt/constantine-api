@@ -152,7 +152,7 @@ export const handleUpload: DocsFullHandler = async (c, ctx) => {
     if (!relProc) throw err(503, 'busy', { retry_after: BUSY_RETRY_S });
 
     // 8–9. sniff + temizleyici
-    const s0 = rt.sanitize(input, kind);
+    const s0 = await rt.sanitize(input, kind);
     if (!s0.ok) throw await rejectFrom(c, ctx, pk, pid, s0);
     let s = s0;
     ctx.log.mime = s.mime;

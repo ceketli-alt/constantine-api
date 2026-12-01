@@ -381,6 +381,38 @@ describe.skipIf(!enabled)('bakım betiği gerçek PG (RLS_TEST_DATABASE_URL)', (
     expect((await run(['--purge-user', user, '--yes'])).out).toContain('0 belge kripto-silindi');
   });
 
+  it('Sürüm 3 REG-3: 0021 down/up sonrası boş tablo + küçük depo → gece işi hiçbir dosyayı ve ayna kopyasını silmez; ALARM orphan_guard', async () => {
+    const list = async (b: string): Promise<string[]> => {
+      const out: string[] = [];
+      const walk = async (d: string, rel: string) => {
+        for (const e of await readdir(d, { withFileTypes: true })) {
+          if (e.isDirectory()) await walk(path.join(d, e.name), `${rel}${e.name}/`);
+          else out.push(`${rel}${e.name}`);
+        }
+      };
+      await walk(b, '');
+      return out.sort();
+    };
+    // Küçük depo: 10–15 dosya (eski max(20, yarı) korumasının altında); fazlası test dizininden kaldırılır.
+    for (const k of (await list(path.join(root, 'objects'))).slice(15)) await rm(path.join(root, 'objects', k));
+    for (const k of (await list(mirror)).slice(15)) await rm(path.join(mirror, k));
+    const objs = await list(path.join(root, 'objects'));
+    const mir = await list(mirror);
+    for (const n of [objs.length, mir.length]) { expect(n).toBeGreaterThanOrEqual(10); expect(n).toBeLessThanOrEqual(15); }
+    const old = (Date.now() - 30 * DAY) / 1000;             // hepsi adım 4 / 5b yaş eşiğinin üstünde
+    for (const k of objs) await utimes(path.join(root, 'objects', k), old, old);
+    for (const k of mir) await utimes(path.join(mirror, k), old, old);
+    forceDown();
+    psql(['-f', path.join(MIG, '0021_docs_store.sql')]);
+    expect((await sql`select count(*)::int as n from docs.documents`)[0]!.n).toBe(0);
+    const r = await run([], { DOCS_STORE: 'on' });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('ALARM orphan_guard');
+    expect(r.out).toContain('4 orphans: 0 dosya silindi');
+    expect(await list(path.join(root, 'objects'))).toEqual(objs);
+    expect(await list(mirror)).toEqual(mir);
+  });
+
   it('§11: betik çıktısında display_name ve parent_id geçmez', () => {
     const all = outAll.join('\n');
     for (const d of Object.values(D)) {

@@ -154,6 +154,8 @@ export interface DocsLimits {
   /** 403/404 cevabından sonra çağrılır; sınır aşılınca tek `[docs] deny_burst` satırı. */
   noteDeny(userId: string): void;
   userUpload: KeyLock;
+  /** [Sürüm 3, SEC-3] Kullanıcı başına eşzamanlı indirme 1: tek hesap global iki yuvayı birden tutamaz. */
+  userDownload: KeyLock;
   recv: Semaphore;
   process: Semaphore;
   download: Semaphore;
@@ -212,6 +214,7 @@ export function createDocsLimits(o: LimitsOpts = {}): DocsLimits {
       if (n === RATE_LIMITS.denyPerUser) logDocsEvent('deny_burst', { user: userId });
     },
     userUpload: new KeyLock(),
+    userDownload: new KeyLock(),
     recv,
     process: proc,
     download: dl,

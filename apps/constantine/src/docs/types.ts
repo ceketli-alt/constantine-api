@@ -61,6 +61,9 @@ export const DOCS_LIMITS = {
   rssGuardBytes: 420 * 1024 * 1024,
   pdfInflateBudget: 16 * 1024 * 1024,
   pdfInflatePerStream: 8 * 1024 * 1024,
+  /** [Sürüm 3, SEC-2] PDF denetimi worker'da; duvar saati sınırı (başlatma dahil) ve yığın tavanı. */
+  pdfLintTimeoutMs: 5_000,
+  pdfLintWorkerHeapMb: 192,
   slowOpMs: 5_000,
   slowBodyMs: 60_000,
   dailyFiles: 100,
@@ -153,8 +156,12 @@ export type SanitizeFail =
   | { ok: false; status: 422; code: 'rejected_content'; reason: RejectReason };
 export type SanitizeResult = SanitizeOk | SanitizeFail;
 
-/** sanitize(bytes, declaredKind): saf, eşzamanlı; fs/ağ/log yok. declaredKind yalnız politika içindir, tür sniff'ten gelir. */
-export type SanitizeFn = (bytes: Uint8Array, declaredKind: DocKind) => SanitizeResult;
+/**
+ * sanitize(bytes, declaredKind): fs/ağ/log yok. declaredKind yalnız politika içindir, tür sniff'ten gelir.
+ * [Sürüm 3, SEC-2] Yükleme yolundaki varsayılan (`sanitizeIsolated`) PDF denetimini worker'da koşturduğu için
+ * Promise dönebilir; `sanitize` (saf, eşzamanlı) aynı sözleşmeye uyar.
+ */
+export type SanitizeFn = (bytes: Uint8Array, declaredKind: DocKind) => SanitizeResult | Promise<SanitizeResult>;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // (b) authz.ts sözleşmesi (§6.2, §6.3)

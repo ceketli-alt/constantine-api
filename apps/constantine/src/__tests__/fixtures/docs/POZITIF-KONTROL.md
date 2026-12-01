@@ -49,16 +49,21 @@ Betik testlerin dışında bir kez koşuldu. pdfjs-dist API'ye bağımlılık ol
 | `fake_endstream_in_string`, SEC-4 (f) | `{OpenAction:[…]}` | `pdf_active_content` |
 | `objstm_offset_into_comment` (ek) | `{OpenAction:[…]}`: doğrusal okumada yorum görünen yer, pdf.js'in başlık ofsetiyle okuduğu yerde sözlük | `pdf_active_content` |
 | `hidden_object_in_stream` (ek) | `{OpenAction:[…]}`: bozuk startxref kurtarma kipini açıyor, pdf.js akış verisindeki "5 0 obj"yi dizinliyor | `pdf_unscannable` |
+| `hidden_object_comment` (Sürüm 3, SEC-1) | `{OpenAction:["app.alert(1)"]}`: normal kip; xref `n` girişi akış verisindeki `5 0 %x⏎obj`'ye gösteriyor, pdf.js yorumu atlayıp nesneyi okuyor | `pdf_unscannable` (Sürüm 2: `ok`) |
+| `hidden_object_nul` (Sürüm 3, SEC-1) | `{OpenAction:["app.alert(1)"]}`: aynı, başlık `5\0 0\0obj` (NUL PDF boşluğu) | `pdf_unscannable` (Sürüm 2: `ok`) |
 | `embedded_file` | `getAttachments` → `{"a.exe":…}` | `pdf_active_content` |
 | `launch`, `submit_form`, `goto_remote`, `xfa` | Bu API'lerde görünmüyor | `pdf_active_content` |
 | `encrypted`, `encrypted_hex` (`/Encr#79pt`) | `PasswordException` (şifreli sayılıyor) | `pdf_encrypted` |
 
 `launch`, `submit_form`, `goto_remote` ve `xfa` fikstürlerindeki eylem adları sözlükte açıkça duruyor. pdf.js bunları yürütmüyor ya da API'de göstermiyor; bu fikstürler yalnız ad listesi kuralını (§7.3 adım 8) sınıyor.
 
-İki satır şartnamenin kelimesi kelimesine uygulanmasının atlatılabildiğini gösteriyor:
+Dört satır şartnamenin kelimesi kelimesine uygulanmasının atlatılabildiğini gösteriyor:
 
 - `objstm_offset_into_comment`: pdf.js nesne akışı nesnelerini başlıktaki ofsetlerden ayrıştırıyor. Bu yüzden pdf-lint-v2 her nesneyi ayrıca o ofsetten de ayrıştırıyor.
 - `hidden_object_in_stream`: pdf.js kurtarma kipinde ham dosyada `\d+\s+\d+\s+obj` arıyor. Bu yüzden pdf-lint-v2 metinde bulunan her nesne başlığının, sözcük çözümleyicinin tanıdığı gerçek bir başlık olmasını istiyor.
+- `hidden_object_comment`, `hidden_object_nul` (Sürüm 3, SEC-1): normal kipte okuyucu nesneyi xref ofsetinden kendi sözcük çözümleyicisiyle okur; bu çözümleyici yorumu ve NUL'u boşluk sayar, JS `\s` regex'i saymaz. Sürüm 2 denetimi yalnız regex biçimini arıyordu ve xref ofsetlerine hiç bakmıyordu. Sürüm 3: (1) startxref, trailer /Prev ve /XRefStm, klasik xref'in her `n` girişi ve xref akışının tip-1 satırları ile /Prev'i, boşluk/yorum atlandıktan sonra tam olarak tanınmış bir nesne başlığına (xref göstericileri için üst düzey `xref`'e de) denk gelmeli; (2) gizli başlık taraması bir kez de PDF sözcük çözümleyicisinin gözüyle (NUL dahil boşluk, yorum, işaretli/ondalık sayı) yapılıyor. pdf.js kontrolü 1 Ara 2026, pdfjs-dist 5.4.530, fikstürler `pdf-attacks.ts`'ten üretilip `getJSActions()` ile; ikisinde de `{"OpenAction":["app.alert(1)"]}`.
+
+Yanlış ret ölçümü (Sürüm 3 değişikliği, 1 Ara 2026): sunucudaki yerel 1 812 PDF (teklif, voucher, broşür, mevzuat, tedarikçi belgeleri; 15 MiB altı) Sürüm 2 ve Sürüm 3 lint'iyle karşılaştırıldı. Sonucu değişen dosya yalnız dört SEC-1 kavram kanıtı (hepsi `ok` → `pdf_unscannable`); gerçek dosyalarda yeni ret 0. En yavaş dosya ~0,6 sn (değişmedi).
 
 ### Meşru fikstürler
 

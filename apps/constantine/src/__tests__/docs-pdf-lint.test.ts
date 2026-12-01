@@ -336,3 +336,102 @@ describe('T-F-09 meşru PDF\'ler → kabul (yanlış ret ölçümü)', () => {
     expect(r(buf)).toBe('ok');
   });
 });
+
+describe('Sürüm 3 SEC-1: okuyucu ofsetleri ve sözcük çözümleyici gözüyle gizli başlık', () => {
+  it('xref `n` girişi akış verisindeki yorumla/NUL ile bölünmüş başlığa gösteriyor → unscannable (pdf.js JS görüyor, POZITIF-KONTROL.md)', () => {
+    expect(r(PDF_ATTACKS.hidden_object_comment!())).toBe('pdf_unscannable');
+    expect(r(PDF_ATTACKS.hidden_object_nul!())).toBe('pdf_unscannable');
+  });
+
+  it('akış verisinde işaretli/ondalık sayılı ya da yorumlu başlık (xref göstermese de) → unscannable', () => {
+    for (const hdr of ['+5 0 obj', '5 0. obj', '5 %a\n%b\n0 %c\nobj', '5 0%x\nobj', '5\x00\x000\x00\x00obj']) {
+      const p = base(new PdfBuilder(), '');
+      p.stream(6, '', `BT ET\n${hdr}\n<< >>\nendobj\n`);
+      expect([JSON.stringify(hdr), r(p.finishTable('/Root 1 0 R'))]).toEqual([JSON.stringify(hdr), 'pdf_unscannable']);
+    }
+  });
+
+  it('xref `n` girişi başlık olmayan bir yere (sözlük ortası) gösteriyor → unscannable', () => {
+    const p = base(new PdfBuilder(), '/OpenAction 5 0 R');
+    p.obj(5, '<< /S /GoTo /D [3 0 R /Fit] >>');
+    p.offsets.set(5, p.offsets.get(5)! + 9);
+    expect(lintPdf(p.finishTable('/Root 1 0 R'))).toEqual({ ok: false, reason: 'pdf_unscannable', detail: 'xref entry offset' });
+  });
+
+  it('startxref akış verisinde saklı sahte xref tablosuna gösteriyor → unscannable', () => {
+    const p = base(new PdfBuilder(), '');
+    const decoy = 'xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\n';
+    const at = p.size + enc(`6 0 obj\n<<  /Length ${decoy.length} >>\nstream\n`).length;
+    p.stream(6, '', decoy);
+    const real = p.finishTable('/Root 1 0 R');
+    const txt = Buffer.from(real).toString('latin1');
+    const forged = txt.replace(/startxref\n\d+\n%%EOF\n$/, `startxref\n${at}\n%%EOF\n`);
+    expect(r(enc(txt))).toBe('ok');
+    expect(lintPdf(enc(forged))).toEqual({ ok: false, reason: 'pdf_unscannable', detail: 'xref offset' });
+  });
+
+  it('trailer /Prev ve /XRefStm akış verisine gösteriyor → unscannable', () => {
+    for (const key of ['Prev', 'XRefStm']) {
+      const p = base(new PdfBuilder(), '');
+      const at = p.offsets.get(4)! + enc('4 0 obj\n<<  /Length 5 >>\nstream\n').length;
+      expect([key, r(p.finishTable(`/Root 1 0 R /${key} ${at}`))]).toEqual([key, 'pdf_unscannable']);
+    }
+  });
+
+  it('xref akışının tip-1 satırı ve /Prev\'i başlık dışına gösteriyor → unscannable', () => {
+    const p = base(new PdfBuilder(), '');
+    p.offsets.set(3, p.offsets.get(3)! + 2);
+    expect(lintPdf(p.finishXrefStream(7, '/Root 1 0 R'))).toEqual({ ok: false, reason: 'pdf_unscannable', detail: 'xref stream entry offset' });
+    const q = base(new PdfBuilder(), '');
+    expect(r(q.finishXrefStream(7, `/Root 1 0 R /Prev ${q.offsets.get(4)! + 20}`))).toBe('pdf_unscannable');
+  });
+
+  it('startxref dosya dışına → unscannable', () => {
+    const txt = Buffer.from(simplePdf()).toString('latin1').replace(/startxref\n\d+\n/, 'startxref\n99999999\n');
+    expect(r(enc(txt))).toBe('pdf_unscannable');
+  });
+
+  it('hoşgörü: ofset başlıktan önceki boşluğa/yoruma denk gelirse kabul (okuyucu aynı nesneyi okur)', () => {
+    const p = base(new PdfBuilder(), '/OpenAction 5 0 R');
+    const before = p.size;
+    p.raw('\r\n % ara yorum\n\n');
+    p.obj(5, '<< /S /GoTo /D [3 0 R /Fit] >>');
+    p.offsets.set(5, before);
+    expect(r(p.finishTable('/Root 1 0 R'))).toBe('ok');
+    const q = base(new PdfBuilder(), '');
+    expect(r(q.finishTable('/Root 1 0 R /Prev 0'))).toBe('ok'); // 0 → %PDF yorumları atlanır → 1 0 obj
+  });
+});
+
+describe('Sürüm 3 SEC-2: doğrusal zaman ve yapı tavanları', () => {
+  /** n küçük akış (hepsi /First'lü aday) + n tip-2 satırlı xref akışı (startxref doğru). */
+  function manyContainers(n: number): Uint8Array {
+    let s = '%PDF-1.7\n';
+    for (let i = 1; i <= n; i++) s += `${i} 0 obj<</First 0/Length 0>>stream\n\nendstream\nendobj\n`;
+    const rows = Buffer.alloc(n * 5);
+    for (let i = 1; i <= n; i++) { rows[(i - 1) * 5] = 2; rows.writeUInt32BE(i, (i - 1) * 5 + 1); }
+    const z = deflateSync(rows);
+    const at = s.length;
+    return cat(s, `${n + 1} 0 obj<</Type/XRef/W[1 4 0]/Index[1 ${n}]/Size ${n + 1}/Filter/FlateDecode/Length ${z.length}>>stream\n`, z,
+      `\nendstream\nendobj\nstartxref\n${at}\n%%EOF\n`);
+  }
+
+  it('19 000 kap × 19 000 akış: kap denetimi Map ile, ikinci dereceden değil (eski kod ~1,6 sn)', () => {
+    const b = manyContainers(19_000);
+    const t0 = performance.now();
+    expect(lintPdf(b)).toEqual({ ok: false, reason: 'pdf_unscannable', detail: 'objstm N/First' });
+    expect(performance.now() - t0).toBeLessThan(1000);
+  });
+
+  it('nesne / akış tavanı aşılırsa erken pdf_too_complex', () => {
+    expect(lintPdf(manyContainers(20_001))).toEqual({ ok: false, reason: 'pdf_too_complex', detail: 'objects' });
+  });
+
+  it('ileri /Length anahtarının 8\'den çok metinsel adayı → unscannable (akış × aday ikinci dereceden değil)', () => {
+    const p = base(new PdfBuilder(), '');
+    p.stream(6, '', 'abc', { length: '50 0 R' });
+    for (let i = 0; i < 9; i++) p.raw(`% 50 0 obj ${i + 10} endobj\n`);
+    p.obj(50, '3');
+    expect(lintPdf(p.finishTable('/Root 1 0 R'))).toEqual({ ok: false, reason: 'pdf_unscannable', detail: 'length ambiguous' });
+  });
+});

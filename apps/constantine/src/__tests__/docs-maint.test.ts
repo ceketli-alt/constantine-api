@@ -13,7 +13,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  acquireLock, checkIntegrity, defaultRsync, errTag, LockBusyError, MAINT, parseArgs, quotaWarnings, resolveMirror,
+  acquireLock, checkIntegrity, defaultRsync, errTag, LockBusyError, MAINT, guardTrips, parseArgs, quotaWarnings, resolveMirror,
   runMaint, sweepOrphans, sweepScratch, syncMirror, writeLastMaint, type MaintDeps, type MaintSql, type RowIndex,
 } from '../docs/maint.js';
 import { storeEncrypted, writeCanaryFile } from '../docs/blobstore.js';
@@ -261,15 +261,49 @@ describe('T-J-03 ara dosya ve sahipsiz dosya', () => {
     expect(existsSync(outside)).toBe(true);
   });
 
-  it('ek koruma: satırsız aday > max(20, yarı) → satırsız dosya silinmez (guarded); purge\'lü satırın dosyası yine silinir', async () => {
+  it('ek koruma: satırsız aday ≥ dosyaların yarısı → satırsız dosya silinmez (guarded); purge\'lü satırın dosyası yine silinir', async () => {
     const o = path.join(fx.root, 'objects');
     const keys: string[] = [];
-    for (let i = 0; i < MAINT.guardMin + 5; i++) keys.push(await putObj(o, 2 * DAY));
+    for (let i = 0; i < 25; i++) keys.push(await putObj(o, 2 * DAY));
     const purged = await putObj(o, 2 * DAY);
     const r = await sweepOrphans(fx.root, new Map([[purged, { purged: true, prunable: false }]]), { dry: false, nowMs: Date.now() });
     expect(r).toEqual({ removed: 1, guarded: true });
     expect(keys.every((k) => existsSync(path.join(o, k)))).toBe(true);
     expect(existsSync(path.join(o, purged))).toBe(false);
+  });
+
+  it('Sürüm 3 REG-3: küçük depo (15 dosya) + boş satır özeti → hiçbiri silinmez (eski max(20, yarı) silerdi)', async () => {
+    const o = path.join(fx.root, 'objects');
+    const keys: string[] = [];
+    for (let i = 0; i < 15; i++) keys.push(await putObj(o, 30 * DAY));
+    expect(await sweepOrphans(fx.root, new Map(), { dry: false, nowMs: Date.now() })).toEqual({ removed: 0, guarded: true });
+    expect(keys.every((k) => existsSync(path.join(o, k)))).toBe(true);
+  });
+
+  it('Sürüm 3 REG-3: boş satır özeti, adaylar azınlıkta (5 eski + 15 genç) → yine korunur', async () => {
+    const o = path.join(fx.root, 'objects');
+    const old: string[] = [];
+    for (let i = 0; i < 5; i++) old.push(await putObj(o, 3 * DAY));
+    for (let i = 0; i < 15; i++) await putObj(o, HOUR);
+    expect(await sweepOrphans(fx.root, new Map(), { dry: false, nowMs: Date.now() })).toEqual({ removed: 0, guarded: true });
+    expect(old.every((k) => existsSync(path.join(o, k)))).toBe(true);
+  });
+
+  it('Sürüm 3 REG-3: oran: 6 canlı + 5 sahipsiz silinir; 6 canlı + 6 sahipsiz korunur', async () => {
+    const o = path.join(fx.root, 'objects');
+    const live: string[] = [];
+    for (let i = 0; i < 6; i++) live.push(await putObj(o, 3 * DAY));
+    const rows: RowIndex = new Map(live.map((k) => [k, { purged: false, prunable: false }]));
+    const orphans: string[] = [];
+    for (let i = 0; i < 6; i++) orphans.push(await putObj(o, 3 * DAY));
+    expect(guardTrips(5, 11, false)).toBe(false);
+    expect(guardTrips(6, 12, false)).toBe(true);
+    expect(guardTrips(0, 12, true)).toBe(false);
+    expect(await sweepOrphans(fx.root, rows, { dry: true, nowMs: Date.now() })).toEqual({ removed: 0, guarded: true });
+    await rm(path.join(o, orphans.pop()!));
+    expect(await sweepOrphans(fx.root, rows, { dry: false, nowMs: Date.now() })).toEqual({ removed: 5, guarded: false });
+    expect(live.every((k) => existsSync(path.join(o, k)))).toBe(true);
+    expect(orphans.some((k) => existsSync(path.join(o, k)))).toBe(false);
   });
 });
 
@@ -346,12 +380,37 @@ describe.skipIf(!hasRsync)('T-J-04 ayna (gerçek rsync)', () => {
     expect(await readdir(path.join(fx.root, 'tmp'))).toEqual([]);
   });
 
-  it('ek koruma: aynada satırsız 7 günden eski aday > max(20, yarı) → budanmaz', async () => {
+  it('ek koruma: aynada satırsız 7 günden eski aday ≥ yarı → budanmaz', async () => {
     const keys: string[] = [];
-    for (let i = 0; i < MAINT.guardMin + 1; i++) keys.push(await putObj(fx.mirror, 30 * DAY));
+    for (let i = 0; i < 21; i++) keys.push(await putObj(fx.mirror, 30 * DAY));
     const r = await syncMirror(fx.root, fx.mirror, new Map(), { dry: false, nowMs: Date.now(), rsync: defaultRsync });
     expect(r).toMatchObject({ pruned: 0, guarded: true });
     expect(keys.every((k) => existsSync(path.join(fx.mirror, k)))).toBe(true);
+  });
+
+  it('Sürüm 3 REG-3: 15 dosyalık ayna + boş satır özeti → budanmaz (rsync -a eski mtime\'ı korusa da)', async () => {
+    const keys: string[] = [];
+    for (let i = 0; i < 15; i++) keys.push(await putObj(fx.mirror, 30 * DAY));
+    const r = await syncMirror(fx.root, fx.mirror, new Map(), { dry: false, nowMs: Date.now(), rsync: defaultRsync });
+    expect(r).toMatchObject({ pruned: 0, guarded: true, noRowSkipped: false });
+    expect(keys.every((k) => existsSync(path.join(fx.mirror, k)))).toBe(true);
+  });
+
+  it('Sürüm 3 REG-3: adım 4 korumaya takıldıysa (skipNoRowPrune) satırsız budama atlanır; purge+keep budaması sürer', async () => {
+    const o = path.join(fx.root, 'objects');
+    const live: string[] = [];
+    for (let i = 0; i < 4; i++) live.push(await putObj(o, 3 * DAY));
+    const noRow = await putObj(fx.mirror, 30 * DAY, 'yetim');
+    const prunable = await putObj(fx.mirror, 30 * DAY, 'eski-purge');
+    const rows = new Map<string, { purged: boolean; prunable: boolean }>(live.map((k) => [k, { purged: false, prunable: false }]));
+    rows.set(prunable, { purged: true, prunable: true });
+    const r = await syncMirror(fx.root, fx.mirror, rows, { dry: false, nowMs: Date.now(), rsync: defaultRsync, skipNoRowPrune: true });
+    expect(r).toMatchObject({ copied: 4, pruned: 1, guarded: false, noRowSkipped: true });
+    expect(existsSync(path.join(fx.mirror, noRow))).toBe(true);
+    expect(existsSync(path.join(fx.mirror, prunable))).toBe(false);
+    const r2 = await syncMirror(fx.root, fx.mirror, rows, { dry: false, nowMs: Date.now(), rsync: defaultRsync });
+    expect(r2).toMatchObject({ pruned: 1, guarded: false, noRowSkipped: false });
+    expect(existsSync(path.join(fx.mirror, noRow))).toBe(false);
   });
 
   it('ayna dizini: göreli, yok, DOCS_DIR ile iç içe → hata', async () => {

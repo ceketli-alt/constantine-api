@@ -28,8 +28,10 @@
  *   8 status    LAST_MAINT (JSON, kişisel veri yok) + total_warn / trash_warn
  *
  * EK KORUMA (şartnamede yok, yalnız daraltır): satırsız dosya silme (adım 4) ve aynada satırsız dosya
- * budaması (adım 5b) aday sayısı > max(20, dosyaların yarısı) ise HİÇ silmez ve ALARM yazar. Amaç:
- * yanlış DB'ye bağlanma ya da 0021 down/up sonrası boş tablo yüzünden tüm deponun/aynanın silinmemesi.
+ * budaması (adım 5b), aday varken satır özeti boşsa ya da aday sayısı dosyaların en az yarısıysa HİÇ
+ * silmez ve ALARM yazar. [Sürüm 3, REG-3] Alt sınır yok (eski `max(20, yarı)` küçük depoyu korumuyordu);
+ * adım 4 korumaya takılırsa aynı koşuda adım 5b de atlanır. Amaç: yanlış DB'ye bağlanma ya da 0021
+ * down/up sonrası boş tablo yüzünden tüm deponun/aynanın silinmemesi.
  *
  * LAST_MAINT alanları: at (ISO), ok, errors (hata sayısı), count/bytes (canlı), trash (tüm çöp baytı,
  * parent_gone hariç), user_trash_max (kullanıcı başına en büyük çöp baytı), parent_gone (bu koşuda
@@ -69,8 +71,7 @@ export const MAINT = {
   integritySample: 20,              // adım 6
   accessLogKeepDays: 365,           // adım 7 (S11)
   totalWarnFraction: 0.7,           // adım 8 (SEC-5)
-  guardMin: 20,                     // ek koruma
-  guardFraction: 0.5,
+  guardFraction: 0.5,               // ek koruma (REG-3: alt sınır yok)
 } as const;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -312,8 +313,13 @@ export class GuardError extends MaintError {
   constructor(what: string) { super(`ALARM ${what}_guard: satırsız aday çok, silinmedi`); }
 }
 
-function guardTrips(candidates: number, total: number): boolean {
-  return candidates > Math.max(MAINT.guardMin, Math.floor(total * MAINT.guardFraction));
+/**
+ * Ek koruma (REG-3): satırsız aday varken satır özeti boşsa ya da adaylar dosyaların en az yarısıysa
+ * tetiklenir. Oran tabanlı, alt sınır yok: 15 dosyalık depo da korunur.
+ */
+export function guardTrips(candidates: number, total: number, rowsEmpty: boolean): boolean {
+  if (candidates <= 0) return false;
+  return rowsEmpty || candidates >= Math.ceil(total * MAINT.guardFraction);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -330,7 +336,7 @@ export async function sweepOrphans(root: string, rows: RowIndex, o: { dry: boole
   const old = files.filter((f) => o.nowMs - f.mtimeMs > MAINT.orphanMinAgeMs);
   const noRow = old.filter((f) => !rows.has(f.key));
   const purged = old.filter((f) => rows.get(f.key)?.purged === true);
-  const guarded = guardTrips(noRow.length, files.length);
+  const guarded = guardTrips(noRow.length, files.length, rows.size === 0);
   const victims = guarded ? purged : [...noRow, ...purged];
   if (!o.dry) for (const f of victims) await unlink(f.abs).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'ENOENT') throw e; });
   return { removed: victims.length, guarded };
@@ -352,7 +358,11 @@ export async function resolveMirror(mirrorDir: string, root: string): Promise<st
   return m;
 }
 
-export interface MirrorResult { copied: number; missing: number; missingKeys: string[]; pruned: number; bytes: number; guarded: boolean }
+export interface MirrorResult {
+  copied: number; missing: number; missingKeys: string[]; pruned: number; bytes: number; guarded: boolean;
+  /** REG-3: adım 4 korumaya takıldığı için satırsız budama (5b) bu koşuda atlandı. */
+  noRowSkipped: boolean;
+}
 
 /**
  * §10.2 adım 5 (OPS-16): kopyalanacak liste YALNIZ DB'den (purge edilmemiş satırların anahtarları);
@@ -362,7 +372,7 @@ export interface MirrorResult { copied: number; missing: number; missingKeys: st
  */
 export async function syncMirror(
   root: string, mirror: string, rows: RowIndex,
-  o: { dry: boolean; nowMs: number; rsync: RsyncFn },
+  o: { dry: boolean; nowMs: number; rsync: RsyncFn; skipNoRowPrune?: boolean },
 ): Promise<MirrorResult> {
   const objects = path.join(root, 'objects');
   const present = new Set((await listTree(objects)).map((f) => f.key));
@@ -390,12 +400,13 @@ export async function syncMirror(
 
   const prunePurged = before.filter((f) => rows.get(f.key)?.prunable === true);
   const noRow = before.filter((f) => !rows.has(f.key) && o.nowMs - f.mtimeMs > MAINT.mirrorNoRowMinAgeMs);
-  const guarded = guardTrips(noRow.length, before.length);
-  const victims = guarded ? prunePurged : [...prunePurged, ...noRow];
+  const noRowSkipped = o.skipNoRowPrune === true && noRow.length > 0;
+  const guarded = !o.skipNoRowPrune && guardTrips(noRow.length, before.length, rows.size === 0);
+  const victims = guarded || o.skipNoRowPrune ? prunePurged : [...prunePurged, ...noRow];
   if (!o.dry) for (const f of victims) await unlink(f.abs).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'ENOENT') throw e; });
   const gone = new Set(victims.map((f) => f.key));
   const bytes = before.reduce((s, f) => s + (gone.has(f.key) ? 0 : f.size), 0);
-  return { copied, missing, missingKeys, pruned: victims.length, bytes, guarded };
+  return { copied, missing, missingKeys, pruned: victims.length, bytes, guarded, noRowSkipped };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -656,6 +667,7 @@ async function runNightly(d: MaintDeps, dry: boolean, o: Io): Promise<number> {
   }
 
   let errors = 0;
+  let orphanGuarded = false;
   const fail = (step: string, e: unknown) => { errors++; o.err(`${P} HATA ${step}: ${errTag(e)}`); };
   const step = async (name: string, fn: () => Promise<void>) => {
     try { await fn(); } catch (e) { fail(name, e); }
@@ -728,15 +740,16 @@ async function runNightly(d: MaintDeps, dry: boolean, o: Io): Promise<number> {
       const r = await sweepOrphans(root, rows, { dry, nowMs: now() });
       lm.stray = r.removed;
       o.out(`${P} 4 orphans: ${r.removed} dosya ${dry ? 'silinecek' : 'silindi'}`);
-      if (r.guarded) throw new GuardError('orphan');
+      if (r.guarded) { orphanGuarded = true; throw new GuardError('orphan'); }
     });
 
     await step('mirror', async () => {
       const mirror = await resolveMirror(cfg.mirrorDir, root);
       const rows = await loadRowIndex(db(), cfg.mirrorKeepDays);
-      const r = await syncMirror(root, mirror, rows, { dry, nowMs: now(), rsync: d.rsync ?? defaultRsync });
+      const r = await syncMirror(root, mirror, rows, { dry, nowMs: now(), rsync: d.rsync ?? defaultRsync, skipNoRowPrune: orphanGuarded });
       lm.mirror_bytes = r.bytes;
       o.out(`${P} 5 mirror: ${r.copied} kopya, ${r.pruned} budama${dry ? ' (yapılacak)' : ''}; ayna ${r.bytes} bayt`);
+      if (r.noRowSkipped) o.out(`${P} 5 mirror: satırsız budama atlandı (adım 4 koruması)`);
       if (r.missing) {
         // Eşzamanlı SA purge'ü (COMMIT → unlink) yanlış alarm vermesin: hâlâ canlı olanları say.
         const still = num((await db()`/* docs-maint:missing */ select count(*) as n from docs.documents

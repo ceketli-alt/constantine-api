@@ -380,23 +380,80 @@ describe('T-H-05 semaforlar, kullanıcı kilidi, yavaş gövde', () => {
     const m = mkWorld();
     const t = mkApp(m.w, fx);
     const d = await m.w.seedDoc(fx, { parent: m.b, by: m.cap.id, body: Buffer.alloc(200 * 1024, 0x25) });
-    const get = () => t.app.request(`/docs/v1/files/${d.id}/content`, { headers: H(m.cap) });
-    const r1 = await get();
-    const r2 = await get();
+    // Sürüm 3 SEC-3: kullanıcı başına 1 indirme; iki yuvayı iki ayrı kullanıcı tutar.
+    const get = (u: FUser = m.cap) => t.app.request(`/docs/v1/files/${d.id}/content`, { headers: H(u) });
+    const r1 = await get(m.cap);
+    const r2 = await get(m.crew);
     expect([r1.status, r2.status]).toEqual([200, 200]);
     expect(t.limits.download.inUse).toBe(2);
-    const r3 = await get();
+    const r3 = await get(m.sa);
     expect(r3.status).toBe(503);
     expect(((await r3.json()) as any).code).toBe('busy');
     await r1.body!.cancel();
     expect(t.limits.download.inUse).toBe(1);
-    const r4 = await get();
+    const r4 = await get(m.cap);
     expect(r4.status).toBe(200);
     expect((await r4.arrayBuffer()).byteLength).toBe(200 * 1024);
     expect(t.limits.download.inUse).toBe(1);
     await vi.advanceTimersByTimeAsync(120_000);   // r2 hiç okunmadı: zorla bırakılır
     expect(t.limits.download.inUse).toBe(0);
     await expect(r2.arrayBuffer()).rejects.toThrow();
+  });
+});
+
+describe('Sürüm 3 SEC-3 / REG-1: HEAD ve kullanıcı başına indirme kilidi', () => {
+  it('HEAD /content (> 64 KiB) → 405, Allow: GET; tx, access_log, semafor, çözme yok', async () => {
+    const m = mkWorld();
+    const t = mkApp(m.w, fx);
+    const d = await m.w.seedDoc(fx, { parent: m.b, by: m.cap.id, body: Buffer.alloc(1024 * 1024, 0x25) });
+    const before = m.w.access.length;
+    for (let i = 0; i < 3; i++) {
+      const r = await t.app.request(`/docs/v1/files/${d.id}/content`, { method: 'HEAD', headers: H(m.cap) });
+      expect(r.status).toBe(405);
+      expect(r.headers.get('allow')).toBe('GET');
+      expect(t.limits.busy()).toEqual({ receive: 0, process: 0, download: 0 });
+      expect(t.limits.userDownload.isHeld(m.cap.id)).toBe(false);
+    }
+    expect(m.w.access.length).toBe(before);
+    expect(docLines()).toEqual([]);
+    // HEAD'ler yuvaları tutmadığı için iki farklı kullanıcının GET'i hemen geçer.
+    const g1 = await t.app.request(`/docs/v1/files/${d.id}/content`, { headers: H(m.cap) });
+    const g2 = await t.app.request(`/docs/v1/files/${d.id}/content`, { headers: H(m.crew) });
+    expect([g1.status, g2.status]).toEqual([200, 200]);
+    expect((await g1.arrayBuffer()).byteLength).toBe(1024 * 1024);
+    expect((await g2.arrayBuffer()).byteLength).toBe(1024 * 1024);
+    expect(t.limits.busy().download).toBe(0);
+  });
+
+  it('HEAD diğer docs uçlarında da 405 (liste access_log satırı yazmaz)', async () => {
+    const m = mkWorld();
+    const t = mkApp(m.w, fx);
+    const before = m.w.access.length;
+    for (const url of ['/docs/v1/status', `/docs/v1/files?parent_kind=breakdown&parent_id=${m.b.id}`, '/docs/v1/stats']) {
+      const r = await t.app.request(url, { method: 'HEAD', headers: H(m.sa) });
+      expect([url, r.status]).toEqual([url, 405]);
+    }
+    expect(m.w.access.length).toBe(before);
+  });
+
+  it('aynı kullanıcının okunmayan ilk indirmesi sürerken ikincisi 503 busy (retry_after); global yuva boş kalır', async () => {
+    const m = mkWorld();
+    const t = mkApp(m.w, fx);
+    const d = await m.w.seedDoc(fx, { parent: m.b, by: m.cap.id, body: Buffer.alloc(200 * 1024, 0x25) });
+    const get = () => t.app.request(`/docs/v1/files/${d.id}/content`, { headers: H(m.cap) });
+    const r1 = await get();
+    expect(r1.status).toBe(200);
+    const r2 = await get();
+    expect(r2.status).toBe(503);
+    expect(await r2.json()).toMatchObject({ code: 'busy', retry_after: 5 });
+    expect(t.limits.download.inUse).toBe(1);
+    await r1.body!.cancel();
+    expect(t.limits.busy().download).toBe(0);
+    expect(t.limits.userDownload.isHeld(m.cap.id)).toBe(false);
+    const r3 = await get();
+    expect(r3.status).toBe(200);
+    await r3.arrayBuffer();
+    expect(t.limits.userDownload.isHeld(m.cap.id)).toBe(false);
   });
 });
 

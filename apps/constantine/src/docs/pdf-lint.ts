@@ -16,7 +16,15 @@
  *  - Nesne akışı nesneleri hem doğrusal hem de pdf.js'in yaptığı gibi başlıktaki ofsetlerden ayrıştırılır.
  *  - Üst düzeyde yalnız nesne / xref / trailer / startxref; başka belirteç → pdf_unscannable.
  *  - Yorum ya da dizge içinde ZIP imzası (PK\3\4, PK\5\6) → pdf_trailing_data (poliglot).
- *  - xref akışı adayı: /Type /XRef, /W anahtarı ya da startxref / XRefStm ofsetindeki akış.
+ *  - xref akışı adayı: /Type /XRef, /W anahtarı ya da startxref / XRefStm / Prev ofsetindeki akış.
+ *  - [Sürüm 3, SEC-1] Okuyucunun kullanacağı her ofset (startxref, trailer /XRefStm ve /Prev, klasik
+ *    xref'in her `n` girişi, xref akışının tip-1 satırları ve /Prev'i) PDF boşluğu ve yorum atlandıktan
+ *    sonra tam olarak çözümleyicinin tanıdığı bir nesne başlığına (xref göstericileri için ayrıca üst
+ *    düzey `xref`'e) denk gelmeli; değilse pdf_unscannable. Gizli başlık taraması ikinci kez, PDF
+ *    sözcük çözümleyicisinin gözüyle (NUL dahil PDF boşluğu, yorum atlanır, işaretli/ondalık sayı) yapılır.
+ *  - [Sürüm 3, SEC-2] Doğrusal zaman: kap → akış eşlemesi Map ile; ileri /Length adayı ≤ 8; nesne,
+ *    akış, kap ve xref girişi sayısı tavanlı (aşılırsa pdf_too_complex); geri/ileri tarama iş bütçeli.
+ *    Ayrıca yükleme yolunda lint ayrı bir worker_thread'de, duvar saati sınırıyla koşar (pdf-lint-worker.ts).
  * Şartnameden sapma (§7.3 adım 6 i): yalnız `/N` taşıyan akış (ICCBased renk profili; PDF/A çıktı
  * amacında zorunlu) aday sayılmaz, çünkü pdf.js `fetchCompressed` /First ve /N'nin İKİSİNİ de ister
  * (pdf.worker.mjs fetchCompressed). /First taşıyan her akış, /Type /ObjStm ve xref tip-2 kabı aday kalır.
@@ -50,6 +58,19 @@ export interface PdfLintOptions {
 /** Nesne akışındaki nesne sayısı üst sınırı (aşılırsa pdf_too_complex). */
 const MAX_OBJSTM_N = 1_000_000;
 const TRAILING_MAX = 1024;
+/**
+ * [Sürüm 3, SEC-2] Yapı tavanları (aşılırsa pdf_too_complex). Ölçüm (1 Ara, yerel 1812 PDF, metinsel
+ * sayım): en çok ~3 600 nesne başlığı / ~1 850 akış; fiş, fatura, dekont bunun çok altında.
+ */
+export const PDF_MAX_OBJECTS = 20_000;
+export const PDF_MAX_STREAMS = 20_000;
+export const PDF_MAX_CONTAINERS = 20_000;
+/** Klasik xref `n` girişi + xref akışı tip-1/tip-2 satırı toplamı. */
+export const PDF_MAX_XREF_ENTRIES = 100_000;
+/** İleri /Length için bir anahtarın metinsel aday değeri en çok bu kadar olabilir (fazlası belirsiz). */
+const MAX_LENGTH_CANDS = 8;
+/** Ofset → başlık: atlanabilecek boşluk/yorum en çok bu kadar bayt. */
+const MAX_LANDING_SKIP = 4096;
 
 interface StreamDef {
   n: number;
@@ -181,6 +202,68 @@ function headerBefore(b: Uint8Array, o: number, ws: Uint8Array): { start: number
   return { start: k + 1, n: digitsValue(b, k + 1, nE), g: digitsValue(b, gS, gE) };
 }
 
+/** PDF boşluğu ∪ JS `\s` (SEC-1: NUL dahil her iki okuyucu görüşü). */
+const WS_ANY = new Uint8Array(256);
+for (let c = 0; c < 256; c++) WS_ANY[c] = IS_WS[c]! | JS_WS[c]!;
+/** Sayı belirteci karakterleri (pdf.js getNumber: işaret, rakam, nokta). */
+const NUM_CH = new Uint8Array(256);
+for (const c of '0123456789+-.') NUM_CH[c.charCodeAt(0)] = 1;
+const isEol = (c: number | undefined): boolean => c === 0x0a || c === 0x0d;
+
+/** Tarama iş bütçesi (geri/ileri atlama baytları); aşılırsa pdf_too_complex. */
+class Work {
+  private left: number;
+  constructor(n: number) { this.left = n; }
+  spend(n: number): void {
+    this.left -= n;
+    if (this.left < 0) throw new PdfLintError('pdf_too_complex', 'scan work');
+  }
+}
+
+/**
+ * k'dan geriye "dolgu" atlar: boşluk ve yorum (yorum `%` ile başlar, EOL'de biter). k = belirtecin
+ * hemen önündeki bayt. Döner: dolgunun önündeki ilk dolgu-dışı baytın indeksi (dolgu yoksa k).
+ * Bir yorum ancak ardındaki dolguda EOL varsa bitmiş olabilir; satırdaki en soldaki `%` yorumun başıdır
+ * (dizge bağlamı yok sayılır: yalnız ret yönünde yanılır).
+ */
+function skipFillerBack(b: Uint8Array, k: number, work: Work): number {
+  for (;;) {
+    let eol = false;
+    const k0 = k;
+    while (k >= 0 && WS_ANY[b[k]!]) { if (isEol(b[k])) eol = true; k--; }
+    work.spend(k0 - k);
+    if (k < 0 || !eol) return k;
+    let j = k, pct = -1;
+    while (j >= 0 && !isEol(b[j])) { if (b[j] === 0x25) pct = j; j--; }
+    work.spend(k - j);
+    if (pct < 0) return k;
+    k = pct - 1;
+  }
+}
+
+/**
+ * SEC-1: `obj` (ofset o) önünde PDF sözcük çözümleyicisinin göreceği `<sayı> dolgu <sayı> dolgu`
+ * varsa ilk sayının başı. pdf.js/Acrobat ofsetle okurken NUL ve yorumu boşluk sayar.
+ */
+function lexHeaderBefore(b: Uint8Array, o: number, work: Work): number | null {
+  let k = skipFillerBack(b, o - 1, work);
+  if (k === o - 1) return null;
+  const gE = k;
+  let dg = false;
+  while (k >= 0 && NUM_CH[b[k]!]) { if (isDigit(b[k]!)) dg = true; k--; }
+  work.spend(gE - k);
+  if (k === gE || !dg) return null;
+  const k2 = skipFillerBack(b, k, work);
+  if (k2 === k) return null;
+  k = k2;
+  const nE = k;
+  dg = false;
+  while (k >= 0 && NUM_CH[b[k]!]) { if (isDigit(b[k]!)) dg = true; k--; }
+  work.spend(nE - k);
+  if (k === nE || !dg) return null;
+  return k + 1;
+}
+
 class PdfLint {
   private readonly b: Uint8Array;
   private readonly perStream: number;
@@ -193,13 +276,56 @@ class PdfLint {
   private readonly defs = new Map<string, { ints: Set<number>; other: boolean }>();
   private readonly usedLen = new Map<string, number>();
   private readonly streams: StreamDef[] = [];
-  private readonly xrefOffsets = new Set<number>();
+  /** Üst düzey `xref` anahtar sözcüklerinin ofsetleri (SEC-1). */
+  private readonly xrefKw = new Set<number>();
+  /** Okuyucunun xref bölümü arayacağı ofsetler: startxref, trailer /XRefStm ve /Prev (ham). */
+  private readonly xrefPtrs: number[] = [];
+  /** Klasik xref tablolarındaki `n` girişlerinin ofsetleri (ham). */
+  private readonly tableOffsets: number[] = [];
+  private xrefEntries = 0;
   private intObjIndex: Map<string, Set<number>> | null = null;
+  private readonly work: Work;
+  private readonly landingMemo = new Map<number, number>();
 
   constructor(b: Uint8Array, opts: PdfLintOptions) {
     this.b = b;
     this.perStream = opts.perStreamLimit ?? DOCS_LIMITS.pdfInflatePerStream;
     this.budget = opts.totalBudget ?? DOCS_LIMITS.pdfInflateBudget;
+    this.work = new Work(16 * b.length + (1 << 20));
+  }
+
+  private countXrefEntry(): void {
+    if (++this.xrefEntries > PDF_MAX_XREF_ENTRIES) throw new PdfLintError('pdf_too_complex', 'xref entries');
+  }
+
+  /**
+   * SEC-1: okuyucu ofset o'dan sözcük okumaya başlarsa ilk belirtecin ofseti (PDF boşluğu ve yorum
+   * atlanır, pdf.js Lexer.getObj gibi). Dosya dışı ya da MAX_LANDING_SKIP'ten uzun dolgu → -1.
+   */
+  private landing(o: number): number {
+    const hit = this.landingMemo.get(o);
+    if (hit !== undefined) return hit;
+    const b = this.b;
+    let p = o;
+    let res = -1;
+    if (Number.isSafeInteger(o) && o >= 0 && o < b.length) {
+      for (;;) {
+        while (p < b.length && IS_WS[b[p]!]) p++;
+        if (p < b.length && b[p] === 0x25) { while (p < b.length && !isEol(b[p])) p++; continue; }
+        break;
+      }
+      this.work.spend(p - o);
+      res = p < b.length && p - o <= MAX_LANDING_SKIP ? p : -1;
+    }
+    this.landingMemo.set(o, res);
+    return res;
+  }
+
+  /** Ofset bir nesne başlığına (ya da allowXref ise üst düzey `xref`'e) denk gelmeli. */
+  private checkOffset(o: number, allowXref: boolean, what: string): number {
+    const p = this.landing(o);
+    if (p < 0 || !(this.headers.has(p) || (allowXref && this.xrefKw.has(p)))) unscannable(`${what} offset`);
+    return p;
   }
 
   private readonly hooks = {
@@ -234,6 +360,7 @@ class PdfLint {
     // İleri başvuru: metinsel `n g obj <int> endobj` adayları; endstream'e denk gelen tek değer kabul.
     const cands = this.intIndex().get(key);
     if (!cands) return unscannable('length unresolved');
+    if (cands.size > MAX_LENGTH_CANDS) return unscannable('length ambiguous');
     const fits = [...cands].filter((L) => endstreamAt(this.b, dataStart + L) >= 0);
     if (fits.length !== 1) return unscannable('length ambiguous');
     this.noteLen(key, fits[0]!);
@@ -284,7 +411,20 @@ class PdfLint {
     const after = endstreamAt(b, dataEnd);
     if (after < 0) unscannable('endstream mismatch');
     this.streams.push({ n, g, headerPos, dict, dataStart, dataEnd });
+    if (this.streams.length > PDF_MAX_STREAMS) throw new PdfLintError('pdf_too_complex', 'streams');
     lx.seek(after);
+  }
+
+  /** trailer / xref akışı sözlüğündeki /Prev ve /XRefStm (pdf.js `/Prev n g R`'de n'yi ofset sayar). */
+  private noteXrefPtrs(m: Map<string, PdfVal>): number[] {
+    const out: number[] = [];
+    for (const k of ['Prev', 'XRefStm']) {
+      const v = m.get(k);
+      const o = uintOf(v) ?? (k === 'Prev' && v && v.t === 'ref' ? v.n : null);
+      if (o !== null) out.push(o);
+    }
+    this.xrefPtrs.push(...out);
+    return out;
   }
 
   /** Adım 3–5: tüm dosya, üst düzey yapı. */
@@ -299,6 +439,7 @@ class PdfLint {
         if (isUint(g) && o.t === 'kw' && o.v === 'obj') {
           lx.next(); lx.next(); lx.next();
           this.headers.add(t.s);
+          if (this.headers.size > PDF_MAX_OBJECTS) throw new PdfLintError('pdf_too_complex', 'objects');
           const first = lx.peek(0);
           if (first.t === 'kw' && first.v === 'endobj') { lx.next(); this.recordDef(t.v, g.v, null); continue; }
           const val = parseValue(lx);
@@ -319,9 +460,19 @@ class PdfLint {
       }
       if (t.t === 'kw' && t.v === 'xref') {
         lx.next();
+        this.xrefKw.add(t.s);
+        // SEC-1: her `<ofset> <kuşak> n` girişinin ofseti sonda başlıkla doğrulanır.
+        let p1: Tok | null = null, p2: Tok | null = null;
         for (;;) {
           const x = lx.peek(0);
-          if (isUint(x) || (x.t === 'kw' && (x.v === 'f' || x.v === 'n'))) { lx.next(); continue; }
+          if (isUint(x)) { lx.next(); p2 = p1; p1 = x; continue; }
+          if (x.t === 'kw' && (x.v === 'f' || x.v === 'n')) {
+            lx.next();
+            if (!p1 || !p2 || !isUint(p1) || !isUint(p2)) unscannable('xref entry');
+            if (x.v === 'n') { this.countXrefEntry(); this.tableOffsets.push((p2 as Extract<Tok, { t: 'num' }>).v); }
+            p1 = p2 = null;
+            continue;
+          }
           break;
         }
         continue;
@@ -330,15 +481,14 @@ class PdfLint {
         lx.next();
         const d = parseValue(lx);
         if (d.t !== 'dict') unscannable('trailer');
-        const xs = uintOf((d as Extract<PdfVal, { t: 'dict' }>).m.get('XRefStm'));
-        if (xs !== null) this.xrefOffsets.add(xs);
+        this.noteXrefPtrs((d as Extract<PdfVal, { t: 'dict' }>).m);
         continue;
       }
       if (t.t === 'kw' && t.v === 'startxref') {
         lx.next();
         const n = lx.next();
         if (!isUint(n)) unscannable('startxref');
-        this.xrefOffsets.add((n as Extract<Tok, { t: 'num' }>).v);
+        this.xrefPtrs.push((n as Extract<Tok, { t: 'num' }>).v);
         continue;
       }
       unscannable('top-level token');
@@ -379,8 +529,8 @@ class PdfLint {
     return columns ? unPredictPng(u8, columns) : u8;
   }
 
-  /** Adım 6 (iii): xref akışındaki tip-2 girişlerin kap numaraları. */
-  private xrefContainers(sd: StreamDef): Set<number> {
+  /** Adım 6 (iii): xref akışındaki tip-2 girişlerin kap numaraları + (SEC-1) tip-1 ofsetleri. */
+  private xrefRows(sd: StreamDef): { containers: Set<number>; offsets: number[] } {
     const w = sd.dict.get('W');
     if (!w || w.t !== 'arr' || w.a.length !== 3) return unscannable('xref W');
     const W = w.a.map((x) => uintOf(x));
@@ -401,13 +551,15 @@ class PdfLint {
     const d = this.inflate(sd, true);
     if (count * rowW > d.length) unscannable('xref short');
     const read = (p: number, n: number) => { let v = 0; for (let k = 0; k < n; k++) v = v * 256 + d[p + k]!; return v; };
-    const out = new Set<number>();
+    const containers = new Set<number>();
+    const offsets: number[] = [];
     for (let r = 0; r < count; r++) {
       const p = r * rowW;
       const type = w0 ? read(p, w0) : 1;
-      if (type === 2) out.add(read(p + w0, w1));
+      if (type === 2) { this.countXrefEntry(); containers.add(read(p + w0, w1)); }
+      else if (type === 1) { this.countXrefEntry(); offsets.push(read(p + w0, w1)); }
     }
-    return out;
+    return { containers, offsets };
   }
 
   /** Adım 7–8: açılmış nesne akışı: doğrusal tarama + pdf.js gibi başlık ofsetlerinden ayrıştırma. */
@@ -461,14 +613,40 @@ class PdfLint {
       if (o + 3 < b.length && isWord(b[o + 3]!)) continue;
       const h = headerBefore(b, o, JS_WS);
       if (h && !this.headers.has(h.start)) unscannable('hidden object header');
+      // SEC-1: aynı denetim PDF sözcük çözümleyicisinin gözüyle (NUL, yorum, işaretli sayı).
+      const s = lexHeaderBefore(b, o, this.work);
+      if (s !== null && !this.headers.has(s)) unscannable('hidden object header');
     }
-    const isXref = (sd: StreamDef) => nameOf(sd.dict.get('Type')) === 'XRef' || sd.dict.has('W') || this.xrefOffsets.has(sd.headerPos);
+    // SEC-1: okuyucunun kullanacağı her ofset gerçek bir başlığa denk gelmeli.
+    const xrefTargets = new Set<number>();
+    for (const o of this.xrefPtrs) xrefTargets.add(this.checkOffset(o, true, 'xref'));
+    for (const o of this.tableOffsets) this.checkOffset(o, false, 'xref entry');
     const isCand = (sd: StreamDef) => sd.dict.has('First') || nameOf(sd.dict.get('Type')) === 'ObjStm';
+    const byN = new Map<number, StreamDef[]>();
+    const byHeader = new Map<number, StreamDef>();
+    for (const sd of this.streams) {
+      const l = byN.get(sd.n);
+      if (l) l.push(sd); else byN.set(sd.n, [sd]);
+      byHeader.set(sd.headerPos, sd);
+    }
+    // xref akışları: tür/anahtarla tanınanlar + xref göstericisinin gösterdiği akışlar (/Prev zinciri dahil).
     const containers = new Set<number>();
-    for (const sd of this.streams) if (isXref(sd)) for (const c of this.xrefContainers(sd)) containers.add(c);
+    const done = new Set<StreamDef>();
+    const queue: StreamDef[] = [];
+    const enqueue = (sd: StreamDef | undefined) => { if (sd && !done.has(sd)) { done.add(sd); queue.push(sd); } };
+    for (const sd of this.streams) if (nameOf(sd.dict.get('Type')) === 'XRef' || sd.dict.has('W')) enqueue(sd);
+    for (const p of xrefTargets) enqueue(byHeader.get(p));
+    for (let qi = 0; qi < queue.length; qi++) {
+      const sd = queue[qi]!;
+      const rows = this.xrefRows(sd);
+      for (const c of rows.containers) containers.add(c);
+      if (containers.size > PDF_MAX_CONTAINERS) throw new PdfLintError('pdf_too_complex', 'containers');
+      for (const o of rows.offsets) this.checkOffset(o, false, 'xref stream entry');
+      for (const o of this.noteXrefPtrs(sd.dict)) enqueue(byHeader.get(this.checkOffset(o, true, 'xref')));
+    }
     for (const c of containers) {
-      const defs = this.streams.filter((sd) => sd.n === c);
-      if (defs.length === 0 || defs.some((sd) => !isCand(sd))) unscannable('container not objstm');
+      const defs = byN.get(c);
+      if (!defs || defs.some((sd) => !isCand(sd))) unscannable('container not objstm');
     }
     for (const sd of this.streams) if (isCand(sd)) this.scanObjStm(sd);
   }

@@ -269,7 +269,9 @@ export async function checkReadiness(deps: ReadinessDeps): Promise<Readiness> {
     let db: DbProbeResult;
     try { db = await deps.dbProbe(); } catch { throw new ConfigError('db', 'sorgu'); }
     if (!db.docsTable) throw new ConfigError('db', 'docs.documents yok');
-    if (db.guardVersion === null || db.guardVersion < REQUIRED_GUARD_VERSION) throw new ConfigError('db', 'guard');
+    // [Sürüm 3, CONF-2] Adım 4 guard sürümünün yalnız ölçülebildiğini denetler; `>= 2` şartı adım 5'in
+    // (authzInputsEnforced) parçasıdır, böylece guard 1 log'da `authz_inputs_not_enforced` görünür (T-CFG-04).
+    if (db.guardVersion === null) throw new ConfigError('db', 'guard');
     if (db.crmRestUsage !== false) throw new ConfigError('db', 'crm_rest USAGE');
 
     // 5. Yetki girdileri zorlanıyor mu (SEC-1)

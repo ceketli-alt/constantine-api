@@ -26,6 +26,23 @@ function inObjStm(dict: (first: number) => string, action = JS_ACTION): Uint8Arr
   return p.finishXrefStream(7, '/Root 1 0 R', { predictor: true });
 }
 
+/**
+ * SEC-1 (Sürüm 3): eylem nesnesi 5 ham akış verisinde (nesne 4), başlığı PDF sözcük çözümleyicisinin
+ * boşluk saydığı bir ayraçla bölünmüş; klasik xref'in `n` girişi doğrudan oraya gösterir (normal kip,
+ * kurtarma gerekmez). pdf.js bu ofsetten okurken yorumu ve NUL'u atlar ve `5 0 obj`yi görür.
+ */
+function hiddenInStream(hdr: string): Uint8Array {
+  const p = new PdfBuilder('1.7');
+  p.obj(1, '<< /Type /Catalog /Pages 2 0 R /OpenAction 5 0 R >>');
+  p.obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+  p.obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>');
+  const hidden = enc(`${hdr}\n${JS_ACTION}\nendobj\n`);
+  const at = p.size + enc(`4 0 obj\n<<  /Length ${hidden.length} >>\nstream\n`).length;
+  p.stream(4, '', hidden);
+  p.offsets.set(5, at);
+  return p.finishTable('/Root 1 0 R');
+}
+
 export const PDF_ATTACKS: Record<string, () => Uint8Array> = {
   /** T-F-06 düz /JavaScript (OpenAction → dolaylı eylem). */
   plain_javascript: () => simplePdf({ extraCatalog: '/OpenAction 5 0 R', extraObjs: [[5, JS_ACTION]] }),
@@ -81,6 +98,10 @@ export const PDF_ATTACKS: Record<string, () => Uint8Array> = {
     p.raw('xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n999999\n%%EOF\n');
     return p.build();
   },
+  /** SEC-1 başlık yorumla bölünmüş: `5 0 %x⏎obj`, xref `n` girişi akış verisine gösterir. */
+  hidden_object_comment: () => hiddenInStream('5 0 %x\nobj'),
+  /** SEC-1 başlık NUL ile bölünmüş: `5\0 0\0obj`. */
+  hidden_object_nul: () => hiddenInStream('5\x000\x00obj'),
   /** T-F-06 /Launch. */
   launch: () => simplePdf({ extraCatalog: '/OpenAction << /S /Launch /F (calc.exe) >>' }),
   /** T-F-06 /EmbeddedFile(s). */
