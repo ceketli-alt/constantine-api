@@ -21,9 +21,16 @@ import { requireAuth } from '../middleware.js';
 import { createReadiness, defaultDbProbe } from './config.js';
 // server.ts tek import satırıyla hem bayrağı hem kaydı alsın diye (§2.2).
 export { docsFlagOn } from './config.js';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { probes as defaultProbes, withDocsTx } from './authz.js';
+import { freeMb as defaultFreeMb } from './blobstore.js';
 import { DocsHttpError, docsError, docsErrorFrom, normUuid } from './http.js';
+import { createDocsLimits, defaultRss } from './limits.js';
 import { logDocsEvent, logDocsOp } from './log.js';
-import { DOCS_LIMITS, isParentKind, type DocsAuth, type DocsDeps, type DocsHandler, type DocsLogFields, type DocsOp, type DocsRequestCtx, type RateBucket } from './types.js';
+import type { DocsCtx, DocsDepsFull, DocsFullHandler, DocsRuntime } from './routes-shared.js';
+import { sanitize as defaultSanitize } from './sanitize.js';
+import { DOCS_LIMITS, isParentKind, type DocsAuth, type DocsDeps, type DocsLogFields, type DocsOp, type RateBucket } from './types.js';
 import { handleStatus } from './handlers/status.js';
 import { handleList } from './handlers/files-list.js';
 import { handleUpload } from './handlers/files-upload.js';
@@ -44,7 +51,7 @@ export interface DocsRoute {
   idParam?: true;
   /** parent_kind + parent_id sorgu alanları zorunlu. */
   parentQuery?: true;
-  handler: DocsHandler;
+  handler: DocsFullHandler;
 }
 
 /** §5.1 uç tablosu (8 rota; çöp listesi files GET'in deleted=1 kipidir). */
@@ -60,7 +67,7 @@ export const DOCS_ROUTES: readonly DocsRoute[] = [
 ];
 
 /** Ortak ön adımlar; geçemezse DocsHttpError fırlatır. */
-async function preflight(c: Context, r: DocsRoute, deps: DocsDeps, log: Partial<DocsLogFields>): Promise<DocsRequestCtx> {
+async function preflight(c: Context, r: DocsRoute, deps: DocsDepsFull, log: Partial<DocsLogFields>): Promise<DocsCtx> {
   // 1. Giriş
   const a = requireAuth(c);
   if (!a) throw new DocsHttpError(401, 'unauthorized');
@@ -81,7 +88,7 @@ async function preflight(c: Context, r: DocsRoute, deps: DocsDeps, log: Partial<
   }
 
   // 4. UUID / sorgu alanları
-  const params: DocsRequestCtx['params'] = {};
+  const params: DocsCtx['params'] = {};
   if (r.idParam) {
     const id = normUuid(c.req.param('id'));
     if (!id) throw new DocsHttpError(404, 'not_found');
@@ -110,7 +117,7 @@ function opFor(r: DocsRoute, status: number, log: Partial<DocsLogFields>): DocsO
   return r.op;
 }
 
-async function runDocsRoute(c: Context, r: DocsRoute, deps: DocsDeps): Promise<Response> {
+async function runDocsRoute(c: Context, r: DocsRoute, deps: DocsDepsFull): Promise<Response> {
   const t0 = deps.now();
   const log: Partial<DocsLogFields> = {};
   let res: Response;
@@ -126,6 +133,8 @@ async function runDocsRoute(c: Context, r: DocsRoute, deps: DocsDeps): Promise<R
       log.code = 'internal';
     }
   }
+  // §5.6 ret kovası: kimliği bilinen her 403/404 sayılır (sınırda tek [docs] deny_burst).
+  if (log.user && (res.status === 403 || res.status === 404)) deps.rt.limits.noteDeny(log.user);
   const ms = deps.now() - t0;
   // §11: kimliği bilinmeyen (401) ya da hazır olmayan (503 docs_unavailable) istek satır yazmaz;
   // hazırlık kendi tek satırını 60 sn'de bir yazar.
@@ -135,16 +144,42 @@ async function runDocsRoute(c: Context, r: DocsRoute, deps: DocsDeps): Promise<R
   return res;
 }
 
+/** `LAST_MAINT` (bakım betiğinin JSON durumu; kişisel veri yok). En çok 64 KiB; yoksa null. */
+export async function readLastMaintFile(root: string): Promise<unknown> {
+  let txt: string;
+  try { txt = await readFile(path.join(root, 'LAST_MAINT'), 'utf8'); } catch { return null; }
+  if (txt.length > 65536) return null;
+  try { return JSON.parse(txt); } catch { return null; }
+}
+
+export interface RegisterOpts extends Partial<DocsDeps> {
+  /** Çalışma zamanı parçaları (testte sahtelenir). */
+  rt?: Partial<DocsRuntime>;
+}
+
 /**
  * Uçları kaydeder. Testte bağımlılıklar enjekte edilir; üretimde env = process.env,
- * sql = db.ts global istemcisi, hazırlık ilk istekte tembel.
+ * sql = db.ts global istemcisi, hazırlık ilk istekte tembel. Limit durumu (kovalar,
+ * semaforlar) burada, yani yalnız bayrak açıkken oluşur.
  */
-export function registerDocsRoutes(app: Hono<any, any, any>, opts: Partial<DocsDeps> = {}): DocsDeps {
+export function registerDocsRoutes(app: Hono<any, any, any>, opts: RegisterOpts = {}): DocsDepsFull {
   const env = opts.env ?? process.env;
   const sql = opts.sql ?? globalSql;
   const now = opts.now ?? Date.now;
   const readiness = opts.readiness ?? createReadiness({ env, dbProbe: defaultDbProbe(sql), now });
-  const deps: DocsDeps = { env, sql, now, readiness, rate: opts.rate };
+  const o = opts.rt ?? {};
+  const limits = o.limits ?? createDocsLimits({ now });
+  const rt: DocsRuntime = {
+    withTx: o.withTx ?? (<T>(auth: DocsAuth, fn: Parameters<typeof withDocsTx<T>>[2]) => withDocsTx<T>(sql, auth, fn)),
+    probes: o.probes ?? defaultProbes,
+    limits,
+    sanitize: o.sanitize ?? defaultSanitize,
+    freeMb: o.freeMb ?? ((root: string) => defaultFreeMb(root)),
+    rss: o.rss ?? defaultRss,
+    scan: o.scan,
+    readLastMaint: o.readLastMaint ?? readLastMaintFile,
+  };
+  const deps: DocsDepsFull = { env, sql, now, readiness, rate: opts.rate ?? limits.rate, rt };
   for (const r of DOCS_ROUTES) app.on(r.method, r.path, (c) => runDocsRoute(c, r, deps));
   return deps;
 }

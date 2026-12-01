@@ -138,3 +138,50 @@ export function toDocJson(row: DocRow, opts: DocJsonOpts): DocJson {
   }
   return out;
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// İndirme başlıkları (§8)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const EXT_BY_MIME: Record<string, string> = { 'image/jpeg': '.jpg', 'image/png': '.png', 'application/pdf': '.pdf' };
+
+/** Uzantıyı türe göre zorlar (display_name zaten temiz; yine de son kez). */
+function withExt(name: string, mime: string): string {
+  const ext = EXT_BY_MIME[mime] ?? '';
+  const dot = name.lastIndexOf('.');
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  return (base || 'belge') + ext;
+}
+
+/** ASCII yedek: ASCII dışı → '_', `"`, `\`, CR/LF, `/`, denetim karakterleri ve `;` atılır. */
+export function asciiFallbackName(displayName: string, mime: string): string {
+  const s = displayName.normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/["\\/;\r\n]/g, '')
+    .replace(/[^\x20-\x7e]/g, '_')
+    .replace(/^[.\s]+/, '');
+  return withExt(s, mime);
+}
+
+/** RFC 5987 değer kodlaması (filename*). */
+export function rfc5987(v: string): string {
+  return encodeURIComponent(v).replace(/['()*]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+}
+
+export function contentDisposition(displayName: string, mime: string): string {
+  const full = withExt(displayName.replace(/[\r\n]/g, ''), mime);
+  return `attachment; filename="${asciiFallbackName(displayName, mime)}"; filename*=UTF-8''${rfc5987(full)}`;
+}
+
+/** §8: her 200 içerik cevabının başlıkları (CORP ve Referrer-Policy global secureHeaders'tan gelir). */
+export function contentHeaders(mime: string, length: number, displayName: string): Record<string, string> {
+  return {
+    'Content-Type': mime,
+    'Content-Length': String(length),
+    'Content-Disposition': contentDisposition(displayName, mime),
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; sandbox; frame-ancestors 'none'",
+    'Cache-Control': NO_STORE,
+    'Pragma': 'no-cache',
+    'X-Robots-Tag': 'noindex, nofollow',
+  };
+}
