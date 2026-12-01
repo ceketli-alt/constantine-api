@@ -19,7 +19,9 @@ import { logger } from 'hono/logger';
 import { secureHeaders } from 'hono/secure-headers';
 import { sql, withRequestContext } from './db.js';
 import { authnMiddleware, requireAuth } from './middleware.js';
-import { handleRest } from './rest.js';
+import { handleRest, rpcRoleGate } from './rest.js';
+import { fnAuthz, fnGateBypassesJwt } from './fn-authz.js';
+import { parseGateTransition, transitionEnforceOverlap, rpcGateUnmapped } from './rls-gate.js';
 // functions-stub.ts kaldırıldı (Faz 4 cleanup, 2026-05-24) — tüm fn'ler artık port edildi
 // storage-proxy decommissioned (Faz 4) — nginx artık /storage/v1/* için direkt /var/www/storage'tan serv ediyor
 import { handleResendWebhook } from './email-webhook.js';
@@ -302,6 +304,20 @@ app.all('/rest/v1/:table', async (c) => {
 const RPC_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const RPC_ALLOWLIST = parseRpcAllowlist(process.env.RPC_ALLOWLIST);
 
+// SPEC-P7 açılış uyarıları (yalnız RLS_MODE ≠ off; off'ta hiçbir satır yazılmaz).
+{
+  const cfg0 = getRlsConfig();
+  if (cfg0.mode !== 'off') {
+    if (parseGateTransition(process.env.RLS_GATE_TRANSITION) && transitionEnforceOverlap(cfg0.enforceTables).length > 0) {
+      console.warn("[rls] geçiş tablosu enforce listesinde (geçiş hücreleri shadow'a zorlanıyor)");
+    }
+    const unmapped = rpcGateUnmapped(RPC_ALLOWLIST);
+    if (unmapped.length > 0) {
+      console.warn(`[rls] RPC_ALLOWLIST'te rol kapısı haritasında olmayan ad: ${unmapped.join(',')} (enforce'ta yalnız SA)`);
+    }
+  }
+}
+
 app.post('/rest/v1/rpc/:fn', async (c) => {
   const fn = c.req.param('fn');
   if (!RPC_RE.test(fn)) return c.json({ message: 'invalid rpc', code: 'bad_request' }, 400);
@@ -323,6 +339,15 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
   if (!isRpcAllowed(fn, RPC_ALLOWLIST)) {
     return c.json({ message: 'Bu fonksiyon çağrılamaz', code: 'forbidden' }, 403);
   }
+  // SPEC-P7 §4: RPC rol kapısı — allowlist'ten hemen sonra, gövde ayrıştırılmadan önce.
+  // RLS_MODE tanımsız/off → hiçbir şey (kimlik sorgusu yok; api-vayo).
+  const rlsCfg = getRlsConfig();
+  let rpcIsSA: boolean | undefined;
+  if (rlsCfg.mode !== 'off') {
+    const g = await rpcRoleGate(c, rlsCfg, auth, fn);
+    if ('response' in g) return g.response;
+    rpcIsSA = g.isSA;
+  }
   let body: Record<string, any> = {};
   try { body = await c.req.json(); } catch {}
   const params = body && typeof body === 'object' ? body : {};
@@ -341,7 +366,7 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
   try {
     return await withRequestContext(ctx, async (tx) => {
       if (rpcChecks !== 'off') {
-        await applyRpcChecks(tx as any, rpcChecks, getRlsConfig(), auth, fn, params);
+        await applyRpcChecks(tx as any, rpcChecks, rlsCfg, auth, fn, params, rpcIsSA);
       }
       const rows = await (tx as any).unsafe(sqlText, argNames.map((n) => params[n]));
       const result = rows[0]?.result;
@@ -359,6 +384,10 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
 // ─────────────────────────────────────────────────────────
 // /functions/v1/<name> — Edge function: gerçek + stublar
 // ─────────────────────────────────────────────────────────
+// SPEC-P7 §6: /functions/v1 yetki kapısı. authnMiddleware'den sonra, ilk fonksiyon rotasından önce.
+// RLS_FN_CHECKS tanımsız/off → ilk satırı `return next()` (gövde okunmaz, sorgu/log yok).
+app.use('/functions/v1/*', fnAuthz);
+
 app.get('/functions/v1/', (c) => c.json({
   ports: [
     'email-send', 'email-inbound', 'email-webhook', 'reply-classify',
@@ -462,13 +491,15 @@ app.post('/functions/v1/admin-unlock-login', async (c) => {
 });
 
 // Rol kapısı: girişsiz → 401, rol dışı → 403. Rol, giriş anındaki token'dan gelir.
+// SPEC-P7 §6 adım 5: RLS_FN_CHECKS=enforce iken fnAuthz isteği DB kimliğiyle onayladıysa (fnGateOk)
+// JWT rolü atlanır (DB rolü esas; JWT'si bayat ama DB'de yetkili kişi reddedilmez). Off/shadow: bugünkü JWT.
 const ADMIN = ['super_admin'] as const;
 const SALES = ['super_admin', 'partner'] as const; // satış uygulamasının kapısıyla aynı
 function onlyRoles(roles: readonly string[], h: (c: Context) => Response | Promise<Response>) {
   return async (c: Context) => {
     const auth = requireAuth(c);
     if (!auth) return c.json({ error: 'unauthorized' }, 401);
-    if (!roles.includes(auth.role)) return c.json({ error: 'forbidden' }, 403);
+    if (!roles.includes(auth.role) && !fnGateBypassesJwt(c)) return c.json({ error: 'forbidden' }, 403);
     return h(c);
   };
 }
@@ -559,7 +590,7 @@ app.delete('/functions/v1/settlement-transfer/:id', (c) => handleSettlementTrans
 app.post('/functions/v1/email-test', async (c) => {
   const auth = requireAuth(c);
   if (!auth) return c.json({ message: 'Auth gerek' }, 401);
-  if (auth.role !== 'super_admin') return c.json({ message: 'super_admin gerek' }, 403);
+  if (auth.role !== 'super_admin' && !fnGateBypassesJwt(c)) return c.json({ message: 'super_admin gerek' }, 403);
   const body = await c.req.json().catch(() => ({}));
   const to = body.to ?? auth.email;
   const result = await sendTestEmail(to);

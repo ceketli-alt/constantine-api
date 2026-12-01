@@ -25,6 +25,7 @@
  * Yüklenmesi yan etkisizdir: sorgu, log, zamanlayıcı yok (api-vayo bit-aynılığı).
  */
 import { sql } from './db.js';
+import { registerIdentityStatsSource } from './rls.js';
 
 export interface Identity {
   userId: string;
@@ -188,6 +189,9 @@ export function resetIdentityCache(): void {
 export function getIdentityStats(): { role_mismatches: number; identity_errors: number; db_reads: number; cached: number } {
   return { ...istats, cached: cache.size };
 }
+
+// [rls-shadow-stats] satırı (rls.ts) bu sayaçları buradan okur. Yalnız fonksiyon ataması: sorgu/log yok.
+registerIdentityStatsSource(() => istats);
 
 function pgCode(e: unknown): string {
   const c = (e as { code?: unknown } | null)?.code;

@@ -25,7 +25,7 @@
  */
 import type { Context, MiddlewareHandler, Next } from 'hono';
 import { sql } from './db.js';
-import { getRlsConfig, isEnforcedTable } from './rls.js';
+import { getRlsConfig, isEnforcedTable, reportGate, resetGateState } from './rls.js';
 import {
   getIdentity, identityErrorOutcome, reportIdentityError, ROLE_UNAVAILABLE_BODY, type Identity,
 } from './rls-identity.js';
@@ -256,16 +256,13 @@ export interface FnGateReport {
   viaAgencyUnverified?: boolean;
 }
 
-const DEDUPE_MS = 60_000;
-const DEDUPE_MAX = 5000;
-const dedupe = new Map<string, { until: number; suppressed: number }>();
 const fnStats = { gate_denies: 0, eval_errors: 0 };
 
 export function getFnGateStats() { return { ...fnStats }; }
 
-/** Test için. */
+/** Test için (ortak kapı dedupe'u ve sayaçları da sıfırlanır). */
 export function resetFnGateState(): void {
-  dedupe.clear();
+  resetGateState();
   fnStats.gate_denies = 0; fnStats.eval_errors = 0;
   warnedFnMode = '';
 }
@@ -273,46 +270,24 @@ export function resetFnGateState(): void {
 const NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$/;
 
 /**
- * Tek `[rls-shadow]` satırı (§8). Satır içeriği, gövde değeri, booking id, e-posta ya da isim YOK.
- * Aynı (user|FN|fn:<ad>|constraint) 60 sn içinde bir kez yazılır; pencere kapanınca sonraki satır
- * `repeat:n` (bastırılan sayısı) taşır. true = yazıldı.
- * Bağlama ajanı rls.ts'teki ortak reportGate'e taşıyabilir; biçim aynı.
+ * Tek `[rls-shadow]` satırı (§8) — rls.ts'teki ortak reportGate üzerinden (dedupe 60 sn / 5000
+ * anahtar ve [rls-shadow-stats] sayaçları REST/RPC ile ortak). Satır içeriği, gövde değeri,
+ * booking id, e-posta ya da isim YOK. Anahtar (user|FN|fn:<ad>|constraint). true = yazıldı.
  */
 export function reportFnGate(r: FnGateReport, now: number = Date.now()): boolean {
-  try {
-    const fn = NAME_RE.test(r.fn) ? r.fn : '?';
-    const table = `fn:${fn}`;
-    const key = `${r.user}|FN|${table}|${r.constraint}`;
-    const prev = dedupe.get(key);
-    if (prev && now < prev.until) { prev.suppressed++; return false; }
-    const repeat = prev?.suppressed ?? 0;
-    dedupe.delete(key);
-    dedupe.set(key, { until: now + DEDUPE_MS, suppressed: 0 });
-    while (dedupe.size > DEDUPE_MAX) {
-      const oldest = dedupe.keys().next().value;
-      if (oldest === undefined) break;
-      dedupe.delete(oldest);
-    }
-    const line: Record<string, unknown> = {
-      ts: new Date(now).toISOString(),
-      user: r.user,
-      role: r.role,
-    };
-    if (r.jwtRole !== undefined && r.jwtRole !== r.role) line.jwt_role = r.jwtRole;
-    line.method = 'FN';
-    line.table = table;
-    line.query = r.query;
-    line.real_rows = null;
-    line.rls_rows = null;
-    line.error = { code: r.code ?? '42501', kind: 'gate', constraint: r.constraint };
-    line.would_status = r.wouldStatus;
-    if (r.viaAgencyUnverified) line.via_agency_unverified = true;
-    if (repeat > 0) line.repeat = repeat;
-    console.log(`[rls-shadow] ${JSON.stringify(line)}`);
-    return true;
-  } catch {
-    return false; // log asla isteği bozmasın
-  }
+  return reportGate({
+    user: r.user,
+    role: r.role,
+    jwtRole: r.jwtRole,
+    method: 'FN',
+    table: `fn:${NAME_RE.test(r.fn) ? r.fn : '?'}`,
+    query: r.query,
+    constraint: r.constraint,
+    kind: 'gate',
+    wouldStatus: r.wouldStatus,
+    code: r.code,
+    viaAgencyUnverified: r.viaAgencyUnverified,
+  }, now);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

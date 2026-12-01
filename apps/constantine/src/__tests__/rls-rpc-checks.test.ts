@@ -11,6 +11,17 @@ import {
   getRlsConfig, sanitizeError, ShadowTxBroken, type ShadowMeta,
 } from '../rls.js';
 import { mapRpcError } from '../rpc-allowlist.js';
+import { Hono } from 'hono';
+
+// SPEC-P7 §4 RPC rol kapısı (rest.ts rpcRoleGate) için: global sql sahte, kimlik sahte yükleyiciden.
+const DB = vi.hoisted(() => ({ globalSql: [] as string[] }));
+vi.mock('../db.js', () => ({
+  sql: (strings: TemplateStringsArray) => { DB.globalSql.push(strings.join('?')); return Promise.reject(new Error('beklenmeyen global sorgu')); },
+  withRequestContext: async () => { throw new Error('beklenmeyen transaction'); },
+}));
+import { rpcRoleGate } from '../rest.js';
+import { _setIdentityLoader, resetIdentityCache } from '../rls-identity.js';
+import { resetGateState } from '../rls.js';
 
 const as = (role: string) => ({ userId: '00000000-0000-0000-0000-0000000000c1', role, email: 'x@y.z', raw: 'jwt' });
 const cfg = getRlsConfig({ RLS_MODE: 'off' });   // RPC kontrolü RLS_MODE'dan bağımsız
@@ -216,5 +227,146 @@ describe('RPC hata eşlemesi (server.ts)', () => {
 
   it('sanitizeError: crm_rpc_* → kind rpc_check (enforce reddi shadow özetinde ayrışır)', () => {
     expect(sanitizeError({ code: '42501', constraint_name: 'crm_rpc_inactive', message: 'Hesabın aktif değil.' })).toEqual({ code: '42501', kind: 'rpc_check', constraint: 'crm_rpc_inactive' });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SPEC-P7 §4: RPC rol kapısı (allowlist'ten sonra, gövdeden önce) + applyRpcChecks isSA
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('RPC rol kapısı (rpcRoleGate)', () => {
+  const BOAT = '11111111-1111-4111-8111-111111111111';
+  const UID: Record<string, string> = {
+    super_admin: '00000000-0000-4000-8000-0000000000a1', partner: '00000000-0000-4000-8000-0000000000b1',
+    accountant: '00000000-0000-4000-8000-0000000000b2', captain: '00000000-0000-4000-8000-0000000000c1',
+    crew: '00000000-0000-4000-8000-0000000000c2', inactive: '00000000-0000-4000-8000-0000000000d1',
+    crewPartnerAsg: '00000000-0000-4000-8000-0000000000d3', stale_sa: '00000000-0000-4000-8000-0000000000f1',
+  };
+  const ROWS: Record<string, { role: string; active: boolean; sva: boolean; asg: Array<{ boat_id: string; role: string }> }> = {
+    [UID.super_admin!]: { role: 'super_admin', active: true, sva: false, asg: [] },
+    [UID.partner!]: { role: 'partner', active: true, sva: false, asg: [{ boat_id: BOAT, role: 'partner' }] },
+    [UID.accountant!]: { role: 'accountant', active: true, sva: false, asg: [{ boat_id: BOAT, role: 'accountant' }] },
+    [UID.captain!]: { role: 'captain', active: true, sva: false, asg: [{ boat_id: BOAT, role: 'captain' }] },
+    [UID.crew!]: { role: 'crew', active: true, sva: false, asg: [{ boat_id: BOAT, role: 'crew' }] },
+    [UID.inactive!]: { role: 'partner', active: false, sva: false, asg: [{ boat_id: BOAT, role: 'partner' }] },
+    [UID.crewPartnerAsg!]: { role: 'crew', active: true, sva: false, asg: [{ boat_id: BOAT, role: 'partner' }] },
+    [UID.stale_sa!]: { role: 'super_admin', active: true, sva: false, asg: [] },
+  };
+  let reads: Array<{ uid: string }> = [];
+  let fail = false;
+
+  beforeEach(() => {
+    reads = []; fail = false; DB.globalSql.length = 0;
+    resetIdentityCache(); resetGateState();
+    _setIdentityLoader(async (uid) => {
+      reads.push({ uid });
+      if (fail) throw Object.assign(new Error('timeout'), { code: '57014' });
+      return ROWS[uid] ?? null;
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+  afterEach(() => { _setIdentityLoader(null); });
+
+  /** Küçük app: server.ts'teki gibi allowlist'ten sonra rpcRoleGate; geçerse isSA'yı döner. */
+  async function call(mode: string, jwtRole: string, who: string, fn: string) {
+    const cfg = getRlsConfig({ RLS_MODE: mode });
+    const a = new Hono();
+    a.post('/rpc/:fn', async (c) => {
+      const g = await rpcRoleGate(c, cfg, { userId: UID[who] ?? who, role: jwtRole, email: 'gizli@ornek.invalid', raw: 'jwt' }, c.req.param('fn'));
+      if ('response' in g) return g.response;
+      return c.json({ passed: true, isSA: g.isSA ?? null });
+    });
+    const res = await a.request(`http://x/rpc/${fn}`, { method: 'POST', body: '{"p_amount":150}' });
+    return { status: res.status, body: await res.json() as any };
+  }
+
+  it('off: kimlik okunmaz, log yok, isSA undefined (bugünkü JWT davranışı)', async () => {
+    for (const r of ['crew', 'partner', 'super_admin']) {
+      expect(await call('off', r, r, 'approve_booking')).toEqual({ status: 200, body: { passed: true, isSA: null } });
+    }
+    expect(reads).toEqual([]);
+    expect(DB.globalSql).toEqual([]);
+    expect(shadowLines()).toEqual([]);
+  });
+
+  it('shadow: red loglanır (rpc:<ad>, rule=, constraint), istek sürer; değer/e-posta yok', async () => {
+    expect(await call('shadow', 'crew', 'crew', 'approve_booking')).toEqual({ status: 200, body: { passed: true, isSA: false } });
+    const l = shadowLines();
+    expect(l).toHaveLength(1);
+    expect(l[0]).toMatchObject({
+      user: UID.crew, role: 'crew', method: 'RPC', table: 'rpc:approve_booking', query: 'rule=A',
+      real_rows: null, rls_rows: null, error: { code: '42501', kind: 'gate', constraint: 'crm_gate_rpc_role' }, would_status: 403,
+    });
+    expect(lines.join('\n')).not.toMatch(/150|gizli|@/);
+    expect(reads).toHaveLength(1);    // shadow'da taze okuma yok
+  });
+
+  it('enforce: 403 gövdesi "çağrılamaz" içermez; red öncesi taze okuma', async () => {
+    const r = await call('enforce', 'crew', 'crew', 'approve_booking');
+    expect(r).toEqual({ status: 403, body: { code: 'forbidden', message: 'Bu işlem için yetkin yok.', constraint: 'crm_gate_rpc_role' } });
+    expect(JSON.stringify(r.body)).not.toMatch(/çağrılamaz/);
+    expect(reads).toHaveLength(2);
+  });
+
+  it('kurallar: ALL5 / A(x) atama rolüne bakar / P profil rolüne / SA', async () => {
+    expect((await call('enforce', 'crew', 'crew', 'record_collection')).status).toBe(200);          // ALL5
+    expect((await call('enforce', 'captain', 'captain', 'heartbeat')).status).toBe(200);            // ALL5
+    expect((await call('enforce', 'accountant', 'accountant', 'adjust_extra_stock')).status).toBe(200); // A{p,a}
+    expect((await call('enforce', 'crew', 'crewPartnerAsg', 'approve_booking')).status).toBe(200); // A{p}: atama partner
+    expect((await call('enforce', 'crew', 'crewPartnerAsg', 'gen_agency_token')).status).toBe(403); // P: profil crew
+    expect((await call('enforce', 'partner', 'partner', 'approve_agency_request')).status).toBe(200); // P
+    expect((await call('enforce', 'partner', 'partner', 'send_collection_alerts')).status).toBe(403); // SA
+    expect((await call('enforce', 'super_admin', 'super_admin', 'send_collection_alerts')).body).toEqual({ passed: true, isSA: true });
+  });
+
+  it('pasif → Hesabın aktif değil. + crm_gate_rpc_inactive', async () => {
+    expect(await call('enforce', 'partner', 'inactive', 'heartbeat')).toEqual({
+      status: 403, body: { code: 'forbidden', message: 'Hesabın aktif değil.', constraint: 'crm_gate_rpc_inactive' },
+    });
+  });
+
+  it('haritada olmayan ad: shadow log (anahtar ?), enforce SA dışına kapalı; SA geçer', async () => {
+    await call('shadow', 'crew', 'crew', 'notify_unique');
+    await call('shadow', 'crew', 'crew', 'other_unknown_fn');
+    const l = shadowLines();
+    expect(l).toHaveLength(1);                         // istemci adı dedupe anahtarına girmez
+    expect(l[0]).toMatchObject({ table: 'rpc:notify_unique', query: 'rule=unmapped', error: { constraint: 'crm_gate_rpc_unmapped' } });
+    expect((await call('enforce', 'partner', 'partner', 'notify_unique')).status).toBe(403);
+    expect((await call('enforce', 'super_admin', 'super_admin', 'notify_unique')).status).toBe(200);
+  });
+
+  it('JWT bayat ama DB\'de SA → geçer ve isSA=true (applyRpcChecks shadow\'u atlar)', async () => {
+    expect(await call('enforce', 'partner', 'stale_sa', 'send_pre_tour_reminders')).toEqual({ status: 200, body: { passed: true, isSA: true } });
+  });
+
+  it('service_role: kimlik okunmaz', async () => {
+    expect((await call('enforce', 'service_role', 'crew', 'send_collection_alerts')).status).toBe(200);
+    expect(reads).toEqual([]);
+  });
+
+  it('kimlik okunamazsa: shadow geçer; enforce non-SA 503, JWT SA geçer (isSA undefined)', async () => {
+    fail = true;
+    expect((await call('shadow', 'crew', 'crew', 'heartbeat')).body).toEqual({ passed: true, isSA: null });
+    expect(await call('enforce', 'crew', 'crew', 'heartbeat')).toEqual({ status: 503, body: { code: 'role_unavailable', message: 'Yetki şu an doğrulanamıyor, tekrar dene.' } });
+    expect((await call('enforce', 'super_admin', 'super_admin', 'heartbeat')).body).toEqual({ passed: true, isSA: null });
+  });
+});
+
+describe('applyRpcChecks: isSA (DB kimliği) shadow atlamasını belirler', () => {
+  it('JWT crew ama DB SA (isSA=true) → atlanır; JWT super_admin ama DB SA değil (false) → kontrol çalışır', async () => {
+    let tx = fakeTx({ reason: 'crm_rpc_inactive' });
+    expect(await applyRpcChecks(tx, 'shadow', cfg, as('crew'), 'heartbeat', {}, true)).toBe('off');
+    expect(tx.log).toEqual([]);
+    tx = fakeTx({ reason: 'crm_rpc_inactive' });
+    expect(await applyRpcChecks(tx, 'shadow', cfg, as('super_admin'), 'heartbeat', {}, false)).toBe('shadow');
+    expect(tx.log).toContain('savepoint');
+    expect(shadowLines()[0]).toMatchObject({ table: 'rpc:heartbeat', error: { constraint: 'crm_rpc_inactive' } });
+  });
+
+  it('isSA undefined → bugünkü JWT davranışı; enforce\'ta isSA etkisiz (DB doğrular)', async () => {
+    const tx = fakeTx();
+    expect(await applyRpcChecks(tx, 'shadow', cfg, as('super_admin'), 'heartbeat', {}, undefined)).toBe('off');
+    expect(await applyRpcChecks(tx, 'enforce', cfg, as('crew'), 'heartbeat', {}, true)).toBe('enforce');
+    expect(tx.log).toEqual(["SELECT set_config('cy.rpc_checks', 'enforce', true)"]);
   });
 });

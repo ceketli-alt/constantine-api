@@ -6,8 +6,9 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   parseRlsMode, parseEnforceTables, parseShadowSample, getRlsConfig, decideRls, restOpFor, isEnforcedTable,
   queryShape, shapeFilterValue, compareRows, sanitizeError, sampleShadow, guardsReady, resolveRlsDecision,
-  resetGuardCache, GUARDED_TABLES, REQUIRED_GUARD_VERSION,
+  resetGuardCache, GUARDED_TABLES, REQUIRED_GUARD_VERSION, restCrudOps, mapRestError, isPkOnlyFilter,
 } from '../rls.js';
+import { parseQuery } from '../pgrst-parser.js';
 import { checkTableAccess } from '../middleware.js';
 
 const as = (role: string) => ({ userId: '00000000-0000-0000-0000-0000000000c1', role, email: 'x@y.z', raw: 'jwt' });
@@ -210,6 +211,63 @@ describe('HEAD = okuma (rest.ts kapı işlemi)', () => {
     expect(checkTableAccess('deleted_records', restOpFor('HEAD'), as('captain') as never).ok).toBe(false);
     expect(checkTableAccess('deleted_records', restOpFor('POST'), as('super_admin') as never).ok).toBe(false);
     expect(checkTableAccess('bookings', restOpFor('HEAD')).ok).toBe(false);
+  });
+});
+
+describe('restCrudOps (SPEC-P7 §2.4)', () => {
+  it('yöntem + Prefer → kapı işlemleri', () => {
+    expect(restCrudOps('GET', '')).toEqual(['select']);
+    expect(restCrudOps('HEAD', 'count=exact')).toEqual(['select']);
+    expect(restCrudOps('PATCH', 'return=representation')).toEqual(['update']);
+    expect(restCrudOps('DELETE', '')).toEqual(['delete']);
+    expect(restCrudOps('POST', '')).toEqual(['insert']);
+    expect(restCrudOps('POST', 'return=representation,resolution=merge-duplicates')).toEqual(['insert', 'update']);
+    expect(restCrudOps('POST', 'resolution=ignore-duplicates')).toEqual(['insert']);
+    for (const m of ['PUT', 'OPTIONS', 'TRACE', 'get']) expect(restCrudOps(m, ''), m).toBeNull();
+  });
+});
+
+describe('mapRestError (SPEC-P7 §5.2)', () => {
+  const enforce = { mode: 'enforce' as const };
+  it('off / shadow: bugünkü 400 rest_error (42501 dahil, mesaj aynen)', () => {
+    const e = Object.assign(new Error('permission denied for table bookings'), { code: '42501' });
+    for (const mode of ['off', 'shadow'] as const) {
+      expect(mapRestError(e, { mode })).toEqual({ status: 400, body: { message: 'permission denied for table bookings', code: 'rest_error' } });
+    }
+    expect(mapRestError(Object.assign(new Error('dup'), { code: '23505' }), enforce)).toEqual({ status: 400, body: { message: 'dup', code: 'rest_error' } });
+  });
+
+  it('enforce + 42501: exec_stmt_raise mesajı geçer; kısıt yalnız crm_(guard|rpc|gate)_*; column yalnız tanımlayıcı', () => {
+    expect(mapRestError({ code: '42501', routine: 'exec_stmt_raise', message: 'Tayfa fiyat değiştiremez.', constraint_name: 'crm_guard_bookings_q2_columns', column_name: 'price' }, enforce))
+      .toEqual({ status: 403, body: { code: 'forbidden', message: 'Tayfa fiyat değiştiremez.', constraint: 'crm_guard_bookings_q2_columns', column: 'price' } });
+    expect(mapRestError({ code: '42501', routine: 'exec_stmt_raise', message: 'm', constraint_name: 'crm_guard_x', column_name: 'a b' }, enforce).body)
+      .toEqual({ code: 'forbidden', message: 'm', constraint: 'crm_guard_x' });
+    expect(mapRestError({ code: '42501', routine: 'exec_stmt_raise', message: 'm', constraint_name: 'bookings_pkey', column_name: 'id' }, enforce).body)
+      .toEqual({ code: 'forbidden', message: 'm' });
+  });
+
+  it('enforce + 42501 çekirdek: RLS → "Bu kayıt için yetkin yok.", grant → "Yetki yok."; iç ad sızmaz', () => {
+    const rls = mapRestError({ code: '42501', routine: 'ExecWithCheckOptions', message: 'new row violates row-level security policy for table "bookings"' }, enforce);
+    expect(rls).toEqual({ status: 403, body: { code: 'forbidden', message: 'Bu kayıt için yetkin yok.' } });
+    const grant = mapRestError({ code: '42501', routine: 'aclcheck_error', message: 'permission denied for table boat_google_credentials' }, enforce);
+    expect(grant).toEqual({ status: 403, body: { code: 'forbidden', message: 'Yetki yok.' } });
+    expect(JSON.stringify([rls, grant])).not.toMatch(/bookings|boat_google|çağrılamaz/);
+  });
+});
+
+describe('isPkOnlyFilter (SPEC-P7 §5.3)', () => {
+  const pk = (q: string) => isPkOnlyFilter(parseQuery(new URL(`http://x/rest/v1/t?${q}`)));
+  it('yalnız tek id eq/in filtresi', () => {
+    expect(pk('id=eq.a')).toBe(true);
+    expect(pk('id=in.(a,b)')).toBe(true);
+    expect(pk('select=*&id=eq.a')).toBe(true);
+    expect(pk('id=eq.a&guest_name=eq.Y')).toBe(false);
+    expect(pk('id=neq.a')).toBe(false);
+    expect(pk('id=not.eq.a')).toBe(false);
+    expect(pk('boat_id=eq.a')).toBe(false);
+    expect(pk('id=eq.a&or=(x.eq.1,y.eq.2)')).toBe(false);
+    expect(pk('and=(id.eq.a)')).toBe(true);    // and grubu düz filtreye açılır: tek id filtresi
+    expect(pk('')).toBe(false);
   });
 });
 

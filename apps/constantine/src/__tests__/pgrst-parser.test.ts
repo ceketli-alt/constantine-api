@@ -13,6 +13,8 @@ import {
   buildCountSQL,
   buildDeleteSQL,
   buildPatchSQL,
+  droppedFilterKeys,
+  buildExistsSQL,
 } from '../pgrst-parser.js';
 
 function url(path: string): URL {
@@ -223,5 +225,41 @@ describe('buildPatchSQL', () => {
     const pq = parseQuery(url('/rest/v1/leads?id=eq.abc'));
     const params: unknown[] = [];
     expect(() => buildPatchSQL('leads', pq, {}, params)).toThrow(/Empty PATCH/);
+  });
+});
+
+describe('SPEC-P7 §5.1 droppedFilterKeys', () => {
+  const keys = (q: string) => droppedFilterKeys(new URLSearchParams(q));
+  it('parseQuery\'nin sessizce attığı gömülü filtre anahtarları', () => {
+    expect(keys('id=eq.1&boats.name=eq.X&email_messages.email_threads.lead_id=eq.2')).toEqual(['boats.name', 'email_messages.email_threads.lead_id']);
+  });
+  it('JSONB oku, rezerve anahtarlar, or/and, on_conflict ve columns muaf', () => {
+    expect(keys('metadata->>a.b=eq.1&select=*,boats(*)&order=boats.name.asc&limit=1&offset=0&or=(a.b.eq.1)&and=(c.eq.2)&on_conflict=id&columns=a,b')).toEqual([]);
+    expect(keys('id=eq.1')).toEqual([]);
+  });
+  it('parseQuery çıktısı aynı (yalnız ek export)', () => {
+    const u = url('/rest/v1/bookings?id=eq.1&boats.name=eq.X&on_conflict=id');
+    expect(parseQuery(u)).toEqual({
+      select: ['*'],
+      filters: [{ column: 'id', op: 'eq', value: '1', not: false }, { column: 'on_conflict', op: 'eq', value: 'id', not: false }],
+      orGroups: [], orders: [], limit: undefined, offset: undefined,
+    });
+  });
+});
+
+describe('SPEC-P7 §5.3 buildExistsSQL', () => {
+  it('yazmanın WHERE\'iyle aynı koşul; değer parametre', () => {
+    const u = url('/rest/v1/bookings?id=in.(a,b)');
+    const params: unknown[] = [];
+    const { sqlText } = buildExistsSQL(table(u), parseQuery(u), params);
+    expect(sqlText).toBe('SELECT EXISTS (SELECT 1 FROM "bookings" WHERE "id" IN ($1, $2)) AS e');
+    expect(params).toEqual(['a', 'b']);
+    // DELETE ile aynı WHERE
+    const dp: unknown[] = [];
+    expect(buildDeleteSQL('bookings', parseQuery(u), dp).sqlText).toContain(' WHERE "id" IN ($1, $2) ');
+  });
+  it('WHERE yoksa reddeder; geçersiz tablo adı reddedilir', () => {
+    expect(() => buildExistsSQL('bookings', parseQuery(url('/rest/v1/bookings')), [])).toThrow();
+    expect(() => buildExistsSQL('a;b', parseQuery(url('/rest/v1/x?id=eq.1')), [])).toThrow();
   });
 });

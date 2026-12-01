@@ -2,11 +2,14 @@
  * Shadow modu asla isteği bozmaz ve savepoint'i her zaman geri alır. Sahte transaction ile
  * (postgres.js savepoint semantiği: callback fırlatırsa ROLLBACK TO, fırlatmazsa hiçbir şey).
  */
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import {
   runInRlsSavepoint, shadowRead, shadowWriteProbe, reportShadowWrite, reportShadow, getRlsConfig,
   ShadowTxBroken, type ShadowMeta,
+  reportGate, resetGateState, getGateStats, getShadowStats, registerIdentityStatsSource, probeHiddenRow,
+  sanitizeError, GATE_DEDUPE_MAX, type GateReport,
 } from '../rls.js';
+import { parseQuery } from '../pgrst-parser.js';
 
 const cfg = getRlsConfig({ RLS_MODE: 'shadow' });
 const meta: ShadowMeta = { user: 'u-1', role: 'captain', method: 'GET', table: 'bookings', query: 'select=*' };
@@ -202,5 +205,223 @@ describe('POST yoklaması', () => {
     expect(lines.filter((l) => l.startsWith('[rls-shadow] '))).toHaveLength(0);
     reportShadowWrite(post, { ok: true, value: [] }, [{ id: 'real-uuid' }]);
     expect(lines.filter((l) => l.startsWith('[rls-shadow] '))).toHaveLength(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SPEC-P7 §8: reportGate (REST / RPC / FN ortak kapı satırı)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('reportGate: biçim, PII, dedupe, sayaçlar', () => {
+  const U1 = '00000000-0000-4000-8000-0000000000c2';
+  const base: GateReport = {
+    user: U1, role: 'crew', jwtRole: 'crew', method: 'POST', table: 'bookings', query: 'select=*',
+    constraint: 'crm_gate_insert', kind: 'gate', wouldStatus: 403,
+  };
+  let out: string[];
+  beforeEach(() => {
+    resetGateState();
+    out = [];
+    vi.spyOn(console, 'log').mockImplementation((s: unknown) => { out.push(String(s)); });
+  });
+  const parsed = () => out.filter((l) => l.startsWith('[rls-shadow] ')).map((l) => JSON.parse(l.slice(13)));
+
+  it('§8 şeması: alan sırası, error.kind=gate, would_status; jwt_role yalnız farklıysa', () => {
+    expect(reportGate(base, 1_000)).toBe(true);
+    const [l] = parsed();
+    expect(Object.keys(l)).toEqual(['ts', 'user', 'role', 'method', 'table', 'query', 'real_rows', 'rls_rows', 'error', 'would_status']);
+    expect(l).toEqual({
+      ts: new Date(1_000).toISOString(), user: U1, role: 'crew', method: 'POST', table: 'bookings', query: 'select=*',
+      real_rows: null, rls_rows: null, error: { code: '42501', kind: 'gate', constraint: 'crm_gate_insert' }, would_status: 403,
+    });
+    reportGate({ ...base, jwtRole: 'partner', table: 'leads' }, 1_000);
+    expect(parsed()[1].jwt_role).toBe('partner');
+  });
+
+  it('transition ve via_agency_unverified yalnız true iken; nested_filter / forbidden_row kind\'ı', () => {
+    reportGate({ ...base, constraint: 'crm_gate_transition_delete', transition: true, wouldStatus: 200 }, 1);
+    reportGate({ ...base, method: 'FN', table: 'fn:google-calendar-push', constraint: 'crm_gate_fn_push_boat', viaAgencyUnverified: true }, 1);
+    reportGate({ ...base, method: 'PATCH', constraint: 'crm_gate_nested_filter', kind: 'nested_filter', wouldStatus: 400, code: '0A000' }, 1);
+    const [t, f, n] = parsed();
+    expect(t).toMatchObject({ transition: true, would_status: 200 });
+    expect(t.via_agency_unverified).toBeUndefined();
+    expect(f).toMatchObject({ via_agency_unverified: true, table: 'fn:google-calendar-push' });
+    expect(f.transition).toBeUndefined();
+    expect(n.error).toEqual({ code: '0A000', kind: 'nested_filter', constraint: 'crm_gate_nested_filter' });
+  });
+
+  it('PII yok: e-posta biçimli user/rol/tablo/kısıt ? olur', () => {
+    reportGate({ ...base, user: 'a@b.c', role: 'Ahmet Yılmaz', jwtRole: 'x@y', table: 'a"b', constraint: 'crm_gate_x; drop' }, 1);
+    reportGate({ ...base, table: 'rpc:bad name', method: 'RPC' }, 1);
+    reportGate({ ...base, table: 'fn:a b"c', method: 'FN' }, 1);
+    const [a, r, f] = parsed();
+    expect(a).toMatchObject({ user: '?', role: '?', jwt_role: '?', table: '?', error: { constraint: 'crm_gate_unknown' } });
+    expect(r.table).toBe('rpc:?');
+    expect(f.table).toBe('fn:?');
+    expect(out.join('\n')).not.toMatch(/@|Ahmet|drop/);
+  });
+
+  it('dedupe: aynı (user|method|table|constraint) 60 sn\'de bir; sonraki pencerede repeat=n', () => {
+    const t0 = 5_000_000;
+    expect(reportGate(base, t0)).toBe(true);
+    expect(reportGate(base, t0 + 10)).toBe(false);
+    expect(reportGate(base, t0 + 59_999)).toBe(false);
+    expect(reportGate({ ...base, method: 'PATCH', constraint: 'crm_gate_update' }, t0 + 20)).toBe(true);  // farklı anahtar
+    expect(reportGate(base, t0 + 60_000)).toBe(true);
+    const l = parsed();
+    expect(l).toHaveLength(3);
+    expect(l[0].repeat).toBeUndefined();
+    expect(l[2].repeat).toBe(2);
+  });
+
+  it('crm_gate_unknown_table: anahtar tablo yerine ? (istemci sınırsız anahtar üretemez); table alanı yazılır', () => {
+    for (let i = 0; i < 50; i++) reportGate({ ...base, method: 'GET', table: `a${i}`, constraint: 'crm_gate_unknown_table' }, 10);
+    const l = parsed();
+    expect(l).toHaveLength(1);
+    expect(l[0].table).toBe('a0');
+    expect(getGateStats().dedupe_keys).toBe(1);
+    // 63 karakterden uzun ad tablo alanına girmez
+    resetGateState(); out.length = 0;
+    reportGate({ ...base, method: 'GET', table: 'x'.repeat(64), constraint: 'crm_gate_unknown_table' }, 10);
+    expect(parsed()[0].table).toBe('?');
+  });
+
+  it('dedupe haritası en çok 5000 anahtar (en eski düşer)', () => {
+    for (let i = 0; i < GATE_DEDUPE_MAX + 1; i++) reportGate({ ...base, user: `u${i}` }, 10);
+    expect(getGateStats().dedupe_keys).toBe(GATE_DEDUPE_MAX);
+    out.length = 0;
+    expect(reportGate({ ...base, user: 'u0' }, 20)).toBe(true);
+    expect(reportGate({ ...base, user: `u${GATE_DEDUPE_MAX}` }, 20)).toBe(false);
+  });
+
+  it('sayaçlar dedupe\'tan önce artar; [rls-shadow-stats] satırı yeni sayaçları taşır', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-01T10:00:00Z'));
+      registerIdentityStatsSource(() => ({ role_mismatches: 3, identity_errors: 4 }));
+      reportGate(base, 1);
+      reportGate(base, 2);
+      reportGate({ ...base, constraint: 'crm_gate_transition_delete', transition: true, wouldStatus: 200 }, 3);
+      reportGate({ ...base, constraint: 'crm_gate_forbidden_row', kind: 'forbidden_row' }, 4);
+      reportGate({ ...base, constraint: 'crm_gate_nested_filter', kind: 'nested_filter', wouldStatus: 400 }, 5);
+      reportGate({ ...base, constraint: 'crm_gate_fn_eval_error', wouldStatus: 503, code: '57014' }, 6);
+      expect(getShadowStats()).toMatchObject({ gate_denies: 2, gate_transitions: 1, forbidden_rows: 1, nested_filters: 1 });
+      vi.setSystemTime(new Date('2026-12-01T12:00:00Z'));   // 15 dk'dan fazla sonra
+      reportGate(base, 7);
+      const st = out.filter((l) => l.startsWith('[rls-shadow-stats] ')).map((l) => JSON.parse(l.slice(19)));
+      expect(st).toHaveLength(1);
+      expect(st[0]).toMatchObject({ gate_denies: 3, gate_transitions: 1, forbidden_rows: 1, nested_filters: 1, role_mismatches: 3, identity_errors: 4 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sanitizeError: crm_gate_* → kind gate', () => {
+    expect(sanitizeError({ code: '42501', constraint_name: 'crm_gate_insert', message: 'x' })).toEqual({ code: '42501', kind: 'gate', constraint: 'crm_gate_insert' });
+  });
+});
+
+describe('reportShadowWrite: would_status (§5.3 önizleme)', () => {
+  let out: string[];
+  beforeEach(() => { resetGateState(); out = []; vi.spyOn(console, 'log').mockImplementation((s: unknown) => { out.push(String(s)); }); });
+  const parsed = () => out.filter((l) => l.startsWith('[rls-shadow] ')).map((l) => JSON.parse(l.slice(13)));
+  const pm: ShadowMeta = { user: 'u', role: 'captain', method: 'PATCH', table: 'bookings', query: 'id=eq.?' };
+
+  it('PATCH/DELETE + pkOnly + crm_rest 0 / gerçek >0 → kind forbidden_row, would_status 403', () => {
+    reportShadowWrite(pm, { ok: true, value: [] }, [{ id: 'a', guest_name: 'Gizli' }], { pkOnly: true });
+    reportShadowWrite({ ...pm, method: 'DELETE' }, { ok: true, value: [] }, [{ id: 'a' }], { pkOnly: true });
+    const l = parsed();
+    expect(l).toHaveLength(2);
+    expect(l[0]).toMatchObject({ real_rows: 1, rls_rows: 0, would_status: 403, error: { code: '42501', kind: 'forbidden_row', constraint: 'crm_gate_forbidden_row' } });
+    expect(out.join('\n')).not.toContain('Gizli');
+    expect(getGateStats().forbidden_rows).toBe(2);
+  });
+
+  it('pkOnly değilse, POST\'ta ya da gerçek 0 satırda would_status yok', () => {
+    reportShadowWrite(pm, { ok: true, value: [] }, [{ id: 'a' }], { pkOnly: false });
+    reportShadowWrite(pm, { ok: true, value: [] }, [{ id: 'a' }]);
+    reportShadowWrite({ ...pm, method: 'POST' }, { ok: true, value: [] }, [{ id: 'a' }], { pkOnly: true });
+    reportShadowWrite(pm, { ok: true, value: [] }, [], { pkOnly: true });     // fark yok → log yok
+    const l = parsed();
+    expect(l).toHaveLength(3);
+    for (const x of l) expect(x.would_status).toBeUndefined();
+  });
+
+  it('yoklamada 42501 → would_status 403; başka hata → yok', () => {
+    reportShadowWrite(pm, { ok: false, error: Object.assign(new Error('new row violates row-level security policy'), { code: '42501' }) }, [{ id: 'a' }]);
+    reportShadowWrite(pm, { ok: false, error: Object.assign(new Error('x'), { code: '57014' }) }, [{ id: 'a' }]);
+    const [a, b] = parsed();
+    expect(a).toMatchObject({ would_status: 403, error: { code: '42501', kind: 'rls_policy' } });
+    expect(b.would_status).toBeUndefined();
+  });
+});
+
+describe('probeHiddenRow (§5.3): aynı transaction, savepoint, RESET ROLE, her zaman geri alma', () => {
+  type PB = { spUser?: string; exists?: boolean; failExists?: boolean; rollbackFails?: boolean; outer?: string | 'aborted' };
+  function probeTx(b: PB = {}) {
+    const log: string[] = [];
+    const sp: any = (strings: TemplateStringsArray, ...v: unknown[]) => {
+      const t = strings.join('?');
+      log.push('sp: ' + t + (v.length ? ` [${v.join(',')}]` : ''));
+      if (/current_user/.test(t)) return Promise.resolve([{ u: b.spUser ?? 'crm_rest' }]);
+      return Promise.resolve([{}]);
+    };
+    sp.unsafe = (t: string, p: unknown[] = []) => {
+      log.push('sp: ' + t + (p.length ? ` [${p.join(',')}]` : ''));
+      if (/^SELECT EXISTS/.test(t)) {
+        if (b.failExists) return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+        return Promise.resolve([{ e: b.exists === true }]);
+      }
+      return Promise.resolve([]);
+    };
+    const tx: any = (strings: TemplateStringsArray) => {
+      log.push('outer: ' + strings.join('?'));
+      if (b.outer === 'aborted') return Promise.reject(Object.assign(new Error('aborted'), { code: '25P02' }));
+      return Promise.resolve([{ u: b.outer ?? 'crm_rest' }]);
+    };
+    tx.savepoint = async (fn: (s: any) => Promise<unknown>) => {
+      log.push('savepoint');
+      try { const r = await fn(sp); log.push('(no rollback)'); return r; } catch (e) {
+        if (b.rollbackFails) { log.push('rollback FAILED'); throw Object.assign(new Error('rb'), { code: '08006' }); }
+        log.push('rollback to savepoint');
+        throw e;
+      }
+    };
+    tx.log = log;
+    return tx;
+  }
+  const pq = parseQuery(new URL('http://x/rest/v1/bookings?id=eq.abc'));
+
+  it('crm_rest altında: timeout → current_user → RESET ROLE → EXISTS(aynı WHERE) → ROLLBACK TO; true', async () => {
+    const tx = probeTx({ exists: true });
+    expect(await probeHiddenRow(tx, { shadowTimeoutMs: 300 }, 'bookings', pq)).toBe(true);
+    expect(tx.log).toEqual([
+      'savepoint',
+      "sp: SELECT set_config('statement_timeout', ?, true) [300]",
+      'sp: SELECT current_user AS u',
+      'sp: RESET ROLE',
+      'sp: SELECT EXISTS (SELECT 1 FROM "bookings" WHERE "id" = $1) AS e [abc]',
+      'rollback to savepoint',
+    ]);
+  });
+
+  it('satır yok → false; crm_rest değilse (SA) RESET ROLE/EXISTS yok → false', async () => {
+    expect(await probeHiddenRow(probeTx({ exists: false }), { shadowTimeoutMs: 1 }, 'bookings', pq)).toBe(false);
+    const tx = probeTx({ spUser: 'constantine_user', exists: true });
+    expect(await probeHiddenRow(tx, { shadowTimeoutMs: 1 }, 'bookings', pq)).toBe(false);
+    expect(tx.log.join('\n')).not.toMatch(/RESET ROLE|EXISTS/);
+    expect(tx.log).toContain('rollback to savepoint');
+  });
+
+  it('zaman aşımı/hata → false (fırlatmaz), yine geri alınır', async () => {
+    const tx = probeTx({ exists: true, failExists: true });
+    expect(await probeHiddenRow(tx, { shadowTimeoutMs: 1 }, 'bookings', pq)).toBe(false);
+    expect(tx.log).toContain('rollback to savepoint');
+  });
+
+  it('geri alma başarısız: dış tx crm_rest ise yutulur (false); değilse/kırıksa ShadowTxBroken', async () => {
+    expect(await probeHiddenRow(probeTx({ exists: true, rollbackFails: true }), { shadowTimeoutMs: 1 }, 'bookings', pq)).toBe(false);
+    await expect(probeHiddenRow(probeTx({ rollbackFails: true, outer: 'constantine_user' }), { shadowTimeoutMs: 1 }, 'bookings', pq)).rejects.toBeInstanceOf(ShadowTxBroken);
+    await expect(probeHiddenRow(probeTx({ rollbackFails: true, outer: 'aborted' }), { shadowTimeoutMs: 1 }, 'bookings', pq)).rejects.toBeInstanceOf(ShadowTxBroken);
   });
 });
