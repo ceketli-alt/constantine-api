@@ -77,6 +77,7 @@ export const GATE_TABLE: Readonly<Record<string, GateRow>> = {
     'partner_transactions', 'digest_send_log', 'wp_webhook_log',
   ].map((t) => [t, { cls: 'SA', cells: {} } as GateRow])),
   deleted_records: { cls: 'SA', cells: {} }, // eski checkTableAccess önce çalışır: SA R, yazma kimseye yok (bugünkü davranış, M)
+  activity_event_transfers: { cls: 'SA', cells: {} }, // 0023 (2 Ara, SEC-1): partner lead aktarımı denetim kaydı; crm_rest grant'i yok
   // View'lar (14). Non-SA için yalnız R; SA'ya IUD kapıda açık, DB reddeder
   public_boats:            { cls: 'P', cells: { ...ALL4('R'), other: 'R' } },
   bookings_cross_calendar: { cls: 'P', cells: ALL4('R') },  // SA'ya 0 satır döner (beklenen)

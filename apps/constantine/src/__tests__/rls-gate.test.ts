@@ -14,9 +14,10 @@ import {
 } from '../rls-gate.js';
 import { parseQuery, buildSelectSQL } from '../pgrst-parser.js';
 
-// Katalog (1 Ara 2026, pg_class relkind r/v, şema public): 58 tablo + 14 view.
+// Katalog (1 Ara 2026, pg_class relkind r/v, şema public): 58 tablo + 14 view; 0023 ile 59 tablo
+// (activity_event_transfers, 2 Ara inceleme SEC-1).
 const CATALOG_TABLES = [
-  'activity_events', 'activity_weights', 'agencies', 'agency_requests', 'agency_tokens', 'app_config',
+  'activity_event_transfers', 'activity_events', 'activity_weights', 'agencies', 'agency_requests', 'agency_tokens', 'app_config',
   'badge_definitions', 'boat_assignments', 'boat_busy_slots', 'boat_google_credentials',
   'boat_onboarding_invites', 'boat_owners', 'boat_photos', 'boat_pricing_rows', 'boats', 'booking_extras',
   'bookings', 'breakdowns', 'campaign_targets', 'campaign_warmup_state', 'campaigns', 'channel_settlements',
@@ -65,8 +66,8 @@ const OTHER = who('member');
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('GATE_TABLE kapsamı ve biçimi', () => {
-  it('katalogdaki 58 tablo ve 14 view\'ın hepsi tabloda, fazlası yok', () => {
-    expect(CATALOG_TABLES).toHaveLength(58);
+  it('katalogdaki 59 tablo (0023 sonrası) ve 14 view\'ın hepsi tabloda, fazlası yok', () => {
+    expect(CATALOG_TABLES).toHaveLength(59);
     expect(CATALOG_VIEWS).toHaveLength(14);
     expect(Object.keys(GATE_TABLE).sort()).toEqual([...CATALOG_TABLES, ...CATALOG_VIEWS].sort());
     expect([...GATE_VIEWS].sort()).toEqual([...CATALOG_VIEWS].sort());

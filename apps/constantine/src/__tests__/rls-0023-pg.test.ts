@@ -111,7 +111,7 @@ describe.skipIf(!PG_ENABLED)('0023 activity_events satış UPDATE (gerçek PG)',
   const rows = (o: Out) => { expect(o.ok, o.ok ? '' : String((o as any).error?.message)).toBe(true); return (o as any).rows as any[]; };
   const completeSql = `update activity_events set metadata = metadata || jsonb_build_object('completed_at', $2::text) where id = $1::uuid returning id::text as id, metadata`;
 
-  it('şema: policy satış koşuluyla, guard tetiği yalnız UPDATE, app_guard_version() = 3', async () => {
+  it('şema: policy satış koşuluyla, guard tetiği INSERT + UPDATE, aktarım tetiği, tekrar policy\'si, denetim tablosu, app_guard_version() = 3', async () => {
     const [v] = await sql`select public.app_guard_version() as g`;
     expect(v!.g).toBe(3);
     const pols = await sql`select policyname, cmd, qual, with_check from pg_policies where tablename = 'activity_events' and 'crm_rest' = any(roles) order by policyname`;
@@ -125,7 +125,23 @@ describe.skipIf(!PG_ENABLED)('0023 activity_events satış UPDATE (gerçek PG)',
     expect(upd.qual).not.toContain('app_active_uid');
     const tg = await sql`select tgname, tgtype from pg_trigger where tgrelid = 'public.activity_events'::regclass and tgname = 'crm_guard_rls'`;
     expect(tg).toHaveLength(1);
-    expect((tg[0]!.tgtype & 16) !== 0 && (tg[0]!.tgtype & 4) === 0).toBe(true); // UPDATE, INSERT değil
+    // satır, BEFORE, INSERT + UPDATE (SEC-2), DELETE değil
+    expect([(tg[0]!.tgtype & 1) !== 0, (tg[0]!.tgtype & 2) !== 0, (tg[0]!.tgtype & 4) !== 0, (tg[0]!.tgtype & 16) !== 0, (tg[0]!.tgtype & 8) !== 0])
+      .toEqual([true, true, true, true, false]);
+    // SEC-1: ifade düzeyi AFTER UPDATE aktarım guard'ı (geçiş tablolarıyla)
+    const tt = await sql`select tgtype, tgoldtable, tgnewtable from pg_trigger where tgrelid = 'public.activity_events'::regclass and tgname = 'crm_guard_rls_transfer'`;
+    expect(tt).toHaveLength(1);
+    expect([(tt[0]!.tgtype & 1) !== 0, (tt[0]!.tgtype & 2) !== 0, (tt[0]!.tgtype & 16) !== 0]).toEqual([false, false, true]);
+    expect([tt[0]!.tgoldtable, tt[0]!.tgnewtable]).toEqual(['crm_ae_old', 'crm_ae_new']);
+    // REG-1: ek INSERT policy'si; 0019 INSERT policy'si değişmedi (user_id = ben)
+    const ins = pols.filter((p: any) => p.cmd === 'INSERT').map((p: any) => p.policyname).sort();
+    expect(ins).toEqual(['crm_activity_events_ins', 'crm_activity_events_ins_recur']);
+    expect(pols.find((p: any) => p.policyname === 'crm_activity_events_ins')!.with_check).toContain('app_active_uid');
+    // denetim tablosu: crm_rest'e hiçbir yetki yok, RLS açık
+    const [au] = await sql`select has_table_privilege('crm_rest', 'public.activity_event_transfers', 'select') as s,
+                                  has_table_privilege('crm_rest', 'public.activity_event_transfers', 'insert') as i,
+                                  (select relrowsecurity from pg_class where oid = 'public.activity_event_transfers'::regclass) as r`;
+    expect(au).toEqual({ s: false, i: false, r: true });
     const fn = await sql`select has_function_privilege('crm_rest', 'public.app_is_iso_timestamp(text)', 'execute') as x`;
     expect(fn[0]!.x).toBe(true);
   });
@@ -181,10 +197,14 @@ describe.skipIf(!PG_ENABLED)('0023 activity_events satış UPDATE (gerçek PG)',
         `update activity_events set target_id = $1::uuid where target_type = 'lead' and target_id = any($2::uuid[]) returning id::text as id`,
         [L1, `{${L2},${L3}}`]));
       expect(r.map((x: any) => x.id).sort()).toEqual([E.call, E.meet].sort());
-      // birleştirme + tamamlama aynı anda da geçer (iki kural da sağlanıyor)
+      // birleştirme + tamamlama aynı anda da geçer (iki kural da sağlanıyor). Dış tx'te önce taşınır
+      // (asCrm her çağrıyı savepoint'te geri alır); L1'in iki olayı birlikte L3'e.
+      await tx`update activity_events set target_id = ${L1}::uuid where id = any(${[E.call, E.meet]}::uuid[])`;
       expect(rows(await asCrm(tx, u.partner,
-        `update activity_events set target_id = $2::uuid, metadata = metadata || jsonb_build_object('completed_at', $3::text) where id = $1::uuid returning id`,
-        [E.call, L3, new Date().toISOString()]))).toHaveLength(1);
+        `update activity_events set target_id = $2::uuid,
+                metadata = case when id = $1::uuid then metadata || jsonb_build_object('completed_at', $3::text) else metadata end
+          where target_type = 'lead' and target_id = $4::uuid returning id`,
+        [E.call, L3, new Date().toISOString(), L1]))).toHaveLength(2);
     });
   });
 
@@ -260,6 +280,165 @@ describe.skipIf(!PG_ENABLED)('0023 activity_events satış UPDATE (gerçek PG)',
       const live = await tx`update activity_events set event_type = 'x_live', target_id = ${randomUUID()}::uuid, metadata = '{"y":2}'::jsonb
                               where id = any(${[E.dealNote, E.capOwn]}::uuid[]) returning id`;
       expect(live).toHaveLength(2);
+    });
+  });
+
+  // ── 2 Ara inceleme bulguları (SEC-1, SEC-2, REG-1) ─────────────────────────────
+  /** Kaynak lead A (SA'nın 3 olayı) + boş lead B; dış tx'te (constantine_user) kurulur. */
+  async function transferFixture(tx: any) {
+    const A = randomUUID(), B = randomUUID();
+    const ev = { unsub: randomUUID(), won: randomUUID(), note: randomUUID() };
+    await tx`insert into leads(id, type, segment, company_name, source) values
+      (${A}::uuid, 'agency', 'other', 'FX0023 A', 'test'), (${B}::uuid, 'agency', 'other', 'FX0023 B', 'test')`;
+    await tx`insert into activity_events(id, user_id, event_type, category, points, target_type, target_id, metadata) values
+      (${ev.unsub}::uuid, ${u.sa}::uuid, 'lead_unsubscribed', 'standard', 0, 'lead', ${A}::uuid, '{}'::jsonb),
+      (${ev.won}::uuid,   ${u.sa}::uuid, 'deal_won',          'standard', 0, 'lead', ${A}::uuid, '{}'::jsonb),
+      (${ev.note}::uuid,  ${u.partner}::uuid, 'manual_note',  'standard', 0, 'lead', ${A}::uuid, '{"manual":true}'::jsonb)`;
+    return { A, B, ev };
+  }
+
+  it('SEC-1: partner tek tek olay seçip başka lead\'e taşıyamaz (crm_guard_activity_events_transfer); birleştirme biçimi (hepsi, tek hedef) geçer ve denetim kaydı yazılır', async () => {
+    await inTx(async (tx) => {
+      const { A, B, ev } = await transferFixture(tx);
+      const T = 'crm_guard_activity_events_transfer';
+      // bulgu senaryosu: SA'nın lead_unsubscribed olayı tek başına boş lead'e
+      guardErr(await asCrm(tx, u.partner, `update activity_events set target_id = $1::uuid where id = $2::uuid`, [B, ev.unsub]), T, 'target_id');
+      // iki olay (biri kalıyor)
+      guardErr(await asCrm(tx, u.partner, `update activity_events set target_id = $1::uuid where id = any($2::uuid[])`, [B, `{${ev.unsub},${ev.won}}`]), T, 'target_id');
+      // hepsi ama iki ayrı hedefe
+      guardErr(await asCrm(tx, u.partner,
+        `update activity_events set target_id = case when id = $3::uuid then $2::uuid else $1::uuid end where target_type = 'lead' and target_id = $4::uuid`,
+        [B, L1, ev.won, A]), T, 'target_id');
+      // tek satır, id filtresi + başka lead'in olaylarıyla birlikte: yine kaynakta olay kalıyor
+      guardErr(await asCrm(tx, u.partner, `update activity_events set target_id = $1::uuid where id = any($2::uuid[])`, [B, `{${ev.note},${E.meet}}`]), T, 'target_id');
+      // reddedilen denemeler hiçbir şey taşımadı, denetime de yazmadı
+      expect((await tx`select count(*)::int as n from activity_events where target_id = ${A}::uuid`)[0]!.n).toBe(3);
+      expect((await tx`select count(*)::int as n from activity_event_transfers where from_target = ${A}::uuid`)[0]!.n).toBe(0);
+
+      // birleştirme biçimi (leads.ts:611): kaynağın hepsi tek hedefe → geçer; her olay denetime
+      const moved = rows(await asCrm(tx, u.partner,
+        `update activity_events set target_id = $1::uuid where target_type = 'lead' and target_id = any($2::uuid[]) returning id::text as id`, [B, `{${A}}`]));
+      expect(moved.map((x: any) => x.id).sort()).toEqual(Object.values(ev).sort());
+      // asCrm savepoint'i geri aldı → denetimi görmek için aynı ifade savepoint'te, sonra say
+      const audit = await runInRlsSavepoint(tx, 3000, async (sp) => {
+        await sp`select set_config('request.jwt.claim.sub', ${u.partner}, true)`;
+        await sp`select set_config('request.jwt.claim.role', 'authenticated', true)`;
+        await sp.unsafe(`update activity_events set target_id = $1::uuid where target_type = 'lead' and target_id = $2::uuid`, [B, A]);
+        await sp`reset role`;
+        return Array.from(await sp`select event_id::text as e, from_target::text as f, to_target::text as t, moved_by::text as by, moved_role as r
+                                     from activity_event_transfers where from_target = ${A}::uuid order by event_id`);
+      });
+      expect(audit.ok, JSON.stringify(audit)).toBe(true);
+      const arows = (audit as any).value as any[];
+      expect(arows.map((x) => x.e).sort()).toEqual(Object.values(ev).sort());
+      expect(new Set(arows.map((x) => `${x.f}>${x.t}|${x.by}|${x.r}`))).toEqual(new Set([`${A}>${B}|${u.partner}|authenticated`]));
+      // crm_rest denetim tablosunu okuyamaz / yazamaz; yazıcı sahte taşımayı yazmaz
+      const rd = await asCrm(tx, u.partner, `select * from activity_event_transfers`);
+      expect(rd.ok).toBe(false);
+      expect((rd as any).error.code).toBe('42501');
+      expect((await asCrm(tx, u.partner, `insert into activity_event_transfers(event_id, to_target) values ($1::uuid, $2::uuid)`, [ev.unsub, B])).ok).toBe(false);
+      expect(rows(await asCrm(tx, u.partner, `select public.app_log_activity_transfers($1::text::jsonb) as x`,
+        [JSON.stringify([{ id: E.meet, from: L2, to: B }])]))).toHaveLength(1);
+      expect((await tx`select count(*)::int as n from activity_event_transfers where event_id = ${E.meet}::uuid`)[0]!.n).toBe(0);
+    });
+  });
+
+  it('SEC-1: SA (crm_rest) ve constantine_user (off, cron) tek olay taşıyabilir; denetim yalnız partner aktarımında', async () => {
+    await inTx(async (tx) => {
+      const { A, B, ev } = await transferFixture(tx);
+      expect(rows(await asCrm(tx, u.sa, `update activity_events set target_id = $1::uuid where id = $2::uuid returning id`, [B, ev.unsub]))).toHaveLength(1);
+      expect(await tx`update activity_events set target_id = ${B}::uuid where id = ${ev.won}::uuid returning id`).toHaveLength(1);
+      expect((await tx`select count(*)::int as n from activity_event_transfers where from_target = ${A}::uuid`)[0]!.n).toBe(0);
+    });
+  });
+
+  it('SEC-2: partner INSERT\'te tip/puan/kategori/tekne/created_at uyduramaz (crm_guard_activity_events_insert); frontend biçimleri geçer', async () => {
+    await inTx(async (tx) => {
+      const C = 'crm_guard_activity_events_insert';
+      const ins = `insert into activity_events(user_id, event_type, category, points, target_type, target_id, boat_id, created_at, metadata)
+                   values ($1::uuid, $2, $3, $4, $5, $6::uuid, $7::uuid, coalesce($8::timestamptz, now()), $9::text::jsonb) returning id`;
+      const P = u.partner;
+      // bulgu senaryosu: booking_created / critical / 5000 / 3 gün önce
+      guardErr(await asCrm(tx, P, `insert into activity_events(user_id, event_type, category, points, target_type, target_id, created_at)
+                                   values ($1::uuid, 'booking_created', 'critical', 5000, 'lead', $2::uuid, now() - interval '3 days')`, [P, L1]), C, 'event_type');
+      guardErr(await asCrm(tx, P, ins, [P, 'manual_call', 'standard', 5000, 'lead', L1, null, null, '{}']), C, 'points');
+      guardErr(await asCrm(tx, P, ins, [P, 'manual_call', 'critical', 0, 'lead', L1, null, null, '{}']), C, 'category');
+      guardErr(await asCrm(tx, P, ins, [P, 'manual_call', 'standard', 0, 'lead', L1, null, new Date(Date.now() - 3 * 86400_000).toISOString(), '{}']), C, 'created_at');
+      guardErr(await asCrm(tx, P, ins, [P, 'manual_call', 'standard', 0, 'lead', L1, alpha, null, '{}']), C, 'boat_id');
+      guardErr(await asCrm(tx, P, ins, [P, 'expense_created', 'standard', 0, 'deal', randomUUID(), null, null, '{}']), C, 'event_type');
+      guardErr(await asCrm(tx, P, ins, [P, 'login', 'standard', 0, 'campaign', randomUUID(), null, null, '{}']), C, 'event_type');
+      guardErr(await asCrm(tx, P, ins, [P, 'task_created', 'standard', -10, 'lead', L1, null, null, '{}']), C, 'event_type');
+      // başkası adına yine RLS (değişmedi)
+      const other = await asCrm(tx, P, ins, [u.sa, 'manual_call', 'standard', 0, 'lead', L1, null, null, '{}']);
+      expect(other.ok).toBe(false);
+      expect((other as any).error.code).toBe('42501');
+      // frontend biçimleri: logSalesEvent, logManualActivity, warmup/abTest (points/category yok), email_* hedefsiz
+      expect(rows(await asCrm(tx, P, ins, [P, 'lead_added', 'standard', 0, 'lead', L1, null, null, '{}']))).toHaveLength(1);
+      expect(rows(await asCrm(tx, P, ins, [P, 'manual_meeting', 'standard', 0, 'deal', randomUUID(), null, null, JSON.stringify({ note: 'x', manual: true, due_at: DUE })]))).toHaveLength(1);
+      // (warmup.ts / abTest.ts user_id, category, points göndermiyor: NOT NULL sütunlarda bugün de düşüyor; ayrı iş)
+      expect(rows(await asCrm(tx, P, `insert into activity_events(user_id, event_type, category, points, target_type, target_id, metadata) values ($1::uuid, 'warmup_paused', 'standard', 0, 'campaign', $2::uuid, '{"manual":true}') returning id`, [P, randomUUID()]))).toHaveLength(1);
+      expect(rows(await asCrm(tx, P, `insert into activity_events(user_id, event_type, category, points, metadata) values ($1::uuid, 'email_sent', 'standard', 0, '{}') returning id`, [P]))).toHaveLength(1);
+      // SA crm_rest altında serbest; constantine_user (sunucu, cron, rozet) serbest
+      // (rozet tetiği AFTER INSERT çalışır; fikstürde rozet tanımı yok → rozet kazandırmayan tip/puan)
+      expect(rows(await asCrm(tx, u.sa, ins, [u.sa, 'booking_updated', 'critical', 50, 'lead', L1, alpha, '2026-01-01T00:00:00Z', '{}']))).toHaveLength(1);
+      expect(await tx`insert into activity_events(user_id, event_type, category, points, boat_id, created_at) values (${P}::uuid, 'expense_updated', 'bonus', 5, ${alpha}::uuid, now() - interval '2 days') returning id`).toHaveLength(1);
+    });
+  });
+
+  /** frontend activityFormatting.ts computeNextOccurrenceDueAt ile aynı */
+  function nextDue(cur: string, days: number, now = Date.now()): string {
+    const step = days * 86400_000;
+    let n = new Date(cur).getTime() + step;
+    while (n <= now) n += step;
+    return new Date(n).toISOString();
+  }
+
+  it('REG-1: partner SA\'nın yinelenen takibini tamamlayınca sıradaki tekrar (user_id = SA) INSERT\'i geçer; uydurma tekrar geçmez', async () => {
+    await inTx(async (tx) => {
+      const R = randomUUID(), R2 = randomUUID();
+      const due0 = new Date(Date.now() - 2 * 86400_000).toISOString();
+      const meta0 = { note: 'haftalık ara', manual: true, due_at: due0, recurrence: { interval_days: 7 } };
+      await tx`insert into activity_events(id, user_id, event_type, category, points, target_type, target_id, metadata) values
+        (${R}::uuid,  ${u.sa}::uuid, 'manual_call', 'standard', 0, 'lead', ${L3}::uuid, ${JSON.stringify(meta0)}::text::jsonb),
+        (${R2}::uuid, ${u.sa}::uuid, 'manual_meeting', 'standard', 0, 'lead', ${L3}::uuid, ${JSON.stringify({ manual: true, due_at: due0, recurrence: { interval_days: 3 } })}::text::jsonb)`;
+      // completeActivity adım 3 (PATCH) partner olarak; savepoint geri aldığı için dış tx'te de uygulanır
+      const ts = new Date().toISOString();
+      expect(rows(await asCrm(tx, u.partner, completeSql, [R, ts]))).toHaveLength(1);
+      await tx.unsafe(completeSql, [R, ts]);
+      const next = { manual: true, due_at: nextDue(due0, 7), recurrence: { interval_days: 7 }, note: 'haftalık ara' };
+      const insOcc = `insert into activity_events(user_id, event_type, category, points, target_type, target_id, metadata)
+                      values ($1::uuid, $2, 'standard', 0, $3, $4::uuid, $5::text::jsonb) returning id`;
+      // adım 4 (INSERT, user_id = asıl sahip): eskiden 42501 RLS
+      expect(rows(await asCrm(tx, u.partner, insOcc, [u.sa, 'manual_call', 'lead', L3, JSON.stringify(next)]))).toHaveLength(1);
+      // olumsuzlar (hepsi user_id = SA)
+      const bad = (m: Record<string, unknown>, et = 'manual_call', tt = 'lead', tid = L3, who = u.sa) => asCrm(tx, u.partner, insOcc, [who, et, tt, tid, JSON.stringify(m)]);
+      const denied = async (o: Promise<Out>, why: string) => { const r = await o; expect(r.ok, why).toBe(false); expect((r as any).error.code, why).toBe('42501'); };
+      await denied(bad({ ...next, due_at: new Date(new Date(next.due_at).getTime() + 1).toISOString() }), 'adım ızgarası dışı');
+      await denied(bad({ ...next, due_at: new Date(new Date(next.due_at).getTime() + 7 * 86400_000).toISOString() }), 'bir adım fazla');
+      await denied(bad({ ...next, due_at: due0 }), 'önceki due_at');
+      await denied(bad({ ...next, x: 1 }), 'fazla anahtar');
+      await denied(bad({ ...next, completed_at: ts }), 'tamamlanmış doğar');
+      await denied(bad({ ...next, note: 'başka not' }), 'not farklı');
+      await denied(bad({ ...next, recurrence: { interval_days: 14 } }), 'aralık farklı');
+      await denied(bad(next, 'manual_note'), 'tip farklı');
+      await denied(bad(next, 'manual_call', 'deal'), 'hedef tipi farklı');
+      await denied(bad(next, 'manual_call', 'lead', L2), 'hedef farklı');
+      await denied(bad(next, 'manual_call', 'lead', L3, u.captain), 'sahip farklı');
+      // tamamlanmamış öncül (R2) → sıradaki tekrar başkası adına yazılamaz
+      await denied(bad({ manual: true, due_at: nextDue(due0, 3), recurrence: { interval_days: 3 } }, 'manual_meeting'), 'öncül tamamlanmamış');
+      // operasyon rolleri (satış değil) tekrar policy'sinden yararlanamaz (aynı geçerli satır)
+      for (const t of ['captain', 'accountant', 'crew'] as const) {
+        const r = await asCrm(tx, u[t], insOcc, [u.sa, 'manual_call', 'lead', L3, JSON.stringify(next)]);
+        expect(r.ok, t).toBe(false);
+      }
+      // kopya: aynı tekrar dış tx'te yazılmışsa ikincisi reddedilir
+      await tx.unsafe(insOcc, [u.sa, 'manual_call', 'lead', L3, JSON.stringify(next)]);
+      await denied(bad(next), 'kopya');
+      // sütun guard'ı tekrar satırında da: puan uydurma
+      const pts = await asCrm(tx, u.partner, `insert into activity_events(user_id, event_type, category, points, target_type, target_id, metadata)
+                                              values ($1::uuid, 'manual_call', 'standard', 9, 'lead', $2::uuid, $3::text::jsonb)`,
+        [u.sa, L3, JSON.stringify({ ...next, due_at: nextDue(due0, 7, Date.now() + 7 * 86400_000) })]);
+      expect(pts.ok).toBe(false);
     });
   });
 
@@ -351,6 +530,58 @@ describe.skipIf(!PG_ENABLED)('0023 activity_events satış UPDATE (gerçek PG)',
     await resetRows();
   });
 
+  it('enforce uçtan uca (SEC-1, SEC-2, REG-1): SA\'nın yinelenen görevini partner tamamlar (PATCH 204 + POST 201); tek olay aktarımı 403; uydurma INSERT 403; birleştirme 200 + denetim', async () => {
+    const A = randomUUID(), B = randomUUID(), R = randomUUID(), U1 = randomUUID(), U2 = randomUUID();
+    const due0 = new Date(Date.now() - 86400_000).toISOString();
+    const meta0 = { manual: true, due_at: due0, recurrence: { interval_days: 2 } };
+    await sql`insert into leads(id, type, segment, company_name, source) values
+      (${A}::uuid, 'agency', 'other', 'FX0023 RA', 'test'), (${B}::uuid, 'agency', 'other', 'FX0023 RB', 'test')`;
+    await sql`insert into activity_events(id, user_id, event_type, category, points, target_type, target_id, metadata) values
+      (${R}::uuid,  ${u.sa}::uuid, 'manual_call', 'standard', 0, 'lead', ${A}::uuid, ${JSON.stringify(meta0)}::text::jsonb),
+      (${U1}::uuid, ${u.sa}::uuid, 'lead_unsubscribed', 'standard', 0, 'lead', ${A}::uuid, '{}'::jsonb),
+      (${U2}::uuid, ${u.sa}::uuid, 'reply_classified', 'standard', 0, 'lead', ${A}::uuid, '{}'::jsonb)`;
+    const L = captureLogs();
+    try {
+      await withApi({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: 'activity_events' }, async (req) => {
+        const ts = new Date().toISOString();
+        // completeActivity: 3. PATCH, 4. INSERT (user_id = asıl sahip; frontend buildCompletionPayloads)
+        expect((await req('PATCH', `/rest/v1/activity_events?id=eq.${R}`, P(), { metadata: { ...meta0, completed_at: ts } })).status).toBe(204);
+        const occ = { user_id: u.sa, event_type: 'manual_call', category: 'standard', points: 0, target_type: 'lead', target_id: A,
+          metadata: { manual: true, due_at: nextDue(due0, 2), recurrence: { interval_days: 2 } } };
+        const r2 = await req('POST', `/rest/v1/activity_events`, P(), occ);
+        expect(r2.status, await r2.clone().text()).toBe(201);
+        // aynı tekrar ikinci kez (yeniden deneme) → 403
+        expect((await req('POST', `/rest/v1/activity_events`, P(), occ)).status).toBe(403);
+        // SEC-2: puan / tip uydurma
+        const f1 = await req('POST', `/rest/v1/activity_events`, P(), { user_id: u.partner, event_type: 'booking_created', category: 'critical', points: 5000, target_type: 'lead', target_id: A });
+        expect(f1.status).toBe(403);
+        expect(await f1.json()).toMatchObject({ code: 'forbidden', constraint: 'crm_guard_activity_events_insert', column: 'event_type' });
+        const f2 = await req('POST', `/rest/v1/activity_events`, P(), { user_id: u.partner, event_type: 'manual_note', category: 'standard', points: 0, target_type: 'lead', target_id: A, created_at: '2026-11-01T00:00:00Z' });
+        expect(await f2.json()).toMatchObject({ constraint: 'crm_guard_activity_events_insert', column: 'created_at' });
+        // SEC-1: tek olay (lead_unsubscribed) başka lead'e → 403; satır yerinde
+        const m1 = await req('PATCH', `/rest/v1/activity_events?id=eq.${U1}`, P(), { target_id: B });
+        expect(m1.status).toBe(403);
+        expect(await m1.json()).toMatchObject({ code: 'forbidden', constraint: 'crm_guard_activity_events_transfer', column: 'target_id' });
+        const m2 = await req('PATCH', `/rest/v1/activity_events?target_type=eq.lead&target_id=eq.${A}&event_type=eq.lead_unsubscribed`, P(), { target_id: B });
+        expect(m2.status).toBe(403);
+        // birleştirme biçimi (leads.ts:611) → 200, hepsi
+        const m3 = await req('PATCH', `/rest/v1/activity_events?target_type=eq.lead&target_id=in.(${A})&select=id`, P(), { target_id: B }, { Prefer: 'return=representation' });
+        expect(m3.status).toBe(200);
+        expect(((await m3.json()) as any[]).length).toBe(4);
+      });
+    } finally {
+      L.restore();
+    }
+    expect((await sql`select count(*)::int as n from activity_events where target_id = ${A}::uuid`)[0]!.n).toBe(0);
+    const au = await sql`select from_target::text as f, to_target::text as t, moved_by::text as by from activity_event_transfers where from_target = ${A}::uuid`;
+    expect(au).toHaveLength(4);
+    expect(new Set(au.map((x: any) => `${x.f}>${x.t}|${x.by}`))).toEqual(new Set([`${A}>${B}|${u.partner}`]));
+    expect(L.logs.join('\n')).not.toMatch(/FX0023/);
+    await sql`delete from activity_event_transfers where from_target = ${A}::uuid`;
+    await sql`delete from activity_events where target_id = any(${[A, B]}::uuid[])`;
+    await sql`delete from leads where id = any(${[A, B]}::uuid[])`;
+  });
+
   it('shadow: partner tamamlama/birleştirmede fark yok; sütun ihlali guard adıyla loglanır (istek bugünkü gibi geçer); kaptan kapı reddi yalnız log', async () => {
     await resetRows();
     const L = captureLogs();
@@ -361,6 +592,8 @@ describe.skipIf(!PG_ENABLED)('0023 activity_events satış UPDATE (gerçek PG)',
         expect((await req('PATCH', `/rest/v1/activity_events?target_type=eq.lead&target_id=in.(${L2})`, P(), { target_id: L1 })).status).toBe(204);
         expect(L.shadow().filter((o: any) => o.table === 'activity_events')).toEqual([]);
         expect((await req('PATCH', `/rest/v1/activity_events?id=eq.${E.call}`, P(), { points: 7 })).status).toBe(204);
+        // SEC-1: tek olay aktarımı shadow'da bugünkü gibi yazılır, guard adıyla loglanır
+        expect((await req('PATCH', `/rest/v1/activity_events?id=eq.${E.meet}`, P(), { target_id: L3 })).status).toBe(204);
         expect((await req('PATCH', `/rest/v1/activity_events?id=eq.${randomUUID()}`, { uid: u.captain, role: 'captain' }, { metadata: {} })).status).toBe(204);
       });
     } finally {
@@ -369,6 +602,7 @@ describe.skipIf(!PG_ENABLED)('0023 activity_events satış UPDATE (gerçek PG)',
     const sh = L.shadow().filter((o: any) => o.table === 'activity_events');
     expect(sh.some((o: any) => o.user === u.partner && o.error?.kind === 'guard' && o.error?.constraint === 'crm_guard_activity_events_columns' && o.error?.column === 'points')).toBe(true);
     expect(sh.some((o: any) => o.user === u.captain && o.error?.kind === 'gate' && o.error?.constraint === 'crm_gate_update')).toBe(true);
+    expect(sh.some((o: any) => o.user === u.partner && o.error?.kind === 'guard' && o.error?.constraint === 'crm_guard_activity_events_transfer')).toBe(true);
     expect(sh.some((o: any) => o.transition === true)).toBe(false);
     // shadow isteği bugünkü gibi yazar (constantine_user)
     const [c] = await sql`select target_id::text as t, points from activity_events where id = ${E.call}::uuid`;

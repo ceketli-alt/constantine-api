@@ -547,7 +547,7 @@ describe.skipIf(!enabled)('SPEC-P7 §11 gerçek PG (RLS_TEST_DATABASE_URL)', () 
                              from pg_class where relnamespace = 'public'::regnamespace and relkind in ('r','p','v','m')`;
     const kind = new Map(rels.map((r: any) => [r.relname as string, r.k as string]));
     const sel = new Map(rels.map((r: any) => [r.relname as string, r.sel as boolean]));
-    // kapsam: katalogdaki her tablo/view kapı tablosunda ve tersi (58 + 14)
+    // kapsam: katalogdaki her tablo/view kapı tablosunda ve tersi (59 + 14; 0023 activity_event_transfers dahil)
     expect([...kind.keys()].sort()).toEqual(Object.keys(GATE_TABLE).sort());
     expect([...kind.entries()].filter(([, k]) => k === 'v').map(([n]) => n).sort()).toEqual([...GATE_VIEWS].sort());
     // yalnız-SA sınıfı: crm_rest'in grant'i bile yok (enforce'ta zaten 42501)
