@@ -420,7 +420,8 @@ describe('gövde: Hono önbelleği ve content-type bağımsızlığı', () => {
     expect(r.status).toBe(200);
     expect(seen[0].json).toEqual({});
     expect(H.state.sqlCalls).toHaveLength(0);
-    for (const b of [null, 5, 'x', [], { action: 'upsert' }, { booking_id: BK_B_ACTIVE }, { booking_id: 123, action: 'upsert' }]) {
+    // Not: dize olmayan booking_id artık burada değil (P7-SEC-1: karar verilir, aşağıda).
+    for (const b of [null, 5, 'x', [], { action: 'upsert' }, { booking_id: BK_B_ACTIVE }, { booking_id: '', action: 'delete' }, { booking_id: 0, action: 'delete' }]) {
       const r2 = await call(app, 'POST', '/functions/v1/google-calendar-push', { user: U.crew, body: b });
       expect(r2.status).toBe(200);
     }
@@ -442,6 +443,78 @@ describe('gövde: Hono önbelleği ve content-type bağımsızlığı', () => {
     expect(seen[0].form).toEqual({ f: 'v' });
     expect(textSpy).not.toHaveBeenCalled();
     expect(getIdentity).not.toHaveBeenCalled();
+  });
+});
+
+describe('P7-SEC-1: dize olmayan booking_id kapıyı atlatamaz', () => {
+  // postgres.js 3.4.9 tipsiz parametreyi '' + x ile yazar: ["<uuid>"] ve [["<uuid>"]] işleyicinin
+  // WHERE b.id = ${body.booking_id}'inde düz uuid olur. Kapı bu biçimi satır okumadan reddeder.
+  const BAD: unknown[] = [[BK_B_ACTIVE], [[BK_B_ACTIVE]], [BK_A_ACTIVE], 123, { id: BK_B_ACTIVE }, true];
+
+  it('postgres.js serileştirmesi (modelin dayanağı): tek elemanlı dizi düz uuid metnine dönüşür', () => {
+    expect('' + [BK_B_ACTIVE]).toBe(BK_B_ACTIVE);
+    expect('' + [[BK_B_ACTIVE]]).toBe(BK_B_ACTIVE);
+  });
+
+  it.each(BAD.map((b) => [JSON.stringify(b), b]))('enforce (W3 bayrakları): booking_id=%s → 403, satır okunmaz, log yazılır', async (_n, bad) => {
+    setEnv({ RLS_FN_CHECKS: 'enforce', RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: 'boat_assignments' });
+    const { app, seen } = buildApp();
+    for (const action of ['delete', 'update', 'upsert']) {
+      const r = await call(app, 'POST', '/functions/v1/google-calendar-push', { user: U.captain, body: { booking_id: bad, action } });
+      expect(r.status, action).toBe(403);
+      expect(await r.json()).toEqual({ error: 'forbidden', code: 'forbidden_fn' });
+    }
+    expect(seen).toHaveLength(0);
+    expect(H.state.sqlCalls).toHaveLength(0);
+    const l = shadowLines();
+    expect(l.length).toBeGreaterThan(0);
+    expect(l[0]).toMatchObject({ method: 'FN', table: 'fn:google-calendar-push', error: { constraint: 'crm_gate_fn_push_bad_id' }, would_status: 403 });
+    expect(JSON.stringify(l)).not.toContain(BK_B_ACTIVE);
+  });
+
+  it('shadow: log + işleyiciye geçer (yanıt off ile aynı); SA her kipte geçer', async () => {
+    setEnv({ RLS_FN_CHECKS: 'shadow' });
+    const { app, seen } = buildApp();
+    const r = await call(app, 'POST', '/functions/v1/google-calendar-push', { user: U.captain, body: { booking_id: [BK_B_ACTIVE], action: 'delete' } });
+    expect(r.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(shadowLines()[0]).toMatchObject({ error: { constraint: 'crm_gate_fn_push_bad_id' } });
+    setEnv({ RLS_FN_CHECKS: 'enforce', RLS_MODE: 'enforce' });
+    const r2 = await call(app, 'POST', '/functions/v1/google-calendar-push', { user: U.sa, body: { booking_id: [BK_B_ACTIVE], action: 'delete' } });
+    expect(r2.status).toBe(200);
+  });
+
+  it('decideFn: badBookingId dalga bağsız red', () => {
+    expect(decideFn('push', H.state.ids.get(U.partner)!, { action: 'delete', badBookingId: true }))
+      .toEqual({ allow: false, constraint: 'crm_gate_fn_push_bad_id' });
+  });
+});
+
+describe('F1: yabancı teknenin AKTİF rezervasyonunda delete W3\'te de 403 (push_delete_active dalga bağsız)', () => {
+  it('W3 bayrakları: yabancı aktif → 403; yabancı iptal → yalnız log (push_boat dalga bağlı); kendi aktif → 403', async () => {
+    setEnv({ RLS_FN_CHECKS: 'enforce', RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: 'boat_assignments' });
+    const { app, seen } = buildApp();
+    const foreignActive = await call(app, 'POST', '/functions/v1/google-calendar-push', { user: U.crew, body: { booking_id: BK_B_ACTIVE, action: 'delete' } });
+    expect(foreignActive.status).toBe(403);
+    const own = await call(app, 'POST', '/functions/v1/google-calendar-push', { user: U.crew, body: { booking_id: BK_A_ACTIVE, action: 'delete' } });
+    expect(own.status).toBe(403);
+    expect(seen).toHaveLength(0);
+    // Yabancı teknenin İPTAL rezervasyonu: okunamıyor → push_boat, W5'e kadar yalnız log
+    H.state.bookings.push({ id: 'bbbbbbbb-0000-4000-8000-00000000000c', boat_id: BOAT_B, status: 'cancelled', approval_status: 'approved', requested_by: null });
+    const foreignCancelled = await call(app, 'POST', '/functions/v1/google-calendar-push', { user: U.crew, body: { booking_id: 'bbbbbbbb-0000-4000-8000-00000000000c', action: 'delete' } });
+    expect(foreignCancelled.status).toBe(200);
+    const cs = shadowLines().map((l) => l.error.constraint);
+    expect(cs).toContain('crm_gate_fn_push_delete_active');
+    expect(cs).toContain('crm_gate_fn_push_boat');
+  });
+
+  it('decideFn: yabancı aktif delete → push_delete_active (waveBound yok)', () => {
+    const cap = H.state.ids.get(U.captain)!;
+    const d = decideFn('push', cap, { action: 'delete', booking: { boat_id: BOAT_B, status: 'confirmed', approval_status: 'approved', requested_by: null, via_agency: false } });
+    expect(d).toEqual({ allow: false, constraint: 'crm_gate_fn_push_delete_active' });
+    // kendi bekleyen (aktif) talebi de aynı
+    const d2 = decideFn('push', cap, { action: 'delete', booking: { boat_id: BOAT_B, status: 'confirmed', approval_status: 'pending', requested_by: U.captain, via_agency: false } });
+    expect(d2).toEqual({ allow: false, constraint: 'crm_gate_fn_push_delete_active' });
   });
 });
 

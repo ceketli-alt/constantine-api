@@ -83,7 +83,7 @@ vi.mock('../db.js', () => ({
   },
 }));
 
-const { handleRest } = await import('../rest.js');
+const { handleRest, identityWriteTargets, effectiveRole } = await import('../rest.js');
 const { resetGuardCache, resetGateState } = await import('../rls.js');
 const { _setIdentityLoader, resetIdentityCache, getIdentityStats, invalidateIdentityCache } = await import('../rls-identity.js');
 
@@ -99,6 +99,7 @@ const UID: Record<string, string> = {
   member: '00000000-0000-4000-8000-0000000000d2',
   service_role: '00000000-0000-4000-8000-0000000000e1',
   stale_sa: '00000000-0000-4000-8000-0000000000f1',   // JWT partner, DB super_admin
+  inactive_sa: '00000000-0000-4000-8000-0000000000f2', // profil super_admin, active=false
 };
 type Row = { role: string | null; active: boolean | null; sva: boolean; asg: Array<{ boat_id: string; role: string }> };
 const ROWS: Record<string, Row> = {
@@ -110,6 +111,7 @@ const ROWS: Record<string, Row> = {
   [UID.inactive!]: { role: 'partner', active: false, sva: false, asg: [{ boat_id: BOAT_A, role: 'partner' }] },
   [UID.member!]: { role: 'member', active: true, sva: false, asg: [] },
   [UID.stale_sa!]: { role: 'super_admin', active: true, sva: false, asg: [] },
+  [UID.inactive_sa!]: { role: 'super_admin', active: false, sva: false, asg: [] },
 };
 let loaderCalls: string[] = [];
 /** Bu kullanıcının n. okumasından itibaren dönecek satır (taze okuma testi). */
@@ -220,6 +222,49 @@ describe('RLS_MODE=off (tanımsız): bugünkü yol', () => {
 });
 
 describe('RLS_MODE=shadow', () => {
+  it('F4: pasif super_admin "diğer" sayılır — kapı logu + savepoint karşılaştırması (SA gibi atlanmaz)', async () => {
+    process.env.RLS_MODE = 'shadow';
+    const res = await app('super_admin', 'inactive_sa').request(GET_URL);
+    expect(res.status).toBe(200);
+    const log = calls[0]!.log;
+    expect(log).toContain('savepoint');                    // eskiden effAuth.role=super_admin → decideRls 'off'
+    expect(log).toContain('sp: SET LOCAL ROLE crm_rest');
+    expect(shadowLines().find((l) => l.error?.kind === 'gate')).toMatchObject({ role: 'super_admin', error: { constraint: 'crm_gate_inactive' }, would_status: 403 });
+    // aktif SA için karşılaştırma yok (değişmedi)
+    calls.length = 0;
+    await app('super_admin').request(GET_URL);
+    expect(calls[0]!.log).not.toContain('savepoint');
+  });
+
+  it('F4: effectiveRole — known değilse none', () => {
+    const mk = (role: string | null, active: boolean | null) => {
+      const ROLES = new Set(['super_admin', 'partner', 'accountant', 'captain', 'crew']);
+      const known = active === true && role !== null && ROLES.has(role);
+      return { userId: 'u', profileRole: role, active: active === true, known, isSA: known && role === 'super_admin',
+        roleSetP: new Set<string>(), roleSetB: new Set<string>(), assignments: [], sva: false, at: 0 };
+    };
+    expect(effectiveRole(mk('super_admin', true))).toBe('super_admin');
+    expect(effectiveRole(mk('super_admin', false))).toBe('none');
+    expect(effectiveRole(mk('super_admin', null))).toBe('none');
+    expect(effectiveRole(mk('crew', true))).toBe('crew');
+    expect(effectiveRole(mk('partner', false))).toBe('none');
+    expect(effectiveRole(mk('member', true))).toBe('none');
+    expect(effectiveRole(mk(null, true))).toBe('none');
+  });
+
+  it('F2: bilinmeyen tablo adlarıyla nested filtre logu sınırsız satır üretmez', async () => {
+    process.env.RLS_MODE = 'shadow';
+    for (let i = 0; i < 50; i++) {
+      await app('crew').request(`http://x/rest/v1/zz${i}?x.y=eq.1`, { method: 'PATCH', body: JSON.stringify({ a: 1 }), headers: JSON_H });
+    }
+    const sl = shadowLines();
+    expect(sl.filter((l) => l.error.constraint === 'crm_gate_nested_filter')).toHaveLength(1);
+    expect(sl.filter((l) => l.error.constraint === 'crm_gate_unknown_table')).toHaveLength(1);
+    // Kapı tablosundaki ad anahtarda kalır (bookings ayrı satır)
+    await app('crew').request('http://x/rest/v1/bookings?x.y=eq.1', { method: 'PATCH', body: JSON.stringify({ a: 1 }), headers: JSON_H });
+    expect(shadowLines().filter((l) => l.error.constraint === 'crm_gate_nested_filter')).toHaveLength(2);
+  });
+
   it('GET yanıtı off ile birebir aynı; shadow savepoint içinde ve geri alınıyor', async () => {
     const off = await snapshot(await app('captain').request(GET_URL, { headers: { Prefer: 'count=exact' } }));
     process.env.RLS_MODE = 'shadow';
@@ -530,9 +575,14 @@ describe('P7 enforce: kapı', () => {
     // son bilinen
     identityFail = false;
     await app('captain').request('http://x/rest/v1/bookings?select=*');
-    invalidateIdentityCache();   // önbellek boş, son bilinen kalır
+    // TTL (30 sn) doldu: önbellek bayat, son bilinen (≤5 dk) kalır. (invalidate son bileneni de siler — P7-SEC-3.)
+    const realNow = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(realNow + 31_000);
     identityFail = true;
     expect((await app('captain').request('http://x/rest/v1/bookings?select=*')).status).toBe(200);
+    // Kullanıcının kaydı temizlendikten sonra son bilinen yok → 503 (bayat kimlikle karar verilmez)
+    invalidateIdentityCache();
+    expect((await app('captain').request('http://x/rest/v1/bookings?select=*')).status).toBe(503);
   });
 
   it('nested filtre → 400 unsupported_filter (SA dahil); transaction yok', async () => {
@@ -678,7 +728,7 @@ describe('P7 kimlik önbelleği temizliği (§3): profiles / boat_assignments ya
     await app('crew').request('http://x/rest/v1/bookings?select=*');
     expect(loaderCalls).toHaveLength(1);
     let cachedDuringTx = -1;
-    behaviour = { onMainWrite: () => { cachedDuringTx = getIdentityStats().cached; } };
+    behaviour = { onMainWrite: () => { cachedDuringTx = getIdentityStats().cached; }, writeRows: [{ id: UID.crew, full_name: 'x' }] };
     const res = await app('crew').request(`http://x/rest/v1/profiles?id=eq.${UID.crew}`, { method: 'PATCH', body: JSON.stringify({ full_name: 'x' }), headers: JSON_H });
     expect(res.status).toBe(204);
     expect(calls.at(-1)!.committed).toBe(true);
@@ -694,11 +744,62 @@ describe('P7 kimlik önbelleği temizliği (§3): profiles / boat_assignments ya
     expect(getIdentityStats().cached).toBe(1);
     await app('partner').request('http://x/rest/v1/bookings?id=eq.r1', { method: 'PATCH', body: JSON.stringify({ notes: 'n' }), headers: JSON_H });
     expect(getIdentityStats().cached).toBe(1);
+    // POST dönen satırda user_id yok (sahte INSERT) → kim olduğu bilinemiyor → tüm önbellek
     await app('partner').request('http://x/rest/v1/boat_assignments', { method: 'POST', body: JSON.stringify({ user_id: 'u' }), headers: JSON_H });
     expect(getIdentityStats().cached).toBe(0);
     await app('partner').request('http://x/rest/v1/boat_assignments?select=*');
-    await app('partner').request('http://x/rest/v1/boat_assignments?id=eq.r1', { method: 'DELETE' });
+    behaviour = { writeRows: [{ id: 'a1', user_id: UID.partner, boat_id: BOAT_A }] };
+    await app('partner').request('http://x/rest/v1/boat_assignments?id=eq.a1', { method: 'DELETE' });
     expect(getIdentityStats().cached).toBe(0);
+  });
+
+  it('P7-SEC-4: yalnız yazılan satırların kullanıcısı düşer; 0 satır ve forbidden_row 403 temizlemez', async () => {
+    process.env.RLS_MODE = 'shadow';
+    await app('crew').request('http://x/rest/v1/bookings?select=*');
+    await app('partner').request('http://x/rest/v1/bookings?select=*');
+    expect(getIdentityStats().cached).toBe(2);
+    // Rastgele id'ye PATCH: 0 satır → 204, temizlik yok (eski davranış tüm önbelleği siliyordu)
+    behaviour = { writeRows: [] };
+    for (let i = 0; i < 5; i++) {
+      const r = await app('crew').request('http://x/rest/v1/profiles?id=eq.00000000-0000-4000-8000-00000000ffff', { method: 'PATCH', body: JSON.stringify({ full_name: 'x' }), headers: JSON_H });
+      expect(r.status).toBe(204);
+    }
+    expect(getIdentityStats().cached).toBe(2);
+    // Kendi satırı (1 satır): yalnız crew düşer, partner önbellekte kalır
+    behaviour = { writeRows: [{ id: UID.crew, full_name: 'x' }] };
+    await app('crew').request(`http://x/rest/v1/profiles?id=eq.${UID.crew}`, { method: 'PATCH', body: JSON.stringify({ full_name: 'x' }), headers: JSON_H });
+    expect(getIdentityStats().cached).toBe(1);
+    const before = loaderCalls.length;
+    await app('partner').request('http://x/rest/v1/bookings?select=*');
+    expect(loaderCalls.length).toBe(before);           // partner yeniden okunmadı
+    // boat_assignments: user_id'yi değiştiren PATCH → eski kullanıcı bilinemez → tüm önbellek
+    behaviour = { writeRows: [{ id: 'a1', user_id: UID.captain, boat_id: BOAT_A }] };
+    await app('partner').request('http://x/rest/v1/boat_assignments?id=eq.a1', { method: 'PATCH', body: JSON.stringify({ user_id: UID.captain }), headers: JSON_H });
+    expect(getIdentityStats().cached).toBe(0);
+  });
+
+  it('P7-SEC-4: enforce forbidden_row 403 önbelleği temizlemez', async () => {
+    process.env.RLS_MODE = 'enforce';
+    process.env.RLS_ENFORCE_TABLES = 'profiles';
+    await app('partner').request('http://x/rest/v1/bookings?select=*');
+    await app('crew').request('http://x/rest/v1/bookings?select=*');
+    expect(getIdentityStats().cached).toBe(2);
+    behaviour = { writeRows: [], exists: true };
+    const r = await app('crew').request(`http://x/rest/v1/profiles?id=eq.${UID.partner}`, { method: 'PATCH', body: JSON.stringify({ full_name: 'x' }), headers: JSON_H });
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as any).code).toBe('forbidden_row');
+    expect(getIdentityStats().cached).toBe(2);
+  });
+
+  it('identityWriteTargets (saf)', () => {
+    expect(identityWriteTargets('profiles', [{ id: 'u1' }, { id: 'u2' }])).toEqual(['u1', 'u2']);
+    expect(identityWriteTargets('profiles', [])).toEqual([]);
+    expect(identityWriteTargets('boat_assignments', [{ id: 'a', user_id: 'u3' }])).toEqual(['u3']);
+    expect(identityWriteTargets('boat_assignments', [{ id: 'a' }])).toBe('all');
+    expect(identityWriteTargets('boat_assignments', [{ id: 'a', user_id: 'u3' }], { user_id: 'u3' })).toBe('all');
+    expect(identityWriteTargets('profiles', [{ id: 'u1' }], { id: 'u9' })).toBe('all');
+    expect(identityWriteTargets('profiles', [{ id: 'u1' }], { role: 'crew' })).toEqual(['u1']);
+    expect(identityWriteTargets('profiles', null)).toBe('all');
   });
 
   it('yazma hatayla biterse temizlik yok', async () => {

@@ -37,7 +37,7 @@
 import { createHash } from 'node:crypto';
 import type { AuthContext } from './middleware.js';
 import { buildExistsSQL, type ParsedQuery } from './pgrst-parser.js';
-import type { GateOp } from './rls-gate.js';
+import { GATE_TABLE, RPC_GATE, type GateOp } from './rls-gate.js';
 
 export type RlsMode = 'off' | 'shadow' | 'enforce';
 export type RlsDecision = 'off' | 'shadow' | 'enforce';
@@ -554,11 +554,22 @@ function gateTableField(t: string): string {
 }
 
 /**
+ * Dedupe anahtarında adı olduğu gibi kullanılabilecek (sayısı sınırlı) adlar: kapı tablosundaki tablolar,
+ * RPC rol haritasındaki adlar ve fn: kural adları (fn-authz yalnız tablodaki adla log yazar).
+ */
+function isBoundedGateName(t: string): boolean {
+  if (t.startsWith('fn:')) return true;
+  if (t.startsWith('rpc:')) return Object.hasOwn(RPC_GATE, t.slice(4));
+  return Object.hasOwn(GATE_TABLE, t);
+}
+
+/**
  * Tek `[rls-shadow]` satırı (§8). Satır içeriği, gövde değeri, id, e-posta ya da isim YOK.
  * Aynı (user|method|table|constraint) 60 sn içinde bir kez yazılır; pencere kapanınca sonraki satır
  * `repeat:n` (bastırılan sayısı) taşır. İstemcinin seçtiği ad taşıyan kısıtlarda
- * (crm_gate_unknown_table, crm_gate_rpc_unmapped) anahtardaki table yerine '?' kullanılır
- * (sınırsız anahtar/satır üretilemesin); satırın table alanı yine yazılır.
+ * (crm_gate_unknown_table, crm_gate_rpc_unmapped) ve kısıt ne olursa olsun kapı tablosunda olmayan
+ * düz tablo adlarında (ör. crm_gate_nested_filter + /rest/v1/a1, a2, …; SPEC-P7 v3 §15 F2) anahtardaki
+ * table yerine '?' kullanılır (sınırsız anahtar/satır üretilemesin); satırın table alanı yine yazılır.
  * Sayaçlar dedupe'tan ÖNCE artar. Asla fırlatmaz. true = yazıldı.
  */
 export function reportGate(r: GateReport, now: number = Date.now()): boolean {
@@ -570,7 +581,8 @@ export function reportGate(r: GateReport, now: number = Date.now()): boolean {
     const user = USER_FIELD_RE.test(r.user) ? r.user : '?';
     const table = gateTableField(r.table);
     const constraint = GATE_CONSTRAINT_RE.test(r.constraint) ? r.constraint : 'crm_gate_unknown';
-    const keyTable = constraint === 'crm_gate_unknown_table' || constraint === 'crm_gate_rpc_unmapped' ? '?' : table;
+    const keyTable = constraint === 'crm_gate_unknown_table' || constraint === 'crm_gate_rpc_unmapped'
+      || !isBoundedGateName(table) ? '?' : table;
     const method = /^[A-Z]{2,8}$/.test(r.method) ? r.method : '?';
     const key = `${user}|${method}|${keyTable}|${constraint}`;
     const prev = gateDedupe.get(key);

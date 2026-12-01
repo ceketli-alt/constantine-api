@@ -17,7 +17,10 @@
  * Kapı yüklemleri işleyicilerin ayrıştırmasıyla birebir:
  *   - push/import gövdesi content-type'tan bağımsız `c.req.text()` + JSON.parse ile okunur
  *     (Hono 4.12.21 gövdeyi "text" anahtarıyla önbelleğe alıyor; işleyicinin json()'u aynı metni alır).
- *   - booking_id regex'le süzülmez; ham haliyle `$1::uuid` olarak sorguya gider.
+ *   - booking_id regex'le süzülmez; ham haliyle `$1::uuid` olarak sorguya gider. Dize olmayan
+ *     booking_id (dizi, sayı, nesne) karar dışı bırakılmaz: postgres.js tipsiz parametreyi `'' + x`
+ *     ile yazdığı için `["<uuid>"]` işleyicide düz uuid'e dönüşüyor. Bu biçim frontend'de yok →
+ *     her kipte red kararı (`crm_gate_fn_push_bad_id`, dalga bağı yok; SPEC-P7 v3 §15 P7-SEC-1).
  *   - push'ta tek yüklem `action === 'delete'`; diğer her değer upsert.
  *   - import'ta boş boat_id atlanır; imports dizi değilse karar verilmez.
  *   - OAuth init'te onboarding_token doğruluk değeriyle (boş dize = yok).
@@ -137,7 +140,8 @@ export function resolveFnRule(
 export type FnConstraint =
   | 'crm_gate_fn_role' | 'crm_gate_fn_inactive' | 'crm_gate_fn_push_boat' | 'crm_gate_fn_push_delete_active'
   | 'crm_gate_fn_push_pending_upsert' | 'crm_gate_fn_import_boat' | 'crm_gate_fn_settlement_flag'
-  | 'crm_gate_fn_settlement_boat' | 'crm_gate_fn_settlement_delete' | 'crm_gate_fn_eval_error';
+  | 'crm_gate_fn_settlement_boat' | 'crm_gate_fn_settlement_delete' | 'crm_gate_fn_eval_error'
+  | 'crm_gate_fn_push_bad_id';
 
 export interface PushRow {
   boat_id: string | null;
@@ -156,6 +160,8 @@ export interface FnInput {
   importBoatIds?: unknown[];
   /** via_agency dalı kabul edilir mi (agency_requests enforce ediliyor). */
   agencyVerified?: boolean;
+  /** push: booking_id dize değil (dizi/sayı/nesne) → satır okunmaz, red. */
+  badBookingId?: boolean;
 }
 
 export interface FnDecision {
@@ -211,6 +217,9 @@ export function decideFn(rule: FnRule, identity: Identity, input: FnInput = {}):
       return { allow: true };
     }
     case 'push': {
+      // Dize olmayan booking_id: postgres.js `'' + x` ile düz uuid'e çevirebiliyor (["<uuid>"]); kapı
+      // satırı bilemez → red, dalga bağı yok (frontend bu biçimi hiç göndermez).
+      if (input.badBookingId) return { allow: false, constraint: 'crm_gate_fn_push_bad_id' };
       const b = input.booking;
       if (!b) return { allow: false, constraint: 'crm_gate_fn_push_boat', waveBound: true };
       const boat = lc(b.boat_id);
@@ -218,8 +227,11 @@ export function decideFn(rule: FnRule, identity: Identity, input: FnInput = {}):
       const ownPending = lc(b.requested_by) !== '' && lc(b.requested_by) === lc(identity.userId) && b.approval_status === 'pending';
       const closed = b.status === 'cancelled' || b.approval_status === 'rejected';
       if (input.action === 'delete') {
-        if (!(tstar || ownPending)) return { allow: false, constraint: 'crm_gate_fn_push_boat', waveBound: true };
+        // Önce `closed`: aktif rezervasyonun etkinliğini non-SA hiçbir koşulda silemez; tekne yabancı
+        // olsa da push_delete_active (dalga bağı yok, W3'te enforce). Bayat PWA'da "Sil" → 403, yetim
+        // etkinlik oluşmaz (§6.1). Yalnız closed + okunamıyor dalga bağlı push_boat (SPEC-P7 v3 §15 F1).
         if (!closed) return { allow: false, constraint: 'crm_gate_fn_push_delete_active' };
+        if (!(tstar || ownPending)) return { allow: false, constraint: 'crm_gate_fn_push_boat', waveBound: true };
         return { allow: true };
       }
       if (tstar) return { allow: true };
@@ -453,8 +465,10 @@ async function buildInput(c: Context, rule: FnRule, uid: string): Promise<Prep> 
   // push
   const bookingId = obj.booking_id;
   if (!bookingId || !obj.action) return { kind: 'skip' };          // işleyici 400
-  if (typeof bookingId !== 'string') return { kind: 'skip' };      // işleyici sorguda hata verir
   const action: 'delete' | 'upsert' = obj.action === 'delete' ? 'delete' : 'upsert';
+  // Dize olmayan booking_id "işleyici hata verir" diye atlanamaz: postgres.js 3.4.9 tipsiz parametreyi
+  // `'' + x` ile yazar, `["<uuid>"]` / `[["<uuid>"]]` işleyicinin WHERE b.id = ${...}'inde düz uuid olur.
+  if (typeof bookingId !== 'string') return { kind: 'input', input: { action, badBookingId: true }, action };
   let booking: PushRow | null;
   try {
     booking = await pushLoader(bookingId, uid);

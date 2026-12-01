@@ -15,11 +15,16 @@
  * Satır yok ya da 22P02 (sub uuid değil) → "diğer" (known=false).
  *
  * Önbellek: Map, TTL 30 sn, en çok 1000 kayıt; eşzamanlı istekler aynı sorguyu bekler (in-flight).
- * invalidateIdentityCache(): hepsini siler + nesil++ → temizlikten önce başlamış okuma sonucunu
- * isteğine döner ama önbelleğe/in-flight'a/son-bilinene yazamaz. Çağıran bunu commit'ten SONRA çağırır.
+ * Temizlik (çağıran commit'ten SONRA çağırır):
+ *   invalidateIdentityUsers(ids)  yalnız o kullanıcıların önbellek, in-flight, taze okuma ve son bilinen
+ *                                 kayıtlarını siler (REST profiles / boat_assignments yazmasının döndürdüğü satırlar).
+ *   invalidateIdentityCache()     hepsini siler (etkilenen kullanıcı bilinemediğinde).
+ * İkisi de nesil (epoch) ilerletir: temizlikten önce başlamış okuma sonucunu isteğine döner ama
+ * önbelleğe / son bilinene / taze okuma durumuna yazamaz (SPEC-P7 v3 §15 P7-SEC-3).
  * Taze okuma (opts.fresh, red öncesi): kullanıcı başına 5 sn'de en çok 1 DB okuması; aradakiler son
- * taze sonucu (ya da bekleyen taze okumayı) paylaşır.
- * Hata: IdentityUnavailableError fırlatılır; enforce'ta son bilinen kimlik ≤5 dk ise o döner.
+ * taze sonucu (ya da bekleyen taze okumayı) paylaşır — temizlikten önce başlamış taze okuma paylaşılmaz.
+ * Hata: IdentityUnavailableError fırlatılır; enforce'ta son bilinen kimlik ≤5 dk ise o döner
+ * (temizlenen kullanıcının son bilineni yoktur).
  *
  * Bu modül yalnız RLS_MODE ≠ off (REST/RPC) ya da RLS_FN_CHECKS ≠ off (/functions) iken çağrılır.
  * Yüklenmesi yan etkisizdir: sorgu, log, zamanlayıcı yok (api-vayo bit-aynılığı).
@@ -140,16 +145,31 @@ export function buildIdentity(userId: string, row: IdentityRow | null, at: numbe
 // Önbellek durumu
 // ─────────────────────────────────────────────────────────────────────────────
 
-let generation = 0;
+/**
+ * Nesil (epoch): her temizlik `epoch++` yapar. Okuma başladığı epoch'u taşır; sonuç ancak o epoch
+ * hem genel temizlikten (globalEpoch) hem kullanıcının kendi temizliğinden (userEpoch) yeni ya da
+ * eşitse önbelleğe / son bilinene yazılır ve paylaşılır.
+ */
+let epoch = 0;
+let globalEpoch = 0;
+/** Kullanıcı başına son hedefli temizliğin epoch'u (anahtar küçük harf). Sınırlı; düşen kayıt globalEpoch'a katlanır. */
+const userEpoch = new Map<string, number>();
 const cache = new Map<string, Identity>();
-const inflight = new Map<string, { gen: number; p: Promise<Identity> }>();
+const inflight = new Map<string, { epoch: number; p: Promise<Identity> }>();
 /** Son başarılı okuma (TTL'den bağımsız; enforce'ta okuma hatasında ≤5 dk ise kullanılır). */
 const lastKnown = new Map<string, Identity>();
-/** Taze okuma sınırı: kullanıcı başına son taze okumanın başlangıcı ve sonucu. */
-const freshState = new Map<string, { at: number; p: Promise<Identity> }>();
+/** Taze okuma sınırı: kullanıcı başına son taze okumanın başlangıcı, epoch'u ve sonucu. */
+const freshState = new Map<string, { at: number; epoch: number; p: Promise<Identity> }>();
 const mismatchLoggedAt = new Map<string, number>();
 let gateErrorLoggedAt = 0;
 const istats = { role_mismatches: 0, identity_errors: 0, db_reads: 0 };
+
+const lcKey = (u: string): string => u.toLowerCase();
+
+/** Bu epoch'ta başlamış okuma hâlâ geçerli mi (sonrasında ne genel ne bu kullanıcıya hedefli temizlik oldu)? */
+function isCurrent(userId: string, e: number): boolean {
+  return e >= globalEpoch && e >= (userEpoch.get(lcKey(userId)) ?? 0);
+}
 
 /** Sınırlı Map'e yazar: anahtar yenilenir (sona taşınır), sınır aşılırsa en eski düşer. */
 function boundedSet<V>(m: Map<string, V>, k: string, v: V, max = IDENTITY_MAX): void {
@@ -162,19 +182,51 @@ function boundedSet<V>(m: Map<string, V>, k: string, v: V, max = IDENTITY_MAX): 
 }
 
 /**
- * Hepsini siler. profiles / boat_assignments'a başarılı REST POST/PATCH/DELETE'ten sonra,
- * transaction COMMIT edildikten SONRA çağrılır. Bekleyen okumalar sonuçlarını kendi isteklerine
- * döner ama önbelleğe yazamaz (nesil değişti).
+ * Hepsini siler (önbellek, in-flight, taze okuma, son bilinen). Etkilenen kullanıcı bilinemediğinde
+ * (ör. boat_assignments.user_id ya da profiles.id değiştiren PATCH) çağrılır; COMMIT'ten SONRA.
+ * Bekleyen okumalar sonuçlarını kendi isteklerine döner ama hiçbir yere yazamaz (epoch değişti).
  */
 export function invalidateIdentityCache(): void {
-  generation++;
+  epoch++;
+  globalEpoch = epoch;
+  userEpoch.clear();
   cache.clear();
   inflight.clear();
+  freshState.clear();
+  lastKnown.clear();
+}
+
+/**
+ * Yalnız verilen kullanıcıların kayıtlarını siler (önbellek, in-flight, taze okuma, son bilinen);
+ * diğer kullanıcıların önbelleğine dokunmaz. REST profiles / boat_assignments yazmasının döndürdüğü
+ * satırların id / user_id'siyle, COMMIT'ten SONRA çağrılır. Boş liste → hiçbir şey.
+ */
+export function invalidateIdentityUsers(userIds: Iterable<string>): void {
+  const keys = new Set<string>();
+  for (const u of userIds) if (typeof u === 'string' && u) keys.add(lcKey(u));
+  if (keys.size === 0) return;
+  if (keys.size > IDENTITY_MAX) { invalidateIdentityCache(); return; }
+  epoch++;
+  for (const k of keys) {
+    userEpoch.delete(k);
+    userEpoch.set(k, epoch);
+  }
+  while (userEpoch.size > IDENTITY_MAX) {
+    const [oldest, e] = userEpoch.entries().next().value as [string, number];
+    userEpoch.delete(oldest);
+    // Düşen kaydın koruması kaybolmasın: o epoch'tan önce başlamış tüm okumalar yazamaz.
+    if (e > globalEpoch) globalEpoch = e;
+  }
+  for (const m of [cache, inflight, freshState, lastKnown] as Array<Map<string, unknown>>) {
+    for (const k of [...m.keys()]) if (keys.has(lcKey(k))) m.delete(k);
+  }
 }
 
 /** Yalnız test/yeniden başlatma: tüm durum ve sınırlayıcılar sıfırlanır. */
 export function resetIdentityCache(): void {
-  generation++;
+  epoch++;
+  globalEpoch = epoch;
+  userEpoch.clear();
   cache.clear();
   inflight.clear();
   lastKnown.clear();
@@ -199,18 +251,18 @@ function pgCode(e: unknown): string {
 }
 
 /** DB'den okur; satır yok / 22P02 → "diğer". Başka hata → IdentityUnavailableError. */
-async function loadOnce(userId: string, gen: number): Promise<Identity> {
+async function loadOnce(userId: string, e: number): Promise<Identity> {
   let row: IdentityRow | null;
   try {
     istats.db_reads++;
     row = await loader(userId);
-  } catch (e) {
-    const code = pgCode(e);
+  } catch (err) {
+    const code = pgCode(err);
     if (code !== '22P02') throw new IdentityUnavailableError(code);
     row = null;
   }
   const id = buildIdentity(userId, row, Date.now());
-  if (gen === generation) {
+  if (isCurrent(userId, e)) {
     boundedSet(cache, userId, id);
     boundedSet(lastKnown, userId, id);
   }
@@ -218,23 +270,25 @@ async function loadOnce(userId: string, gen: number): Promise<Identity> {
 }
 
 function startLoad(userId: string): Promise<Identity> {
-  const gen = generation;
-  const p = loadOnce(userId, gen).finally(() => {
+  const e = epoch;
+  const p = loadOnce(userId, e).finally(() => {
     const cur = inflight.get(userId);
     if (cur && cur.p === p) inflight.delete(userId);
   });
-  inflight.set(userId, { gen, p });
+  inflight.set(userId, { epoch: e, p });
   return p;
 }
 
 function startFresh(userId: string): Promise<Identity> {
   const now = Date.now();
   const prev = freshState.get(userId);
-  if (prev && now - prev.at < FRESH_EVERY_MS) return prev.p;
-  const p = loadOnce(userId, generation);
+  // Temizlikten önce başlamış taze okuma paylaşılmaz (bayat kimliği 5 sn boyunca geri vermesin).
+  if (prev && now - prev.at < FRESH_EVERY_MS && isCurrent(userId, prev.epoch)) return prev.p;
+  const e = epoch;
+  const p = loadOnce(userId, e);
   // Reddedilen sözün "unhandled rejection" sayılmaması için (çağıran yine kendi kopyasını bekler).
   p.catch(() => {});
-  boundedSet(freshState, userId, { at: now, p });
+  boundedSet(freshState, userId, { at: now, epoch: e, p });
   return p;
 }
 
@@ -261,7 +315,7 @@ export async function getIdentity(
       } else {
         if (hit) cache.delete(userId);
         const cur = inflight.get(userId);
-        id = await (cur && cur.gen === generation ? cur.p : startLoad(userId));
+        id = await (cur && isCurrent(userId, cur.epoch) ? cur.p : startLoad(userId));
       }
     }
   } catch (e) {

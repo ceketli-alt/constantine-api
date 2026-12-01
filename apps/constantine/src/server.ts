@@ -76,7 +76,8 @@ const DUMMY_HASH: Promise<string> = hashPassword('login-guard-dummy-' + Math.ran
 const PORT = Number(process.env.PORT ?? 4001);
 const CORS_ORIGINS = (process.env.CORS_ORIGINS ?? '*').split(',').map((s) => s.trim());
 
-const app = new Hono();
+// export: yalnız testler rota listesini (app.routes) ve gerçek kablolamayı okusun diye (SPEC-P7 §6, §11).
+export const app = new Hono();
 app.use('*', logger());
 app.use('*', secureHeaders());
 app.use('*', cors({

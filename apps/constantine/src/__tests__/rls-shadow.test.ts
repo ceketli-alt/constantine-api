@@ -297,7 +297,10 @@ describe('reportGate: biçim, PII, dedupe, sayaçlar', () => {
   it('sayaçlar dedupe\'tan önce artar; [rls-shadow-stats] satırı yeni sayaçları taşır', () => {
     vi.useFakeTimers();
     try {
-      vi.setSystemTime(new Date('2026-12-01T10:00:00Z'));
+      // Sabit tarih değil: stats.lastEmit modül yüklenirken gerçek saatle başlıyor; sabit '…T12:00Z'
+      // gerçek saat onu geçince satır üretmiyordu (duvar saatine bağlı test).
+      const t0 = Date.now();   // modül yüklemesinden 15 dk içinde → bu aşamada stats satırı yok
+      vi.setSystemTime(t0);
       registerIdentityStatsSource(() => ({ role_mismatches: 3, identity_errors: 4 }));
       reportGate(base, 1);
       reportGate(base, 2);
@@ -306,7 +309,7 @@ describe('reportGate: biçim, PII, dedupe, sayaçlar', () => {
       reportGate({ ...base, constraint: 'crm_gate_nested_filter', kind: 'nested_filter', wouldStatus: 400 }, 5);
       reportGate({ ...base, constraint: 'crm_gate_fn_eval_error', wouldStatus: 503, code: '57014' }, 6);
       expect(getShadowStats()).toMatchObject({ gate_denies: 2, gate_transitions: 1, forbidden_rows: 1, nested_filters: 1 });
-      vi.setSystemTime(new Date('2026-12-01T12:00:00Z'));   // 15 dk'dan fazla sonra
+      vi.setSystemTime(t0 + 2 * 60 * 60_000);   // 15 dk'dan fazla sonra
       reportGate(base, 7);
       const st = out.filter((l) => l.startsWith('[rls-shadow-stats] ')).map((l) => JSON.parse(l.slice(19)));
       expect(st).toHaveLength(1);
@@ -314,6 +317,24 @@ describe('reportGate: biçim, PII, dedupe, sayaçlar', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('F2: kapı tablosunda / RPC haritasında olmayan ad dedupe anahtarında ? olur (kısıt ne olursa olsun)', () => {
+    for (let i = 0; i < 1000; i++) {
+      reportGate({ ...base, method: 'PATCH', table: `a${i}`, constraint: 'crm_gate_nested_filter', kind: 'nested_filter', wouldStatus: 400 }, 1);
+    }
+    for (let i = 0; i < 100; i++) {
+      reportGate({ ...base, method: 'RPC', table: `rpc:x${i}`, constraint: 'crm_gate_rpc_inactive' }, 1);
+    }
+    const l = parsed();
+    expect(l).toHaveLength(2);
+    expect(l[0].table).toBe('a0');                 // satırın table alanı yine yazılır
+    // kapı tablosundaki adlar ve haritadaki RPC'ler ayrı anahtar tutar
+    reportGate({ ...base, method: 'PATCH', table: 'bookings', constraint: 'crm_gate_nested_filter', kind: 'nested_filter', wouldStatus: 400 }, 1);
+    reportGate({ ...base, method: 'PATCH', table: 'leads', constraint: 'crm_gate_nested_filter', kind: 'nested_filter', wouldStatus: 400 }, 1);
+    reportGate({ ...base, method: 'RPC', table: 'rpc:heartbeat', constraint: 'crm_gate_rpc_inactive' }, 1);
+    reportGate({ ...base, method: 'RPC', table: 'rpc:log_login', constraint: 'crm_gate_rpc_inactive' }, 1);
+    expect(parsed()).toHaveLength(6);
   });
 
   it('sanitizeError: crm_gate_* → kind gate', () => {

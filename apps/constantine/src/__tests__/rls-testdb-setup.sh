@@ -2,14 +2,14 @@
 # SPEC-P7 §11 — RLS entegrasyon testleri için ATILABİLİR PG16 kümesi (canlı DB'ye yazmaz).
 #
 # Kullanım:
-#   scripts/rls-testdb-setup.sh            kur / başlat / şema + roller + fikstürler (tekrar çalıştırılabilir)
-#   scripts/rls-testdb-setup.sh reset      test DB'sini düşürüp yeniden kur (şema dosyası korunur)
-#   scripts/rls-testdb-setup.sh refresh    canlıdan şemayı yeniden al (pg_dump --schema-only) + reset
-#   scripts/rls-testdb-setup.sh start|stop|status|url
+#   src/__tests__/rls-testdb-setup.sh            kur / başlat / şema + roller + fikstürler (tekrar çalıştırılabilir)
+#   src/__tests__/rls-testdb-setup.sh reset      test DB'sini düşürüp yeniden kur (şema dosyası korunur)
+#   src/__tests__/rls-testdb-setup.sh refresh    canlıdan şemayı yeniden al (pg_dump --schema-only) + reset
+#   src/__tests__/rls-testdb-setup.sh start|stop|status|url
 #
 # Sonra:
-#   RLS_TEST_DATABASE_URL="$(scripts/rls-testdb-setup.sh url)" npx vitest run rls-pg-integration
-#   scripts/rls-testdb-setup.sh stop
+#   RLS_TEST_DATABASE_URL="$(src/__tests__/rls-testdb-setup.sh url)" npx vitest run rls-pg-integration
+#   src/__tests__/rls-testdb-setup.sh stop
 #
 # Ne yapar:
 #   - $RLS_TESTDB_DIR (varsayılan /root/p7-work/pg) altında initdb; yalnız 127.0.0.1:$RLS_TESTDB_PORT
@@ -212,7 +212,7 @@ setup() {
   do_init; do_start; ensure_roles
   if ! db_exists; then create_db; load_fixtures; fi
   verify_schema
-  echo "[testdb] hazır. URL: \$(scripts/rls-testdb-setup.sh url)"
+  echo "[testdb] hazır. URL: \$(src/__tests__/rls-testdb-setup.sh url)"
 }
 
 case "${1:-setup}" in

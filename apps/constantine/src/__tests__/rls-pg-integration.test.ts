@@ -2,10 +2,10 @@
  * Gerçek PostgreSQL ile RLS entegrasyon testi (0019 + 0020 + SPEC-P7 §11). VARSAYILAN: ATLANIR.
  *
  * Kullanım (ATILABİLİR küme; canlı DB asla):
- *   scripts/rls-testdb-setup.sh            # initdb 127.0.0.1:55440 (/root/p7-work/pg), canlıdan YALNIZ
+ *   src/__tests__/rls-testdb-setup.sh            # initdb 127.0.0.1:55440 (/root/p7-work/pg), canlıdan YALNIZ
  *                                          # şema (pg_dump --schema-only), roller, sentetik fikstürler
- *   RLS_TEST_DATABASE_URL="$(scripts/rls-testdb-setup.sh url)" npx vitest run rls-pg-integration
- *   scripts/rls-testdb-setup.sh stop       # küme durur, dizin kalır (reset: DB'yi sıfırdan kurar)
+ *   RLS_TEST_DATABASE_URL="$(src/__tests__/rls-testdb-setup.sh url)" npx vitest run rls-pg-integration
+ *   src/__tests__/rls-testdb-setup.sh stop       # küme durur, dizin kalır (reset: DB'yi sıfırdan kurar)
  * Bağlantı rolü constantine_user (crm_rest'e SET hakkı olan, BYPASSRLS sahip) olmalı.
  * Canlı DB gibi görünen URL (localhost/127.0.0.1:5432/constantine) ve canlı küme kimliği reddedilir.
  *
@@ -71,6 +71,15 @@ describe.skipIf(!enabled)('0019 gerçek PG (RLS_TEST_DATABASE_URL)', () => {
       if (e !== ROLLBACK) throw e;
     }
   }
+
+  it('P7-SEC-1 dayanağı: postgres.js dize olmayan booking_id\'yi (["<uuid>"], [["<uuid>"]]) işleyicinin WHERE\'inde düz uuid yapar', async () => {
+    // google-calendar.ts push işleyicisi: WHERE b.id = ${body.booking_id} (tipsiz). Kapı bu yüzden
+    // dize olmayan booking_id'yi "işleyici hata verir" diye atlayamaz (fn-authz: crm_gate_fn_push_bad_id).
+    await withFixture(async (tx) => {
+      expect((await tx`select id::text as id from bookings where id = ${[BK] as any}`).map((r: any) => r.id)).toEqual([BK]);
+      expect((await tx`select id::text as id from bookings where id = ${[[BK]] as any}`).map((r: any) => r.id)).toEqual([BK]);
+    });
+  });
 
   it('guard sürümü okunur', async () => {
     resetGuardCache();
@@ -383,7 +392,7 @@ describe.skipIf(!enabled)('0020 gerçek PG (RLS_TEST_DATABASE_URL)', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SPEC-P7 §11 entegrasyon: kalıcı sentetik fikstürler (scripts/rls-testdb-setup.sh).
+// SPEC-P7 §11 entegrasyon: kalıcı sentetik fikstürler (src/__tests__/rls-testdb-setup.sh).
 // Kişiler fx-<etiket>@example.invalid; tekneler FX-CONSTANTINE (settlement.ts sabiti), FX-ALPHA, FX-BETA.
 //   partner: CONSTANTINE + ALPHA partner · accountant/captain/crew: ALPHA · mixed: profil captain, BETA partner
 //   inactive: profil crew pasif, ALPHA crew · member: profil member, ALPHA crew · sa: atamasız super_admin
@@ -411,7 +420,7 @@ describe.skipIf(!enabled)('SPEC-P7 §11 gerçek PG (RLS_TEST_DATABASE_URL)', () 
     const boats = await sql`select name, id::text as id from boats where name like 'FX-%'`;
     const bks = await sql`select b.id::text as id, bo.name, b.status::text as status from bookings b join boats bo on bo.id = b.boat_id where bo.name like 'FX-%'`;
     if (users.length !== 8 || boats.length !== 3) {
-      throw new Error('§11 fikstürleri yok: scripts/rls-testdb-setup.sh (gerekirse reset) çalıştırın');
+      throw new Error('§11 fikstürleri yok: src/__tests__/rls-testdb-setup.sh (gerekirse reset) çalıştırın');
     }
     const u = Object.fromEntries(users.map((x: any) => [x.tag, x.id])) as Fx['u'];
     const boat = Object.fromEntries(boats.map((x: any) => [x.name.slice(3).toLowerCase(), x.id])) as Fx['boat'];
@@ -675,6 +684,31 @@ describe.skipIf(!enabled)('SPEC-P7 §11 gerçek PG (RLS_TEST_DATABASE_URL)', () 
       vi.resetModules();
     }
   }
+
+  it('P7-SEC-4 uçtan uca: profiles 0 satır PATCH ve forbidden_row 403 kimlik önbelleğini temizlemez', async () => {
+    const spyLog = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const spyErr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await withApi({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: 'profiles,boat_assignments' }, async ({ req, mod }) => {
+        const cap = { uid: F.u.captain, role: 'captain' };
+        expect((await req('GET', '/rest/v1/bookings?select=id&limit=1', cap)).status).toBe(200);
+        expect((await req('GET', '/rest/v1/bookings?select=id&limit=1', { uid: F.u.partner, role: 'partner' })).status).toBe(200);
+        expect(mod.identity.getIdentityStats().cached).toBe(2);
+        const r0 = await req('PATCH', `/rest/v1/profiles?id=eq.${randomUUID()}`, cap, { full_name: 'fx-it' });
+        expect(r0.status).toBe(204);
+        expect(mod.identity.getIdentityStats().cached).toBe(2);
+        const r1 = await req('PATCH', `/rest/v1/profiles?id=eq.${F.u.partner}`, cap, { full_name: 'fx-it' });
+        expect(r1.status).toBe(403);
+        expect(((await r1.json()) as any).code).toBe('forbidden_row');
+        expect(mod.identity.getIdentityStats().cached).toBe(2);
+      });
+    } finally {
+      spyLog.mockRestore();
+      spyErr.mockRestore();
+    }
+    const [p] = await sql`select full_name from profiles where id = ${F.u.partner}`;
+    expect(p!.full_name).not.toBe('fx-it');
+  });
 
   it('§5.3 uçtan uca forbidden_row: kaptan yabancı tekne id\'siyle PATCH → 403; olmayan id → 204; id dışı filtre → 204', async () => {
     const logs: string[] = [];

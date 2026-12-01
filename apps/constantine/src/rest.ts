@@ -35,7 +35,7 @@ import {
   RPC_GATE, type GateDecision,
 } from './rls-gate.js';
 import {
-  getIdentity, invalidateIdentityCache, identityErrorOutcome, reportIdentityError, ROLE_UNAVAILABLE_BODY,
+  getIdentity, invalidateIdentityCache, invalidateIdentityUsers, identityErrorOutcome, reportIdentityError, ROLE_UNAVAILABLE_BODY,
   type Identity,
 } from './rls-identity.js';
 import { getFnCheckMode } from './fn-authz.js';
@@ -103,9 +103,33 @@ async function freshGateIdentity(auth: AuthContext, mode: 'shadow' | 'enforce'):
   try { return await getIdentity(auth.userId, { fresh: true, jwtRole: auth.role, mode }); } catch { return null; }
 }
 
-/** Kimliğin kayıt/kapı işlemlerinde kullanılan rolü (§3 effAuth). */
-function effectiveRole(identity: Identity): string {
-  return identity.isSA ? 'super_admin' : (identity.profileRole ?? 'none');
+/**
+ * Kimliğin kayıt/kapı işlemlerinde kullanılan rolü (§3 effAuth). Bilinmeyen kimlik (pasif, member,
+ * profilsiz) 'none': pasif bir super_admin'in profil rolü RLS kararında "SA → off" sayılmasın,
+ * shadow karşılaştırması onun için de çalışsın (SPEC-P7 v3 §15 F4; "pasif = diğer").
+ */
+export function effectiveRole(identity: Identity): string {
+  if (identity.isSA) return 'super_admin';
+  return identity.known ? (identity.profileRole ?? 'none') : 'none';
+}
+
+/**
+ * profiles / boat_assignments yazmasında kimlik önbelleğinden düşecek kullanıcılar (§3, P7-SEC-4).
+ * Satırlar `RETURNING *` sonucu (yalnız gerçekten yazılan satırlar). profiles → id, boat_assignments → user_id.
+ * 'all': etkilenen kullanıcı satırdan bilinemiyor (PATCH gövdesi anahtar sütunu değiştiriyor ya da satırda
+ * anahtar yok) → tüm önbellek. Boş dizi → temizlik yok (0 satır).
+ */
+export function identityWriteTargets(table: string, rows: unknown, patchBody?: unknown): string[] | 'all' {
+  const col = table === 'profiles' ? 'id' : 'user_id';
+  if (patchBody !== null && typeof patchBody === 'object' && Object.hasOwn(patchBody, col)) return 'all';
+  if (!Array.isArray(rows)) return 'all';
+  const out: string[] = [];
+  for (const r of rows) {
+    const v = r !== null && typeof r === 'object' ? (r as Record<string, unknown>)[col] : undefined;
+    if (typeof v !== 'string' || v === '') return 'all';
+    out.push(v);
+  }
+  return out;
 }
 
 const RPC_RULE_NAME = (fn: string): string => (Object.hasOwn(RPC_GATE, fn) ? RPC_GATE[fn]!.kind : 'unmapped');
@@ -245,8 +269,15 @@ export async function handleRest(c: Context, method: string, table: string): Pro
   });
   // §3: profiles / boat_assignments yazmasından sonra kimlik önbelleği, withRequestContext döndükten
   // (COMMIT'ten) SONRA temizlenir. Kimlik önbelleği yalnız RLS_MODE ya da RLS_FN_CHECKS açıkken kullanılır.
+  // Yalnız gerçekten satır yazan istekte ve yalnız o satırların kullanıcıları (P7-SEC-4): 0 satır,
+  // forbidden_row 403'ü ve hata temizlemez; başka kullanıcıların önbelleğine dokunulmaz.
+  let written: unknown[] | null = null;
+  let patchBody: unknown;
   const afterWrite = (res: Response): Response => {
-    if (IDENTITY_TABLES.has(table) && (rlsCfg.mode !== 'off' || getFnCheckMode() !== 'off')) invalidateIdentityCache();
+    if (!IDENTITY_TABLES.has(table) || (rlsCfg.mode === 'off' && getFnCheckMode() === 'off')) return res;
+    if (written === null || written.length === 0) return res;
+    const targets = identityWriteTargets(table, written, patchBody);
+    if (targets === 'all') invalidateIdentityCache(); else invalidateIdentityUsers(targets);
     return res;
   };
 
@@ -302,6 +333,7 @@ export async function handleRest(c: Context, method: string, table: string): Pro
         const { sqlText } = buildInsertSQL(table, rows, params, prefer.includes('resolution=ignore-duplicates') ? 'ignore' : undefined);
         const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const inserted = await (tx as any).unsafe(sqlText, params, { simple: false });
+        written = inserted;
         if (shadow && probe) reportShadowWrite(shadow, probe, inserted);
         // PostgREST: INSERT → 201 Created. Body null değil; representation yoksa boş array konvansiyonu.
         // Not: 201 null-body status değil, '' yerine null da kabul olur ama '[]' supabase-js client
@@ -323,11 +355,13 @@ export async function handleRest(c: Context, method: string, table: string): Pro
 
     if (method === 'PATCH') {
       const body = await c.req.json();
+      patchBody = body;
       return afterWrite(await withRequestContext(ctx, async (tx) => {
         const params: unknown[] = [];
         const { sqlText } = buildPatchSQL(table, pq, body, params);
         const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const updated = await (tx as any).unsafe(sqlText, params, { simple: false });
+        written = updated;
         if (shadow && probe) reportShadowWrite(shadow, probe, updated, { pkOnly });
         if (probeRow && updated.length === 0) {
           const denied = await forbiddenRow(tx);
@@ -355,6 +389,7 @@ export async function handleRest(c: Context, method: string, table: string): Pro
         const { sqlText } = buildDeleteSQL(table, pq, params);
         const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const deleted = await (tx as any).unsafe(sqlText, params, { simple: false });
+        written = deleted;
         if (shadow && probe) reportShadowWrite(shadow, probe, deleted, { pkOnly });
         if (probeRow && deleted.length === 0) {
           const denied = await forbiddenRow(tx);

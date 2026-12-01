@@ -18,7 +18,7 @@ vi.mock('../db.js', () => ({
 }));
 
 import {
-  getIdentity, invalidateIdentityCache, resetIdentityCache, _setIdentityLoader, buildIdentity,
+  getIdentity, invalidateIdentityCache, invalidateIdentityUsers, resetIdentityCache, _setIdentityLoader, buildIdentity,
   IdentityUnavailableError, identityErrorOutcome, reportIdentityError, getIdentityStats,
   IDENTITY_TTL_MS, IDENTITY_MAX, FRESH_EVERY_MS, LAST_KNOWN_MAX_AGE_MS, MISMATCH_EVERY_MS,
   ROLE_UNAVAILABLE_BODY, type IdentityRow,
@@ -273,6 +273,105 @@ describe('taze okuma (red öncesi)', () => {
     d.resolve(row('crew'));
     await Promise.all(ps);
     expect(loads).toHaveLength(1);
+  });
+});
+
+describe('P7-SEC-3 / SEC-4: temizlik taze okumayı, son bileneni ve in-flight\'ı da kapsar; hedefli temizlik', () => {
+  it('invalidate sonrası taze okuma DB\'ye gider (5 sn içindeki eski taze söz paylaşılmaz)', async () => {
+    let role = 'partner';
+    _setIdentityLoader(async (id) => { loads.push(id); return row(role); });
+    expect((await getIdentity(U1, { fresh: true })).profileRole).toBe('partner');
+    role = 'crew';                                   // SA kişiyi düşürdü
+    invalidateIdentityCache();
+    vi.setSystemTime(T0 + 1000);                     // 5 sn penceresi içinde
+    expect((await getIdentity(U1)).profileRole).toBe('crew');
+    expect((await getIdentity(U1, { fresh: true })).profileRole).toBe('crew');   // eskiden 'partner'
+    expect(loads).toHaveLength(3);
+  });
+
+  it('hedefli temizlik de taze okuma durumunu siler', async () => {
+    let role = 'partner';
+    _setIdentityLoader(async (id) => { loads.push(id); return row(role); });
+    await getIdentity(U1, { fresh: true });
+    role = 'crew';
+    invalidateIdentityUsers([U1]);
+    vi.setSystemTime(T0 + 1000);
+    expect((await getIdentity(U1, { fresh: true })).profileRole).toBe('crew');
+  });
+
+  it('temizlikten önce başlamış taze okuma sonradan bitse de önbelleğe / son bilinene yazamaz', async () => {
+    const stale = deferred<IdentityRow | null>();
+    let call = 0;
+    _setIdentityLoader((id) => { loads.push(id); return call++ === 0 ? stale.promise : Promise.resolve(row('crew')); });
+    const pOld = getIdentity(U1, { fresh: true });
+    invalidateIdentityUsers([U1]);
+    stale.resolve(row('partner'));
+    expect((await pOld).profileRole).toBe('partner');   // kendi isteğine döner
+    expect((await getIdentity(U1)).profileRole).toBe('crew');
+    expect((await getIdentity(U1, { fresh: true })).profileRole).toBe('crew');
+  });
+
+  it('temizlenen kullanıcının son bilineni yok: enforce\'ta okuma hatası bayat kimlikle karar vermez', async () => {
+    let fail = false;
+    _setIdentityLoader(async (id) => { loads.push(id); if (fail) throw pgErr('57P01'); return row('partner'); });
+    await getIdentity(U1);
+    await getIdentity(U2);
+    invalidateIdentityUsers([U1]);
+    fail = true;
+    await expect(getIdentity(U1, { mode: 'enforce' })).rejects.toBeInstanceOf(IdentityUnavailableError);
+    vi.setSystemTime(T0 + IDENTITY_TTL_MS);
+    expect((await getIdentity(U2, { mode: 'enforce' })).profileRole).toBe('partner');  // U2'nin son bilineni duruyor
+    invalidateIdentityCache();
+    await expect(getIdentity(U2, { mode: 'enforce' })).rejects.toBeInstanceOf(IdentityUnavailableError);
+  });
+
+  it('hedefli temizlik yalnız o kullanıcıyı düşürür (büyük/küçük harf duyarsız); diğerleri önbellekte kalır', async () => {
+    useRows({ [U1]: row('crew'), [U2]: row('partner') });
+    await getIdentity(U1);
+    await getIdentity(U2);
+    invalidateIdentityUsers([U1.toUpperCase()]);
+    expect(getIdentityStats().cached).toBe(1);
+    await getIdentity(U1);
+    await getIdentity(U2);
+    expect(loads).toEqual([U1, U2, U1]);
+    invalidateIdentityUsers([]);                     // boş liste: hiçbir şey
+    expect(getIdentityStats().cached).toBe(2);
+  });
+
+  it('hedefli temizlik: önce başlamış in-flight okuma önbelleğe yazamaz; başka kullanıcının okuması yazar', async () => {
+    const s1 = deferred<IdentityRow | null>();
+    const s2 = deferred<IdentityRow | null>();
+    let n1 = 0;
+    _setIdentityLoader((id) => {
+      loads.push(id);
+      if (id === U1) return n1++ === 0 ? s1.promise : Promise.resolve(row('crew'));
+      return s2.promise;
+    });
+    const p1 = getIdentity(U1);
+    const p2 = getIdentity(U2);
+    invalidateIdentityUsers([U1]);
+    const p1b = getIdentity(U1);                     // eski in-flight'a katılmaz
+    s1.resolve(row('partner'));
+    s2.resolve(row('captain'));
+    expect((await p1).profileRole).toBe('partner');
+    expect((await p1b).profileRole).toBe('crew');
+    await p2;
+    loads = [];
+    expect((await getIdentity(U1)).profileRole).toBe('crew');
+    expect((await getIdentity(U2)).profileRole).toBe('captain');   // U2 okuması önbelleğe yazıldı
+    expect(loads).toHaveLength(0);
+  });
+
+  it('1000\'den fazla hedefli kullanıcı izi tutulmaz; düşen iz eski okumaları yine engeller', async () => {
+    const stale = deferred<IdentityRow | null>();
+    let first = true;
+    _setIdentityLoader((id) => { loads.push(id); if (id === U1 && first) { first = false; return stale.promise; } return Promise.resolve(row('crew')); });
+    const pOld = getIdentity(U1);
+    invalidateIdentityUsers([U1]);
+    for (let i = 0; i < IDENTITY_MAX + 5; i++) invalidateIdentityUsers([`u-${i}`]);   // U1'in izi düşer
+    stale.resolve(row('partner'));
+    await pOld;
+    expect((await getIdentity(U1)).profileRole).toBe('crew');      // bayat 'partner' önbelleğe girmedi
   });
 });
 
