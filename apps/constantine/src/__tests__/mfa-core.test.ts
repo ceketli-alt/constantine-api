@@ -95,7 +95,7 @@ describe('T-CRY-01 AES-GCM', () => {
     expect(decryptSecret(key, 1, uid, ct).equals(s)).toBe(true);
     expect(() => decryptSecret(key, 1, 'a0000000-0000-4000-8000-000000000002', ct)).toThrow();
     expect(() => decryptSecret(key, 2, uid, ct)).toThrow();
-    const bad = Buffer.from(ct); bad[47] ^= 1;
+    const bad = Buffer.from(ct); bad[47] = bad[47]! ^ 1;
     expect(() => decryptSecret(key, 1, uid, bad)).toThrow();
     expect(() => decryptSecret(randomBytes(32), 1, uid, ct)).toThrow();
     expect(() => decryptSecret(key, 1, uid, ct.subarray(0, 47))).toThrow();
