@@ -204,6 +204,7 @@ vi.mock('../resend-send.js', async (o) => ({
 const OFF_KEYS = [
   'RLS_MODE', 'RLS_FN_CHECKS', 'RLS_RPC_CHECKS', 'RLS_GATE_TRANSITION', 'RPC_ALLOWLIST',
   'RLS_ENFORCE_TABLES', 'RLS_SHADOW_SAMPLE', 'RLS_SHADOW_TIMEOUT_MS', 'CORS_ORIGINS',
+  'DOCS_STORE',
 ] as const;
 const savedEnv: Record<string, string | undefined> = {};
 for (const k of OFF_KEYS) { savedEnv[k] = process.env[k]; delete process.env[k]; }

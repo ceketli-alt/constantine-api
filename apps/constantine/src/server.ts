@@ -69,6 +69,7 @@ import {
 } from './login-guard.js';
 import { parseRpcAllowlist, isRpcAllowed, mapRpcError } from './rpc-allowlist.js';
 import { applyRpcChecks, getRpcCheckMode, getRlsConfig } from './rls.js';
+import { docsFlagOn, registerDocsRoutes } from './docs/routes.js';
 
 // Var olmayan hesapta da Argon2 doğrulaması yapılsın diye (süre farkı olmasın).
 const DUMMY_HASH: Promise<string> = hashPassword('login-guard-dummy-' + Math.random());
@@ -614,6 +615,8 @@ app.all('/storage/v1/*', (c) => c.json({
   error: 'storage_proxy_decommissioned',
   message: 'nginx config kontrol et — /storage/v1/* lokal disk\'ten serv edilmeli',
 }, 410));
+
+if (docsFlagOn(process.env)) registerDocsRoutes(app);
 
 // ─────────────────────────────────────────────────────────
 // 404 + error
