@@ -56,7 +56,7 @@ begin
 end $$;
 
 -- ─────────────────────────────────────────────────────────────────────────────
--- §1 Yardımcı: ISO-8601 zaman damgası dizesi mi? (saf; cast hatası fırlatmaz)
+-- §1 Yardımcılar: ISO-8601 zaman damgası dizesi mi? (saf; cast hatası fırlatmaz) + tamamlama dışı metadata
 -- ─────────────────────────────────────────────────────────────────────────────
 create or replace function public.app_is_iso_timestamp(p text) returns boolean
 language sql immutable set search_path = public, pg_temp as $$
@@ -64,6 +64,16 @@ language sql immutable set search_path = public, pg_temp as $$
 $$;
 revoke all on function public.app_is_iso_timestamp(text) from public;
 grant execute on function public.app_is_iso_timestamp(text) to crm_rest;
+
+-- metadata'nın completed_at dışındaki hali (nesne değilse kendisi; null → boş nesne). Saf.
+create or replace function public.app_metadata_sans_completion(p jsonb) returns jsonb
+language sql immutable set search_path = public, pg_temp as $$
+  select case when p is null then '{}'::jsonb
+              when jsonb_typeof(p) = 'object' then p - 'completed_at'
+              else p end
+$$;
+revoke all on function public.app_metadata_sans_completion(jsonb) from public;
+grant execute on function public.app_metadata_sans_completion(jsonb) to crm_rest;
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- §2 UPDATE policy'si
@@ -112,7 +122,9 @@ begin
   end if;
 
   if new.metadata is distinct from old.metadata then
-    if (coalesce(new.metadata, '{}'::jsonb) - 'completed_at') is distinct from (coalesce(old.metadata, '{}'::jsonb) - 'completed_at')
+    -- nesne olmayan metadata (canlıda 2 eski email_sent satırı jsonb dize) '-' ile 22023 verirdi → olduğu gibi
+    -- karşılaştırılır (nesneye çevirme de reddedilir, 42501).
+    if public.app_metadata_sans_completion(new.metadata) is distinct from public.app_metadata_sans_completion(old.metadata)
        or jsonb_typeof(new.metadata -> 'completed_at') is distinct from 'string'
        or not public.app_is_iso_timestamp(new.metadata ->> 'completed_at') then
       raise exception 'Yetki yok: aktivitede yalnız tamamlanma zamanı yazılabilir' using errcode = '42501',

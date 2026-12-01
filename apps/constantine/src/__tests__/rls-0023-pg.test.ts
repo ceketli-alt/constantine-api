@@ -163,6 +163,10 @@ describe.skipIf(!PG_ENABLED)('0023 activity_events satış UPDATE (gerçek PG)',
       guardErr(await asCrm(tx, u.partner, completeSql, [E.call, '']), C, 'metadata');
       guardErr(await asCrm(tx, u.partner, `update activity_events set metadata = metadata || '{"completed_at": 1733000000}'::jsonb where id = $1::uuid`, [E.call]), C, 'metadata');
       guardErr(await asCrm(tx, u.partner, `update activity_events set metadata = metadata || '{"completed_at": null}'::jsonb where id = $1::uuid`, [E.call]), C, 'metadata');
+      // nesne olmayan eski metadata (canlıda 2 email_sent satırı jsonb dize): 22023 değil 42501
+      await tx`update activity_events set metadata = '"eski"'::jsonb where id = ${E.email}::uuid`;
+      guardErr(await asCrm(tx, u.partner, completeSql.replace('metadata || ', `'{}'::jsonb || `), [E.email, ts]), C, 'metadata');
+      expect(rows(await asCrm(tx, u.partner, `update activity_events set metadata = metadata where id = $1::uuid returning id`, [E.email]))).toHaveLength(1);
       // tamamlanmış görevi geri alma (completed_at silme) reddedilir. asCrm her çağrıyı savepoint'te geri
       // aldığı için tamamlama dış tx'te (constantine_user) yapılır; dış tx de sonda geri alınır.
       await tx.unsafe(completeSql, [E.call, ts]);

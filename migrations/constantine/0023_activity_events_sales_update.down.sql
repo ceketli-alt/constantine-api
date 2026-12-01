@@ -1,6 +1,6 @@
 -- 0023 GERİ ALMA (1 Ara 2026). 0020 down'dan ÖNCE çalışır.
 -- Sonuç: crm_activity_events_upd yeniden yalnız SA (0019 ifadesi), activity_events guard tetiği ve
--- fonksiyonu yok, app_is_iso_timestamp yok, app_guard_version() 3 ise 2'ye döner (2 değilse dokunulmaz).
+-- fonksiyonu yok, app_is_iso_timestamp / app_metadata_sans_completion yok, app_guard_version() 3 ise 2'ye döner (2 değilse dokunulmaz).
 -- Veri değişmez. Kod tarafı: API (rls.ts GUARD_MIN_VERSION) sürüm 3'ü görmeyince activity_events'i
 -- enforce'ta shadow'a düşürür (güvenli taraf); partner güncellemesi constantine_user ile sürer.
 -- İki kez çalıştırılabilir. Testte: up → down → down sonrası `pg_dump -s` 0020 sonrası şemayla aynı.
@@ -18,6 +18,7 @@ create policy crm_activity_events_upd on public.activity_events for update to cr
   using ((select public.app_is_admin())) with check ((select public.app_is_admin()));
 
 drop function if exists public.app_is_iso_timestamp(text);
+drop function if exists public.app_metadata_sans_completion(jsonb);
 
 do $$
 begin
