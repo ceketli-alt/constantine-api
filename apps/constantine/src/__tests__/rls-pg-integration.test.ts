@@ -17,6 +17,8 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import postgres from 'postgres';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import {
   runInRlsSavepoint, shadowRead, getRlsConfig, sanitizeError, guardsReady, resetGuardCache,
   REQUIRED_GUARD_VERSION, applyRpcChecks, resetRpcCheckState, type RpcCheckMode,
@@ -36,6 +38,24 @@ function looksLive(u: string): boolean {
   } catch { return true; }
 }
 const enabled = !!URL_ && !looksLive(URL_);
+
+// 0023 (SPEC-P7 v4): activity_events partner U kalıcı → kapı ⊆ policy kuralı 0023'ü ister. Küme canlı
+// şemadan (0023 öncesi) kurulmuş olabilir: dosya başında idempotent uygulanır (yalnız atılabilir kümede).
+beforeAll(async () => {
+  if (!enabled) return;
+  const s = postgres(URL_, { max: 1, prepare: false, onnotice: () => {} });
+  try {
+    const [r] = await s`select (select system_identifier::text from pg_control_system()) as sid, current_database() as db`;
+    if (r!.sid === '7642740904576617368' || r!.db === 'constantine') throw new Error('canlı küme: 0023 uygulanmadı');
+  } finally {
+    await s.end({ timeout: 5 });
+  }
+  const mig = path.resolve(__dirname, '../../../../migrations/constantine/0023_activity_events_sales_update.sql');
+  const p = spawnSync('psql', ['-X', '-q', '-v', 'ON_ERROR_STOP=1', '-d', URL_, '-f', mig], {
+    encoding: 'utf8', env: { ...process.env, PGOPTIONS: '-c client_min_messages=warning' }, timeout: 30_000,
+  });
+  if (p.status !== 0) throw new Error(`0023: ${p.stderr}`);
+});
 
 const ROLLBACK = Symbol('rb');
 const id = (n: number) => `f1000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
@@ -86,7 +106,7 @@ describe.skipIf(!enabled)('0019 gerçek PG (RLS_TEST_DATABASE_URL)', () => {
     const ok = await guardsReady(async () => Number((await sql`select public.app_guard_version() as v`)[0]!.v));
     expect(ok).toBe(true);
     expect(REQUIRED_GUARD_VERSION).toBe(2);
-    expect(Number((await sql`select public.app_guard_version() as v`)[0]!.v)).toBe(2);
+    expect(Number((await sql`select public.app_guard_version() as v`)[0]!.v)).toBe(3); // 0023
     resetGuardCache();
   });
 
@@ -447,7 +467,7 @@ describe.skipIf(!enabled)('SPEC-P7 §11 gerçek PG (RLS_TEST_DATABASE_URL)', () 
   }
   const pq = (table: string, q: string) => parseQuery(new URL(`http://x/rest/v1/${table}?${q}`));
 
-  it('fikstür: CONSTANTINE teknesi settlement.ts sabitiyle aynı; 0019/0020 şemada', async () => {
+  it('fikstür: CONSTANTINE teknesi settlement.ts sabitiyle aynı; 0019/0020/0023 şemada', async () => {
     expect(F.boat.constantine).toBe(SETTLEMENT_CONSTANTINE);
     const { readFileSync } = await import('node:fs');
     const src = readFileSync(new URL('../settlement.ts', import.meta.url), 'utf8');
@@ -455,7 +475,7 @@ describe.skipIf(!enabled)('SPEC-P7 §11 gerçek PG (RLS_TEST_DATABASE_URL)', () 
     const [v] = await sql`select public.app_guard_version() as g,
       (select count(*)::int from pg_proc where proname = 'app_rpc_check') as rpc,
       (select count(*)::int from pg_policies where 'crm_rest' = any(roles)) as pol`;
-    expect(v).toMatchObject({ g: 2, rpc: 1 });
+    expect(v).toMatchObject({ g: 3, rpc: 1 }); // 0023 (dosya başında uygulanır)
     expect(v!.pol).toBeGreaterThan(150);
   });
 

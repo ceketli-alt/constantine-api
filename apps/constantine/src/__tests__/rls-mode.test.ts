@@ -6,7 +6,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   parseRlsMode, parseEnforceTables, parseShadowSample, getRlsConfig, decideRls, restOpFor, isEnforcedTable,
   queryShape, shapeFilterValue, compareRows, sanitizeError, sampleShadow, guardsReady, resolveRlsDecision,
-  resetGuardCache, GUARDED_TABLES, REQUIRED_GUARD_VERSION, restCrudOps, mapRestError, isPkOnlyFilter,
+  resetGuardCache, GUARDED_TABLES, REQUIRED_GUARD_VERSION, GUARD_MIN_VERSION, restCrudOps, mapRestError, isPkOnlyFilter,
 } from '../rls.js';
 import { parseQuery } from '../pgrst-parser.js';
 import { checkTableAccess } from '../middleware.js';
@@ -119,12 +119,15 @@ describe('guard kapısı (app_guard_version) ve örnekleme', () => {
 
   it('guard tabloları listesi', () => {
     // 0020 (guard v2): agency_requests + time_off eklendi → 9 tablo
-    for (const t of ['bookings', 'expenses', 'tasks', 'profiles', 'notifications', 'breakdowns', 'boat_assignments', 'agency_requests', 'time_off']) {
+    // 0023 (guard v3): activity_events eklendi → 10 tablo; temel sürüm 2 kalır, activity_events 3 ister
+    for (const t of ['bookings', 'expenses', 'tasks', 'profiles', 'notifications', 'breakdowns', 'boat_assignments', 'agency_requests', 'time_off', 'activity_events']) {
       expect(GUARDED_TABLES.has(t), t).toBe(true);
     }
     expect(GUARDED_TABLES.has('extras')).toBe(false);
-    expect(GUARDED_TABLES.size).toBe(9);
+    expect(GUARDED_TABLES.size).toBe(10);
     expect(REQUIRED_GUARD_VERSION).toBe(2);
+    expect(GUARD_MIN_VERSION).toEqual({ activity_events: 3 });
+    for (const t of Object.keys(GUARD_MIN_VERSION)) expect(GUARDED_TABLES.has(t), t).toBe(true);
   });
 
   it('0019 DB (guard sürümü 1) guard v2 isteyen kod için hazır DEĞİL → guard tabloları shadow', async () => {
@@ -135,6 +138,33 @@ describe('guard kapısı (app_guard_version) ve örnekleme', () => {
     expect(await resolveRlsDecision(getRlsConfig({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: '*' }), 'time_off', as('crew'), async () => 1)).toBe('shadow');
     resetGuardCache();
     expect(await resolveRlsDecision(getRlsConfig({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: '*' }), 'agency_requests', as('partner'), async () => 2)).toBe('enforce');
+    resetGuardCache();
+    warn.mockRestore();
+  });
+
+  it('0023: activity_events tablo başına guard 3 ister; guard 2 DB\'de yalnız o tablo shadow, diğerleri enforce (SA → off)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const cfg = getRlsConfig({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: '*' });
+    resetGuardCache();
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('partner'), async () => 2)).toBe('shadow');
+    expect(await resolveRlsDecision(cfg, 'bookings', as('partner'), async () => 2)).toBe('enforce');      // önbellek: aynı sürüm
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('super_admin'), async () => 2)).toBe('off');
+    expect(warn.mock.calls.some((c) => /activity_events HAZIR DEĞİL \(app_guard_version < 3\)/.test(String(c[0])))).toBe(true);
+    resetGuardCache();
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('partner'), async () => 3)).toBe('enforce');
+    expect(await resolveRlsDecision(cfg, 'time_off', as('crew'), async () => 3)).toBe('enforce');
+    resetGuardCache();
+    // guard 1: hepsi shadow
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('partner'), async () => 1)).toBe('shadow');
+    expect(await resolveRlsDecision(cfg, 'bookings', as('partner'), async () => 1)).toBe('shadow');
+    resetGuardCache();
+    // varsayılan required = REQUIRED_GUARD_VERSION (belge deposu ve 9 tablo için 2 yeter)
+    expect(await guardsReady(async () => 2, 1000)).toBe(true);
+    expect(await guardsReady(async () => 2, 1000, 3)).toBe(false);   // aynı önbellek, daha yüksek istek
+    // geçici hata, hiç bilinmiyorsa: her sürüm isteği için enforce sürer
+    resetGuardCache();
+    const transient = async () => { throw Object.assign(new Error('timeout'), { code: '57014' }); };
+    expect(await guardsReady(transient, 1000, 3)).toBe(true);
     resetGuardCache();
     warn.mockRestore();
   });

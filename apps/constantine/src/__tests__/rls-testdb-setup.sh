@@ -18,7 +18,7 @@
 #     çalışır: PG root'u reddeder, ayrı bir OS kullanıcısı da açılmaz. Dosyalar diskte root'a ait kalır.
 #   - Canlıdan YALNIZ şema alınır: `sudo -u postgres pg_dump --schema-only -d constantine`
 #     (veri yok, PII yok; salt okuma). Dosya: $RLS_TESTDB_DIR/schema.sql. 0019 ve 0020 canlıda
-#     uygulandığı için dökümde vardır; kurulum sonunda app_guard_version() = 2 ve 0020 nesneleri doğrulanır.
+#     uygulandığı için dökümde vardır; kurulum sonunda app_guard_version() = 2 (0023 testleri sonrası 3) ve 0020 nesneleri doğrulanır.
 #   - Roller: constantine_user (LOGIN, BYPASSRLS, DB sahibi, rastgele parola), crm_rest (NOLOGIN,
 #     constantine_user üyesi), authenticated / anon / service_role (NOLOGIN; dökümdeki GRANT'ler için).
 #   - Sentetik fikstürler (rastgele uuid, sahte ad, @example.invalid): SA, partner (2 tekne: CONSTANTINE +
@@ -200,7 +200,8 @@ EOF
 )
   echo "$out" | sed 's/^/[testdb]   /'
   if echo "$out" | grep -q "sysid=$LIVE_SYSID"; then echo "[testdb] HATA: canlı küme!" >&2; exit 1; fi
-  echo "$out" | grep -q '^guard_version=2$' || { echo "[testdb] HATA: 0019/0020 guard sürümü 2 değil" >&2; exit 1; }
+  # 2 = canlı döküm (0019+0020); 3 = testler 0023'ü uyguladıktan sonra (rls-0023-pg / rls-pg-integration)
+  echo "$out" | grep -qE '^guard_version=(2|3)$' || { echo "[testdb] HATA: 0019/0020 guard sürümü 2 (ya da 0023 ile 3) değil" >&2; exit 1; }
   echo "$out" | grep -q '^rpc_check_fn=1$' || { echo "[testdb] HATA: 0020 app_rpc_check yok" >&2; exit 1; }
 }
 

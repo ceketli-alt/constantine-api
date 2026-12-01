@@ -703,10 +703,17 @@ describe('P7 geçiş hücreleri (§2.3)', () => {
     expect(res.status).toBe(204);
     expect(calls[0]!.opts).toBeUndefined();
     expect(calls[0]!.log).toContain('savepoint');
-    // partner activity_events U da geçiş
+    // v4: partner activity_events U artık geçiş değil (kalıcı, 0023). DB guard 2 (0023 yok) → tablo başına
+    // guard kapısı shadow'a düşürür (crm_rest yok, satır sessizce 0 olmaz); guard 3 → enforce.
     calls.length = 0;
     await app('partner').request('http://x/rest/v1/activity_events?id=eq.r1', { method: 'PATCH', body: JSON.stringify({ metadata: {} }), headers: JSON_H });
     expect(calls[0]!.opts).toBeUndefined();
+    expect(shadowLines().some((l) => l.transition === true && l.table === 'activity_events')).toBe(false);
+    resetGuardCache();
+    behaviour = { ...behaviour, guardVersion: 3 };
+    calls.length = 0;
+    await app('partner').request('http://x/rest/v1/activity_events?id=eq.r1', { method: 'PATCH', body: JSON.stringify({ metadata: {} }), headers: JSON_H });
+    expect(calls[0]!.opts).toEqual({ dbRole: 'crm_rest', rlsGuc: 'enforce', skipRoleIfDbAdmin: true });
     // geçiş dışı tabloda enforce sürer
     calls.length = 0;
     await app('partner').request('http://x/rest/v1/leads?select=*');

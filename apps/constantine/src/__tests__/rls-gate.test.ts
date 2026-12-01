@@ -220,13 +220,13 @@ describe('decideTableGate: roller', () => {
   it('merge-upsert: insert+update ikisi de gerekir; biri yoksa o işlemle red', () => {
     const p = who('partner');
     expect(decideTableGate('leads', ['insert', 'update'], p, true).allow).toBe(true);
-    // activity_events: partner I var, U yalnız geçişte
-    expect(decideTableGate('activity_events', ['insert', 'update'], p, true)).toEqual({
-      allow: true, transition: true, op: 'update', constraint: 'crm_gate_transition_update',
-    });
-    expect(decideTableGate('activity_events', ['insert', 'update'], p, false)).toMatchObject({
-      allow: false, op: 'update', constraint: 'crm_gate_update',
-    });
+    // activity_events: partner I + U kalıcı (SPEC-P7 v4, 0023) — geçiş bayrağından bağımsız normal izin
+    expect(decideTableGate('activity_events', ['insert', 'update'], p, true)).toEqual({ allow: true, transition: false });
+    expect(decideTableGate('activity_events', ['insert', 'update'], p, false)).toEqual({ allow: true, transition: false });
+    // diğer roller U'da red (policy'de de yok: app_is_sales() = SA + partner)
+    for (const r of ['accountant', 'captain', 'crew'] as const) {
+      expect(decideTableGate('activity_events', ['update'], who(r), true)).toMatchObject({ allow: false, op: 'update', constraint: 'crm_gate_update' });
+    }
     const cap = who('captain');
     expect(decideTableGate('channels', ['insert', 'update'], cap, true)).toMatchObject({ allow: false, op: 'update' });
   });
@@ -292,7 +292,10 @@ describe('geçiş izinleri (§2.3)', () => {
 
   it('enforce listesiyle kesişim: liste, * ve boş', () => {
     expect(transitionEnforceOverlap(new Set(['boat_assignments']))).toEqual([]);
-    expect(transitionEnforceOverlap(new Set(['boat_assignments', 'leads', 'activity_events'])).sort()).toEqual(['activity_events', 'leads']);
+    // v4: activity_events artık geçiş tablosu değil (kalıcı U, 0023)
+    expect(transitionEnforceOverlap(new Set(['boat_assignments', 'leads', 'activity_events'])).sort()).toEqual(['leads']);
+    expect(Object.hasOwn(GATE_TRANSITION, 'activity_events')).toBe(false);
+    expect(Object.values(GATE_TRANSITION).every((c) => c.partner === 'D')).toBe(true);
     expect(transitionEnforceOverlap('all').sort()).toEqual(Object.keys(GATE_TRANSITION).sort());
     expect(transitionEnforceOverlap(new Set())).toEqual([]);
   });
