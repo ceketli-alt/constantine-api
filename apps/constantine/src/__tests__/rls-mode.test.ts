@@ -5,7 +5,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   parseRlsMode, parseEnforceTables, parseShadowSample, getRlsConfig, decideRls, restOpFor, isEnforcedTable,
-  queryShape, shapeFilterValue, compareRows, sanitizeError, sampleShadow, guardsReady, resolveRlsDecision,
+  queryShape, shapeFilterValue, compareRows, sanitizeError, sampleShadow, guardsReady, guardState, GuardStateUnknownError, resolveRlsDecision,
   resetGuardCache, GUARDED_TABLES, REQUIRED_GUARD_VERSION, GUARD_MIN_VERSION, restCrudOps, mapRestError, isPkOnlyFilter,
 } from '../rls.js';
 import { parseQuery } from '../pgrst-parser.js';
@@ -165,6 +165,36 @@ describe('guard kapısı (app_guard_version) ve örnekleme', () => {
     resetGuardCache();
     const transient = async () => { throw Object.assign(new Error('timeout'), { code: '57014' }); };
     expect(await guardsReady(transient, 1000, 3)).toBe(true);
+    resetGuardCache();
+    warn.mockRestore();
+  });
+
+  it('REG-2: sürüm hiç okunamadıysa (soğuk başlangıç + geçici hata) activity_events YAZMASI GuardStateUnknownError; okuma ve diğer tablolar enforce', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const cfg = getRlsConfig({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: '*' });
+    const transient = async () => { throw Object.assign(new Error('timeout'), { code: '57014' }); };
+    const rnd = () => 0;
+    resetGuardCache();
+    await expect(resolveRlsDecision(cfg, 'activity_events', as('partner'), transient, rnd, 'write')).rejects.toBeInstanceOf(GuardStateUnknownError);
+    // 5 sn penceresinde (önbellekte "bilinmiyor") de aynı
+    await expect(resolveRlsDecision(cfg, 'activity_events', as('partner'), async () => 2, rnd, 'write')).rejects.toBeInstanceOf(GuardStateUnknownError);
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('partner'), transient, rnd, 'read')).toBe('enforce');
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('partner'), transient)).toBe('enforce');           // varsayılan op = read
+    expect(await resolveRlsDecision(cfg, 'bookings', as('crew'), transient, rnd, 'write')).toBe('enforce');      // temel sürüm: kapalı başarısızlık aynen
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('super_admin'), transient, rnd, 'write')).toBe('enforce');
+    expect(await guardState(transient, Date.now())).toBe('unknown');
+    expect(await guardsReady(transient, Date.now(), 3)).toBe(true);                                              // docs/config uyumu
+    // sürüm okununca karar netleşir: 2 → shadow, 3 → enforce
+    resetGuardCache();
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('partner'), async () => 2, rnd, 'write')).toBe('shadow');
+    resetGuardCache();
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('partner'), async () => 3, rnd, 'write')).toBe('enforce');
+    // bilinen durumda geçici hata: son durum korunur (bilinmiyor DEĞİL)
+    expect(await resolveRlsDecision(cfg, 'activity_events', as('partner'), transient, rnd, 'write')).toBe('enforce');
+    expect(await guardState(transient, Date.now() + 61_000, 3)).toBe('ready');
+    resetGuardCache();
+    // shadow kipinde hiç sorulmaz
+    expect(await resolveRlsDecision(getRlsConfig({ RLS_MODE: 'shadow' }), 'activity_events', as('partner'), transient, rnd, 'write')).toBe('shadow');
     resetGuardCache();
     warn.mockRestore();
   });

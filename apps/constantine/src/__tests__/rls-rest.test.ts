@@ -12,7 +12,7 @@ type Call = { opts: unknown; log: string[]; committed: boolean };
 const calls: Call[] = [];
 type Behaviour = {
   failShadow?: boolean;
-  guardVersion?: number | 'missing';
+  guardVersion?: number | 'missing' | 'transient';
   /** Asıl (savepoint dışı) sorgu bu hatayla düşer. */
   mainError?: Record<string, unknown> & { message: string };
   /** Asıl UPDATE/DELETE'in döndüreceği satırlar (varsayılan 1 satır). */
@@ -71,6 +71,7 @@ vi.mock('../db.js', () => ({
     guardProbes++;
     if (!strings.join('').includes('app_guard_version')) return Promise.reject(new Error('beklenmeyen global sorgu'));
     if (behaviour.guardVersion === 'missing') return Promise.reject(Object.assign(new Error('function public.app_guard_version() does not exist'), { code: '42883' }));
+    if (behaviour.guardVersion === 'transient') return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
     return Promise.resolve([{ v: behaviour.guardVersion ?? 2 }]);  // 0020: guard v2
   },
   withRequestContext: async (_ctx: unknown, fn: (tx: unknown) => Promise<unknown>, opts?: unknown) => {
@@ -718,6 +719,37 @@ describe('P7 geçiş hücreleri (§2.3)', () => {
     calls.length = 0;
     await app('partner').request('http://x/rest/v1/leads?select=*');
     expect(calls[0]!.opts).toEqual({ dbRole: 'crm_rest', rlsGuc: 'enforce', skipRoleIfDbAdmin: true });
+  });
+
+  it('REG-2: soğuk başlangıçta guard yoklaması geçici hata → partner activity_events yazması 503 (sessiz 0 satır yok); okuma enforce', async () => {
+    process.env.RLS_MODE = 'enforce';
+    process.env.RLS_ENFORCE_TABLES = 'activity_events,bookings';
+    resetGuardCache();
+    behaviour = { guardVersion: 'transient', writeRows: [] };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      // leads.ts mergeLeads biçimi (pk-only değil → forbidden_row yoklaması çalışmazdı)
+      const res = await app('partner').request(`http://x/rest/v1/activity_events?target_type=eq.lead&target_id=in.(${UID.partner})&select=id`,
+        { method: 'PATCH', body: JSON.stringify({ target_id: UID.crew }), headers: { ...JSON_H, Prefer: 'return=representation' } });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ code: 'guard_unavailable', message: expect.any(String) });
+      expect(calls).toHaveLength(0);
+      const post = await app('partner').request('http://x/rest/v1/activity_events', { method: 'POST', body: JSON.stringify({ event_type: 'manual_note' }), headers: JSON_H });
+      expect(post.status).toBe(503);
+      expect(calls).toHaveLength(0);
+      // okuma enforce'ta kalır
+      const get = await app('partner').request('http://x/rest/v1/activity_events?select=id');
+      expect(get.status).toBe(200);
+      expect(calls[0]!.opts).toEqual({ dbRole: 'crm_rest', rlsGuc: 'enforce', skipRoleIfDbAdmin: true });
+      // temel sürümlü guard'lı tablo: kapalı başarısızlık aynen (enforce)
+      calls.length = 0;
+      await app('captain').request('http://x/rest/v1/bookings?id=eq.r1', { method: 'PATCH', body: JSON.stringify({ notes: 'x' }), headers: JSON_H });
+      expect(calls[0]!.opts).toEqual({ dbRole: 'crm_rest', rlsGuc: 'enforce', skipRoleIfDbAdmin: true });
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('guard durumu bilinmiyor: activity_events yazması 503'))).toBe(true);
+    } finally {
+      warn.mockRestore();
+      resetGuardCache();
+    }
   });
 
   it('RLS_GATE_TRANSITION=off → normal red (403 crm_gate_delete)', async () => {

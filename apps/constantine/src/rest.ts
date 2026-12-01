@@ -26,7 +26,7 @@ import {
 } from './pgrst-parser.js';
 import { checkTableAccess, requireAuth, type AuthContext } from './middleware.js';
 import {
-  getRlsConfig, resolveRlsDecision, restOpFor, restCrudOps, queryShape,
+  getRlsConfig, resolveRlsDecision, GuardStateUnknownError, GUARD_UNAVAILABLE_BODY, restOpFor, restCrudOps, queryShape,
   shadowRead, shadowWriteProbe, reportShadowWrite, reportGate, mapRestError, isPkOnlyFilter, probeHiddenRow,
   ROW_FORBIDDEN_MSG, type ShadowMeta, type RlsConfig, type RlsDecision,
 } from './rls.js';
@@ -246,7 +246,16 @@ export async function handleRest(c: Context, method: string, table: string): Pro
       }
     }
   }
-  let rls: RlsDecision = rlsCfg.mode === 'off' ? 'off' : await resolveRlsDecision(rlsCfg, table, effAuth, guardVersionProbe);
+  let rls: RlsDecision = 'off';
+  if (rlsCfg.mode !== 'off') {
+    try {
+      rls = await resolveRlsDecision(rlsCfg, table, effAuth, guardVersionProbe, Math.random, op);
+    } catch (e) {
+      if (!(e instanceof GuardStateUnknownError)) throw e;
+      console.warn(`[rls] guard durumu bilinmiyor: ${table} yazması 503`);
+      return c.json(GUARD_UNAVAILABLE_BODY, 503);
+    }
+  }
   // §2.3: geçiş hücresinden geçen istekte RLS kararı enforce olamaz (crm_rest altında sessiz 0 satır olurdu).
   if (gate) rls = rlsDecisionForGate(gate, rls);
   const dbOpts: RequestDbOptions | undefined = rls === 'enforce'
