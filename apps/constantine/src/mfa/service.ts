@@ -7,13 +7,14 @@
  *   afterPassword(c, user)              password grant: şifre doğru + pasif değil → 2FA kontrolü
  *   onRefresh(c, userId, payload)       refresh grant: gen eşitliği, mfa claim'i, auth_time ömrü
  *   mfaGrant(c, body)                   grant_type=mfa
- *   adminSetPasswordGate(c, …)          admin-set-password: SA yeniden doğrulaması + iki kişi kuralı + bump
+ *   adminSetPasswordGate(c, …)          admin-set-password: SA yeniden doğrulaması; dönen `commit` şifre +
+ *                                       iki kişi kuralı + bump + admin_actions'ı TEK transaction'da yazar
  *   softUnlock(userId)                  admin-unlock-login: yalnız yumuşak ikinci faktör kilidi
  */
 import type { Context, Hono } from 'hono';
 import type { JWTPayload } from 'jose';
 import { randomBytes } from 'node:crypto';
-import { hashPassword, issueAccessToken, issueRefreshToken, verifyPassword, type RefreshExtra } from '../auth.js';
+import { hashPassword, issueAccessToken, issueRefreshToken, verifyPassword, writePasswordHash, type RefreshExtra } from '../auth.js';
 import {
   beginAttempt, recordInvalidInput, recordSuccess, unlockAccount, clientIp,
   LOGIN_FAILED_MESSAGE, LOGIN_LOCKED_MESSAGE, MAX_PASSWORD_LEN, type Attempt,
@@ -23,7 +24,7 @@ import { base32Encode } from './base32.js';
 import { decryptSecret, encryptSecret, SECRET_BYTES } from './crypto.js';
 import { matchTotp, otpauthUri } from './totp.js';
 import { generateRecoveryCodes, hashRecoveryCode, normalizeRecoveryCode } from './recovery.js';
-import { preCount, onFailure, onSuccess } from './attempts.js';
+import { preCount, onFailure, onSuccess, type PreCountOk } from './attempts.js';
 import { createChallengeStore, CHALLENGE_TTL_SEC, type Challenge } from './challenges.js';
 import { createMfaReadiness, sqlProbes, type MfaReadiness } from './readiness.js';
 import { defaultMfaLogger, isMissingRelation, pgCode, type MfaLogger } from './log.js';
@@ -51,6 +52,8 @@ export interface MfaDeps {
 type Hook<T> = { response: Response } | T;
 
 class Http503 extends Error {}
+/** Ön sayımdan sonra başkası sert kilit koydu: başarı transaction'ı geri alınır (§6 ortak, v3 SEC-03). */
+class HardLockedAfterPreCount extends Error {}
 
 export function createMfa(d: MfaDeps) {
   const sql = d.sql;
@@ -149,13 +152,37 @@ export function createMfa(d: MfaDeps) {
     return { ok: true };
   }
 
+  /**
+   * [v3] CONF-02 — §6 ortak: Bearer uçlarında (yeniden kurulum, disable, recovery-codes, SA yeniden
+   * doğrulaması) kod denemesi de IP sayacına yazılır (mfa grant'teki gibi). Şifre doğruysa checkPassword
+   * kendi IP kaydını geri aldığı için, bu olmadan yanlış kod IP'de net 0 iz bırakıyordu.
+   * Başarıda ve sayılmayan sonuçta (`unavailable`, geçici hata) `undo` ile geri alınır.
+   */
+  async function withIpCount<T>(c: Context, run: () => Promise<SFResult<T>>): Promise<{ response: Response } | SFResult<T>> {
+    const ip = ipOf(c);
+    const g = recordInvalidInput(ip);
+    if (!g.ok) return { response: pwLocked(c, g.retryAfterSec) };
+    const undo = () => recordSuccess({ key: '', ip, at: g.attempt.at } as Attempt);
+    let r: SFResult<T>;
+    try { r = await run(); } catch (e) { undo(); throw e; }
+    if (r.ok || r.kind === 'unavailable') undo();
+    return r;
+  }
+
   type SecretState = { state: 'none' } | { state: 'nokey' } | { state: 'ok'; secret: Buffer; ct: Buffer };
-  /** Etkin faktörün sırrı. R-FULL yoksa, key_id anahtarlıkta yoksa ya da GCM tutmazsa `nokey`. */
+  /**
+   * Etkin faktörün sırrı. R-FULL yoksa, key_id anahtarlıkta yoksa ya da GCM tutmazsa `nokey`.
+   * [v3] CONF-05: R-FULL'ün kendi DB sorgusu hata verdiyse (`step:'db'`) "anahtar yok" DEĞİL, geçici
+   * DB hatasıdır → Http503 (çağıran 503 `temporarily_unavailable`; kullanıcı kurtarma kodu harcamaz).
+   */
   async function factorSecret(userId: string): Promise<SecretState> {
     const rows = await sql`SELECT key_id, secret_ct FROM mfa.factors WHERE user_id = ${userId}`;
     if (!rows.length) return { state: 'none' };
     const full = await R.full();
-    if (!full.ok) return { state: 'nokey' };
+    if (!full.ok) {
+      if (full.step === 'db') throw new Http503();
+      return { state: 'nokey' };
+    }
     const keyId = Number(rows[0].key_id);
     const key = full.keys.keys.get(keyId);
     if (!key) return { state: 'nokey' };
@@ -203,9 +230,13 @@ export function createMfa(d: MfaDeps) {
              WHERE user_id = ${userId} AND code_hash = ${h} AND used_at IS NULL RETURNING 1`;
           if (!used.length) return null;
         }
-        await onSuccess(tx, userId);
+        if (!(await onSuccess(tx, userId, pc as PreCountOk))) throw new HardLockedAfterPreCount();
         return { v: await inTx(tx) };
+      }).catch((e: unknown) => {
+        if (e instanceof HardLockedAfterPreCount) return 'hard' as const;
+        throw e;
       });
+      if (res === 'hard') return { ok: false, kind: 'locked', pc: { kind: 'hard' } };
       if (res) return { ok: true, value: res.v, recovery: !useCode };
       if (skew !== null) log(`clock_skew user=${userId} steps=${skew}`);
       const lock = await onFailure(sql, userId, pc.count);
@@ -350,6 +381,7 @@ export function createMfa(d: MfaDeps) {
       if (!r.lockout) restore(ch);
       return invalidMfa(c);
     } catch (e) {
+      if (e instanceof Http503) { restore(ch); undoIp(); }   // geçici (R-FULL DB adımı): deneme sayılmaz
       return dbFail(c, e);
     }
   }
@@ -377,6 +409,7 @@ export function createMfa(d: MfaDeps) {
         return j(c, { feature: 'on', available: false, enabled: false, enabled_at: null, recovery_codes_remaining: null, recovery_codes_created_at: null, key_ok: false, locked: 'none' }, 200);
       }
       const full = await R.full();
+      if (!full.ok && full.step === 'db') return tempUnavailable(c);
       const [r] = await sql`
         SELECT f.enabled_at, f.hard_locked_at IS NOT NULL AS hard, coalesce(f.locked_until > now(), false) AS soft,
                (SELECT count(*)::int FROM mfa.recovery_codes rc WHERE rc.user_id = ${uid} AND rc.used_at IS NULL) AS rc_left,
@@ -426,7 +459,8 @@ export function createMfa(d: MfaDeps) {
         if (!input) return pwOrCode(c);
         const pw = await checkPassword(c, u, body.password);
         if (!pw.ok) return pw.response ?? pwOrCode(c);
-        const r = await secondFactor(u.id, input, async () => true);
+        const r = await withIpCount(c, () => secondFactor(u.id, input, async () => true));
+        if ('response' in r) return r.response;
         if (!r.ok) {
           if (r.kind === 'unavailable') return mfaUnavailable(c);
           if (r.kind === 'locked') return factorLocked(c, r.pc);
@@ -542,7 +576,8 @@ export function createMfa(d: MfaDeps) {
     if (!input) return { response: pwOrCode(c) };
     const pw = await checkPassword(c, u, body.password);
     if (!pw.ok) return { response: pw.response ?? pwOrCode(c) };
-    const r = await secondFactor(u.id, input, (tx) => inTx(tx, u.id));
+    const r = await withIpCount(c, () => secondFactor(u.id, input, (tx) => inTx(tx, u.id)));
+    if ('response' in r) return r;
     if (r.ok) return { uid: u.id, value: r.value };
     if (r.kind === 'unavailable') return { response: mfaUnavailable(c) };
     if (r.kind === 'locked') return { response: factorLocked(c, r.pc) };
@@ -580,11 +615,15 @@ export function createMfa(d: MfaDeps) {
   }
 
   // ─────────────────────────── SA ───────────────────────────
+  /** [v3] SEC-05: pasifleştirilmiş SA (erişim token'ı ≤1 sa geçerli kalsa da) SA işlemi yapamaz. */
+  const callerInactive = (c: Context) => j(c, { error: 'forbidden', detail: 'Hesap pasif' }, 403);
+
   async function callerIsSA(c: Context): Promise<Hook<{ callerId: string }>> {
     const a = requireAuth(c);
     if (!a?.userId) return { response: j(c, { error: 'unauthorized' }, 401) };
-    const rows = await sql`SELECT role::text AS role FROM profiles WHERE id = ${a.userId} LIMIT 1`;
+    const rows = await sql`SELECT role::text AS role, active FROM profiles WHERE id = ${a.userId} LIMIT 1`;
     if (rows[0]?.role !== 'super_admin') return { response: j(c, { error: 'forbidden', detail: "Sadece super_admin 2FA sıfırlayabilir" }, 403) };
+    if (rows[0].active === false) return { response: callerInactive(c) };
     return { callerId: a.userId };
   }
 
@@ -596,10 +635,12 @@ export function createMfa(d: MfaDeps) {
     }
     const input = pickInput(body, 'caller_code', 'caller_recovery_code');
     const caller = await loadUser(callerId);
+    if (caller?.active === false) return callerInactive(c);
     if (!input || !caller) return pwOrCode(c);
     const pw = await checkPassword(c, caller, body.caller_password);
     if (!pw.ok) return pw.response ?? pwOrCode(c);
-    const r = await secondFactor(callerId, input, async () => true);
+    const r = await withIpCount(c, () => secondFactor(callerId, input, async () => true));
+    if ('response' in r) return r.response;
     if (r.ok) return null;
     if (r.kind === 'unavailable') return mfaUnavailable(c);
     if (r.kind === 'locked') return factorLocked(c, r.pc);
@@ -607,8 +648,16 @@ export function createMfa(d: MfaDeps) {
     return pwOrCode(c);
   }
 
-  async function twoPersonBlocked(actor: string, target: string, prior: 'password_reset' | 'mfa_reset'): Promise<boolean> {
-    const r = await sql`
+  /**
+   * [v3] SEC-02: iki kişi kuralının denetimi ile kaydı AYNI transaction'da, hedef başına danışma
+   * kilidi altında. Eşzamanlı şifre + 2FA sıfırlamasında ikinci işlem kilidi bekler, sonra ilkinin
+   * kaydını görür (READ COMMITTED: kilitten sonraki SELECT yeni anlık görüntü alır).
+   */
+  async function lockTarget(tx: any, target: string): Promise<void> {
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${'cy-mfa-admin:' + target}, 0))`;
+  }
+  async function twoPersonBlocked(tx: any, actor: string, target: string, prior: 'password_reset' | 'mfa_reset'): Promise<boolean> {
+    const r = await tx`
       SELECT 1 FROM mfa.admin_actions
        WHERE actor_id = ${actor} AND target_id = ${target} AND action = ${prior} AND at > now() - interval '24 hours' LIMIT 1`;
     return r.length > 0;
@@ -636,15 +685,18 @@ export function createMfa(d: MfaDeps) {
       const target = await sql`SELECT id, email FROM auth.users WHERE id = ${userId} LIMIT 1`;
       if (!target[0]) return j(c, { error: 'user_not_found' }, 404);
       if (action === 'reset') {
-        if (await twoPersonBlocked(sa.callerId, userId, 'password_reset')) return twoPerson(c);
-        const wasEnabled = await sql.begin(async (tx: any) => {
+        const out = await sql.begin(async (tx: any) => {
+          await lockTarget(tx, userId);
+          if (await twoPersonBlocked(tx, sa.callerId, userId, 'password_reset')) return null;
           const f = await tx`DELETE FROM mfa.factors WHERE user_id = ${userId} RETURNING 1`;
           await tx`DELETE FROM mfa.pending_factors WHERE user_id = ${userId}`;
           await tx`DELETE FROM mfa.recovery_codes WHERE user_id = ${userId}`;
           await bumpFloor(tx, userId);
           await tx`INSERT INTO mfa.admin_actions (actor_id, target_id, action) VALUES (${sa.callerId}, ${userId}, 'mfa_reset')`;
-          return f.length > 0;
+          return { wasEnabled: f.length > 0 };
         });
+        if (!out) return twoPerson(c);
+        const wasEnabled = out.wasEnabled;
         unlockAccount(target[0].email);
         challenges.deleteForUser(userId);
         log(`admin_reset by=${sa.callerId} target=${userId}`);
@@ -695,32 +747,48 @@ export function createMfa(d: MfaDeps) {
   }
 
   /**
-   * admin-set-password (on): hedef 2FA'lı ya da SA ise çağıranın yeniden doğrulaması + iki kişi kuralı.
-   * Dönen `after` şifre yazıldıktan sonra çağrılır: floor bump + admin_actions + log.
-   * R-DB absent → bugünkü davranış (`after` yok); error → 503.
+   * admin-set-password (on): çağıran pasifse 403; hedef 2FA'lı ya da SA ise çağıranın yeniden doğrulaması.
+   * [v3] Dönen `commit(newPassword)` şifreyi, floor bump'ı ve admin_actions `password_reset`'i TEK
+   * transaction'da, hedef kilidi altında yazar; iki kişi kuralı (`mfa_reset` sonrası) hedef ne olursa
+   * olsun orada denetlenir (SEC-01: 2FA'sı aynı SA tarafından az önce silinen non-SA hedef dahil; SEC-02:
+   * eşzamanlılık). Hata → şifre değişmez, 503 + yalnız e.code (SEC-04). Dönen Response varsa istemciye
+   * o gider; null = yazıldı.
+   * R-DB absent → bugünkü davranış (`commit` yok); error → 503.
    */
   async function adminSetPasswordGate(c: Context, callerId: string, target: { id: string; email: string }, body: any):
-    Promise<Hook<{ after?: () => Promise<void> }>> {
+    Promise<Hook<{ commit?: (newPassword: string) => Promise<Response | null> }>> {
     const st = await R.db();
     if (st === 'error') return { response: tempUnavailable(c) };
     if (st === 'absent') return {};
     try {
       const [t] = await sql`
         SELECT (SELECT true FROM mfa.factors WHERE user_id = ${target.id}) AS mfa_on,
-               (SELECT role::text FROM profiles WHERE id = ${target.id}) AS role`;
+               (SELECT role::text FROM profiles WHERE id = ${target.id}) AS role,
+               (SELECT active FROM profiles WHERE id = ${callerId}) AS caller_active`;
+      if (t.caller_active === false) return { response: callerInactive(c) };
       const mfaOn = !!t.mfa_on;
       if (mfaOn || t.role === 'super_admin') {
         const re = await reauthCaller(c, callerId, body ?? {});
         if (re) return { response: re };
-        if (await twoPersonBlocked(callerId, target.id, 'mfa_reset')) return { response: twoPerson(c) };
       }
       return {
-        after: async () => {
-          await sql.begin(async (tx: any) => {
-            await bumpFloor(tx, target.id);
-            await tx`INSERT INTO mfa.admin_actions (actor_id, target_id, action) VALUES (${callerId}, ${target.id}, 'password_reset')`;
-          });
-          log(`admin_password_reset by=${callerId} target=${target.id} mfa=${mfaOn}`);
+        commit: async (newPassword: string) => {
+          try {
+            const hash = await hashPassword(newPassword);   // kilit dışında (Argon2 süresi)
+            const done = await sql.begin(async (tx: any) => {
+              await lockTarget(tx, target.id);
+              if (await twoPersonBlocked(tx, callerId, target.id, 'mfa_reset')) return false;
+              await writePasswordHash(tx, target.id, hash);
+              await bumpFloor(tx, target.id);
+              await tx`INSERT INTO mfa.admin_actions (actor_id, target_id, action) VALUES (${callerId}, ${target.id}, 'password_reset')`;
+              return true;
+            });
+            if (!done) return twoPerson(c);
+            log(`admin_password_reset by=${callerId} target=${target.id} mfa=${mfaOn}`);
+            return null;
+          } catch (e) {
+            return dbFail(c, e);
+          }
         },
       };
     } catch (e) {

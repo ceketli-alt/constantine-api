@@ -129,7 +129,10 @@ app.use('*', authnMiddleware);
 app.post('/auth/v1/token', async (c) => {
   const grant = c.req.query('grant_type');
   let body: any;
-  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_request' }, 400); }
+  try { body = await c.req.json(); } catch {
+    if (grant === 'mfa' && MFA) return MFA.mfaGrant(c, undefined); // SPEC-2FA v3 §6.3 (CONF-03)
+    return c.json({ error: 'invalid_request' }, 400);
+  }
 
   // ---------- PASSWORD GRANT ----------
   if (grant === 'password') {
@@ -453,16 +456,20 @@ app.post('/functions/v1/admin-set-password', async (c) => {
     SELECT id, email FROM auth.users WHERE id = ${userId} LIMIT 1
   `;
   if (!target[0]) return c.json({ error: 'user_not_found' }, 404);
-  let mfaAfter: (() => Promise<void>) | undefined;
-  if (MFA) { // SPEC-2FA §6.7: 2FA'lı/SA hedefte SA yeniden doğrulaması + iki kişi kuralı; başarıda gen bump
+  let mfaCommit: ((pw: string) => Promise<Response | null>) | undefined;
+  if (MFA) { // SPEC-2FA §6.7 (v3): yeniden doğrulama; şifre + iki kişi kuralı + gen bump tek transaction'da
     const g = await MFA.adminSetPasswordGate(c, auth.userId, target[0], body);
     if ('response' in g) return g.response;
-    mfaAfter = g.after;
+    mfaCommit = g.commit;
   }
 
   try {
-    await setUserPassword(userId, newPassword);
-    if (mfaAfter) await mfaAfter();
+    if (mfaCommit) {
+      const r = await mfaCommit(newPassword);
+      if (r) return r;
+    } else {
+      await setUserPassword(userId, newPassword);
+    }
     unlockAccount(target[0].email); // şifre sıfırlanan hesabın giriş kilidi de kalkar
     try {
       await sql`

@@ -119,7 +119,15 @@ export async function hashPassword(plain: string): Promise<string> {
 /** Bir auth.users satırı oluştur veya güncelle (admin reset link mesajı sonrası kullanılır) */
 export async function setUserPassword(userId: string, newPassword: string): Promise<void> {
   const hash = await hashPassword(newPassword);
-  await sql`
+  await writePasswordHash(sql, userId, hash);
+}
+
+/**
+ * Hazır hash'i yazar. `db` global `sql` ya da bir transaction (SPEC-2FA v3 §6.7: AUTH_2FA=on iken
+ * admin-set-password şifreyi floor bump + admin_actions ile aynı transaction'da yazar).
+ */
+export async function writePasswordHash(db: any, userId: string, hash: string): Promise<void> {
+  await db`
     INSERT INTO auth.users (id, email, encrypted_password, password_hash)
     VALUES (${userId}, '', '', ${hash})
     ON CONFLICT (id) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = now()
