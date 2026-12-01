@@ -39,7 +39,7 @@ vi.mock('../db.js', () => ({
     guardProbes++;
     if (!strings.join('').includes('app_guard_version')) return Promise.reject(new Error('beklenmeyen global sorgu'));
     if (behaviour.guardVersion === 'missing') return Promise.reject(Object.assign(new Error('function public.app_guard_version() does not exist'), { code: '42883' }));
-    return Promise.resolve([{ v: behaviour.guardVersion ?? 1 }]);
+    return Promise.resolve([{ v: behaviour.guardVersion ?? 2 }]);  // 0020: guard v2
   },
   withRequestContext: async (_ctx: unknown, fn: (tx: unknown) => Promise<unknown>, opts?: unknown) => {
     const log: string[] = [];
@@ -209,6 +209,20 @@ describe('RLS_MODE=enforce', () => {
     expect(calls[0]!.opts).toBeUndefined();
     expect(calls[0]!.log.join('\n')).not.toMatch(/savepoint/);
     expect(guardProbes).toBe(1);                         // önbellek
+  });
+
+  it('DB yalnız 0019 (guard sürümü 1) iken guard v2 tabloları enforce edilmez (0020 önce DB\'ye)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    process.env.RLS_MODE = 'enforce';
+    process.env.RLS_ENFORCE_TABLES = '*';
+    behaviour = { guardVersion: 1 };
+    await app('crew').request('http://x/rest/v1/time_off?select=*');
+    expect(calls[0]!.opts).toBeUndefined();
+    expect(calls[0]!.log).toContain('savepoint');
+    calls.length = 0;
+    await app('partner').request('http://x/rest/v1/agency_requests?select=*');
+    expect(calls[0]!.opts).toBeUndefined();
+    warn.mockRestore();
   });
 
   it('listedeki tabloda crm_rest seçeneği geçer; super_admin için DB doğrulaması istenir', async () => {

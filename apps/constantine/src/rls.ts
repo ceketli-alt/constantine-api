@@ -21,6 +21,15 @@
  * super_admin ve service_role hiçbir modda crm_rest'e geçmez ve shadow'lanmaz (zaten sınırsız).
  * RPC (/rest/v1/rpc/*) bu adımda crm_rest'e taşınmıyor.
  *
+ * RPC iç kontrolleri (0020 §6.3): RLS_RPC_CHECKS=off|shadow|enforce, RLS_MODE'dan BAĞIMSIZ.
+ *   off (varsayılan; tanımsız/bilinmeyen; api-vayo)  RPC yolunda ek sorgu YOK, bugünkü davranış.
+ *   shadow   RPC'den önce, aynı transaction'da bir SAVEPOINT içinde (rol DEĞİŞMEZ) saf/yan etkisiz
+ *            `public.app_rpc_check(fn, args)` çağrılır; red nedeni dönerse tek `[rls-shadow]` satırı
+ *            (table = "rpc:<ad>", error.kind = "rpc_check", error.constraint = crm_rpc_*). RPC yine çalışır.
+ *            super_admin/service_role atlanır; RLS_SHADOW_SAMPLE ve RLS_SHADOW_TIMEOUT_MS ortaktır.
+ *   enforce  `cy.rpc_checks = 'enforce'` (transaction-local) set edilir → 0020 sarmalları kontrolü
+ *            DB'de yapar ve 42501 + CONSTRAINT crm_rpc_* fırlatır (server.ts → 403). service_role atlanır.
+ *
  * Log hiçbir zaman satır içeriği taşımaz: yalnız kullanıcı id'si, rol, yöntem, tablo, sorgunun
  * DEĞERSİZ biçimi (sütun + bilinen operatör), satır sayıları, eksik/fazla SAYILARI, SQLSTATE ve
  * hata nesnesindeki tablo/kısıt/sütun ADLARI (mesaj metni ve RAISE metni asla).
@@ -111,8 +120,14 @@ export function decideRls(cfg: RlsConfig, table: string, auth: AuthContext | und
 
 export const GUARDED_TABLES: ReadonlySet<string> = new Set([
   'bookings', 'expenses', 'tasks', 'boat_assignments', 'breakdowns', 'notifications', 'profiles',
+  // 0020 (guard v2): acente masası sütun guard'ı + izin geri çekme / approved_by := ben
+  'agency_requests', 'time_off',
 ]);
-export const REQUIRED_GUARD_VERSION = 1;
+/**
+ * 0020: guard v2. DB sürümü bundan küçükse (0020 uygulanmamış) GUARDED_TABLES enforce'ta shadow'a
+ * düşer (güvenli taraf). Sıra: önce 0020 DB'ye, sonra bu kod.
+ */
+export const REQUIRED_GUARD_VERSION = 2;
 const GUARD_CACHE_MS = 60_000;
 
 let guardCache: { at: number; ok: boolean } | null = null;
@@ -347,7 +362,7 @@ export interface ShadowMeta {
 /** Hata özeti: SQLSTATE + PG hata alanlarındaki tanımlayıcı adlar + sınıf. Mesaj metni YOK. */
 export interface ShadowError {
   code: string;
-  kind?: 'rls_policy' | 'permission' | 'guard' | 'timeout' | 'other';
+  kind?: 'rls_policy' | 'permission' | 'guard' | 'rpc_check' | 'timeout' | 'other';
   table?: string;
   constraint?: string;
   column?: string;
@@ -368,6 +383,7 @@ export function sanitizeError(e: unknown): ShadowError {
   const msg = typeof err.message === 'string' ? err.message : '';
   let kind: ShadowError['kind'] = 'other';
   if (constraint?.startsWith('crm_guard_')) kind = 'guard';
+  else if (constraint?.startsWith('crm_rpc_')) kind = 'rpc_check';
   else if (code === '57014') kind = 'timeout';
   else if (code === '42501' && /row-level security/.test(msg)) kind = 'rls_policy';
   else if (code === '42501') kind = 'permission';
@@ -488,6 +504,19 @@ export async function runInRlsSavepoint<T>(
   timeoutMs: number,
   fn: (sp: any) => Promise<T>,
 ): Promise<ShadowOutcome<T>> {
+  return runInShadowSavepoint(tx, timeoutMs, fn, true);
+}
+
+/**
+ * runInRlsSavepoint'in ortak gövdesi. asCrmRest=false: rol DEĞİŞMEZ (RPC kontrolü constantine_user
+ * olarak çalışır; app_rpc_check DEFINER ve crm_rest'e kapalı), yalnız statement_timeout + geri alma.
+ */
+async function runInShadowSavepoint<T>(
+  tx: SavepointTx,
+  timeoutMs: number,
+  fn: (sp: any) => Promise<T>,
+  asCrmRest: boolean,
+): Promise<ShadowOutcome<T>> {
   let value: T | undefined;
   let ok = false;
   let error: unknown;
@@ -495,9 +524,11 @@ export async function runInRlsSavepoint<T>(
     await tx.savepoint(async (sp: any) => {
       try {
         await sp`SELECT set_config('statement_timeout', ${String(timeoutMs)}, true)`;
-        await sp.unsafe('SET LOCAL ROLE crm_rest', [], { simple: false });
-        // cy.rls yalnız rol gerçekten değiştikten sonra (savepoint geri alınca o da döner).
-        await sp`SELECT set_config('cy.rls', 'enforce', true)`;
+        if (asCrmRest) {
+          await sp.unsafe('SET LOCAL ROLE crm_rest', [], { simple: false });
+          // cy.rls yalnız rol gerçekten değiştikten sonra (savepoint geri alınca o da döner).
+          await sp`SELECT set_config('cy.rls', 'enforce', true)`;
+        }
         value = await fn(sp);
         ok = true;
       } catch (e) {
@@ -596,4 +627,115 @@ export function reportShadowWrite(meta: ShadowMeta, probe: ShadowOutcome<unknown
   } catch {
     /* yut */
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RPC iç kontrolleri (0020 §6.3): RLS_RPC_CHECKS=off|shadow|enforce
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type RpcCheckMode = 'off' | 'shadow' | 'enforce';
+
+let warnedRpcMode = '';
+
+/** Tanımsız / boş / bilinmeyen → off (bilinmeyen değerde bir kez uyarır). */
+export function parseRpcCheckMode(raw: string | undefined): RpcCheckMode {
+  const v = (raw ?? '').trim().toLowerCase();
+  if (v === 'shadow' || v === 'enforce' || v === 'off') return v;
+  if (v && warnedRpcMode !== v) {
+    warnedRpcMode = v;
+    console.warn(`[rls] bilinmeyen RLS_RPC_CHECKS=${JSON.stringify(raw)} → off`);
+  }
+  return 'off';
+}
+
+export function getRpcCheckMode(env: Record<string, string | undefined> = process.env): RpcCheckMode {
+  return parseRpcCheckMode(env.RLS_RPC_CHECKS);
+}
+
+/** 0020'siz DB'de (app_rpc_check yok, 42883) shadow kontrolü süreç boyunca kapanır. */
+let rpcCheckMissing = false;
+/** Test için. */
+export function resetRpcCheckState(): void { rpcCheckMissing = false; }
+
+/**
+ * Shadow RPC kontrolü: SAVEPOINT içinde (rol değişmez, statement_timeout) saf
+ * `public.app_rpc_check(fn, args)` çağrılır; savepoint her zaman geri alınır. Red nedeni dönerse
+ * `[rls-shadow]` satırı (değer yok: yalnız fn adı, argüman ADLARI, kısıt adı). RPC'yi asla engellemez.
+ * Yalnız ShadowTxBroken fırlatır.
+ */
+export async function shadowRpcCheck(
+  tx: SavepointTx,
+  cfg: RlsConfig,
+  meta: ShadowMeta,
+  fn: string,
+  params: Record<string, unknown>,
+): Promise<void> {
+  if (rpcCheckMissing) return;
+  try {
+    const out = await runInShadowSavepoint(tx, cfg.shadowTimeoutMs, async (sp) => {
+      // Nesne olarak verilir: postgres.js parametre tipini sunucudan öğrenip (jsonb) kendisi serileştirir.
+      // JSON.stringify ile verilirse İKİ KEZ kodlanır (jsonb dizge skaleri) ve her kontrol yanlış red döner.
+      const rows = await sp.unsafe('SELECT public.app_rpc_check($1, $2::jsonb) AS r', [fn, params ?? {}], { simple: false });
+      const r = rows?.[0]?.r;
+      return typeof r === 'string' ? r : null;
+    }, false);
+    if (out.ok) {
+      const reason = out.value;
+      if (reason === null) {
+        reportShadow({ meta, realRows: 0, rlsRows: 0, diff: { same: true, by: 'hash', missing: 0, extra: 0 } });
+      } else {
+        const constraint = nameOrUndef(reason);
+        reportShadow({ meta, realRows: 0, rlsRows: null, error: { code: '42501', kind: 'rpc_check', ...(constraint ? { constraint } : {}) } });
+      }
+      return;
+    }
+    const err = out.error as { code?: unknown } | undefined;
+    if (err?.code === '42883') {
+      rpcCheckMissing = true;
+      console.warn('[rls] app_rpc_check bulunamadı (0020 uygulanmamış?) → RPC shadow kontrolü kapandı');
+      return;
+    }
+    reportShadow({ meta, realRows: 0, rlsRows: null, error: sanitizeError(out.error) });
+  } catch (e) {
+    if (e instanceof ShadowTxBroken) throw e;
+    /* shadow isteği bozmaz */
+  }
+}
+
+/** applyRpcChecks'in kullandığı tx: tagged template + savepoint. */
+export interface RpcCheckTx extends SavepointTx {
+  (strings: TemplateStringsArray, ...values: unknown[]): PromiseLike<any>;
+}
+
+/**
+ * /rest/v1/rpc/:fn — RPC'den ÖNCE, aynı transaction içinde çağrılır.
+ *   off      → hiçbir şey (ek sorgu yok; api-vayo ve bugünkü Constantine)
+ *   enforce  → set_config('cy.rpc_checks', 'enforce', true) (service_role hariç; SA'yı DB doğrular)
+ *   shadow   → shadowRpcCheck (super_admin/service_role ve örneklem dışı atlanır)
+ * Yalnız ShadowTxBroken fırlatabilir (shadow) ya da set_config hatası (enforce: istek düşer = kapalı başarısızlık).
+ */
+export async function applyRpcChecks(
+  tx: RpcCheckTx,
+  mode: RpcCheckMode,
+  cfg: RlsConfig,
+  auth: AuthContext | undefined,
+  fn: string,
+  params: Record<string, unknown>,
+  rand: () => number = Math.random,
+): Promise<'off' | 'shadow' | 'enforce'> {
+  if (mode === 'off' || !auth || auth.role === 'service_role') return 'off';
+  if (mode === 'enforce') {
+    await tx`SELECT set_config('cy.rpc_checks', 'enforce', true)`;
+    return 'enforce';
+  }
+  if (isUnrestrictedRole(auth.role) || !sampleShadow(cfg, rand) || rpcCheckMissing) return 'off';
+  const meta: ShadowMeta = {
+    user: auth.userId ?? '',
+    role: auth.role ?? '',
+    method: 'RPC',
+    table: `rpc:${fn}`,
+    query: `args=${Object.keys(params ?? {}).filter((k) => NAME_RE.test(k)).join(',')}`,
+  };
+  await shadowRpcCheck(tx, cfg, meta, fn, params);
+  return 'shadow';
 }

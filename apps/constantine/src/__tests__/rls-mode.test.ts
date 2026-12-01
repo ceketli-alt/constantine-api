@@ -6,7 +6,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   parseRlsMode, parseEnforceTables, parseShadowSample, getRlsConfig, decideRls, restOpFor, isEnforcedTable,
   queryShape, shapeFilterValue, compareRows, sanitizeError, sampleShadow, guardsReady, resolveRlsDecision,
-  resetGuardCache, GUARDED_TABLES,
+  resetGuardCache, GUARDED_TABLES, REQUIRED_GUARD_VERSION,
 } from '../rls.js';
 import { checkTableAccess } from '../middleware.js';
 
@@ -117,15 +117,30 @@ describe('guard kapısı (app_guard_version) ve örnekleme', () => {
   const enforceAll = getRlsConfig({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: '*' });
 
   it('guard tabloları listesi', () => {
-    for (const t of ['bookings', 'expenses', 'tasks', 'profiles', 'notifications', 'breakdowns', 'boat_assignments']) {
+    // 0020 (guard v2): agency_requests + time_off eklendi → 9 tablo
+    for (const t of ['bookings', 'expenses', 'tasks', 'profiles', 'notifications', 'breakdowns', 'boat_assignments', 'agency_requests', 'time_off']) {
       expect(GUARDED_TABLES.has(t), t).toBe(true);
     }
     expect(GUARDED_TABLES.has('extras')).toBe(false);
+    expect(GUARDED_TABLES.size).toBe(9);
+    expect(REQUIRED_GUARD_VERSION).toBe(2);
   });
 
-  it('guardsReady: sürüm >= 1 → true; yok/küçük/hata → false; 60 sn önbellek', async () => {
+  it('0019 DB (guard sürümü 1) guard v2 isteyen kod için hazır DEĞİL → guard tabloları shadow', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     resetGuardCache();
-    expect(await guardsReady(async () => 1, 1000)).toBe(true);
+    expect(await guardsReady(async () => 1, 1000)).toBe(false);
+    resetGuardCache();
+    expect(await resolveRlsDecision(getRlsConfig({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: '*' }), 'time_off', as('crew'), async () => 1)).toBe('shadow');
+    resetGuardCache();
+    expect(await resolveRlsDecision(getRlsConfig({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: '*' }), 'agency_requests', as('partner'), async () => 2)).toBe('enforce');
+    resetGuardCache();
+    warn.mockRestore();
+  });
+
+  it('guardsReady: sürüm >= 2 → true; yok/küçük/hata → false; 60 sn önbellek', async () => {
+    resetGuardCache();
+    expect(await guardsReady(async () => 2, 1000)).toBe(true);
     expect(await guardsReady(async () => 0, 2000)).toBe(true);          // önbellekte
     expect(await guardsReady(async () => 0, 1000 + 61_000)).toBe(false); // süre doldu
     resetGuardCache();
@@ -144,7 +159,7 @@ describe('guard kapısı (app_guard_version) ve örnekleme', () => {
     expect(await guardsReady(transient, 1000)).toBe(true);
     // Hazır bilinen durumda geçici hata: hazır kalır
     resetGuardCache();
-    expect(await guardsReady(async () => 1, 1000)).toBe(true);
+    expect(await guardsReady(async () => 2, 1000)).toBe(true);
     expect(await guardsReady(transient, 1000 + 61_000)).toBe(true);
     // 5 sn sonra yeniden dener; sürüm gerçekten küçükse shadow'a düşer
     expect(await guardsReady(async () => 0, 1000 + 61_000 + 6_000)).toBe(false);
@@ -165,7 +180,7 @@ describe('guard kapısı (app_guard_version) ve örnekleme', () => {
     expect(await resolveRlsDecision(enforceAll, 'extras', as('captain'), none)).toBe('enforce');
     expect(warn.mock.calls.filter((c) => String(c[0]).includes('HAZIR DEĞİL')).length).toBe(1);
     resetGuardCache();
-    expect(await resolveRlsDecision(enforceAll, 'bookings', as('captain'), async () => 1)).toBe('enforce');
+    expect(await resolveRlsDecision(enforceAll, 'bookings', as('captain'), async () => 2)).toBe('enforce');
     resetGuardCache();
     warn.mockRestore();
   });
@@ -173,11 +188,11 @@ describe('guard kapısı (app_guard_version) ve örnekleme', () => {
   it('örnekleme yalnız shadow kararını etkiler', async () => {
     resetGuardCache();
     const sh = getRlsConfig({ RLS_MODE: 'shadow', RLS_SHADOW_SAMPLE: '0.1' });
-    expect(await resolveRlsDecision(sh, 'bookings', as('crew'), async () => 1, () => 0.05)).toBe('shadow');
-    expect(await resolveRlsDecision(sh, 'bookings', as('crew'), async () => 1, () => 0.5)).toBe('off');
+    expect(await resolveRlsDecision(sh, 'bookings', as('crew'), async () => 2, () => 0.05)).toBe('shadow');
+    expect(await resolveRlsDecision(sh, 'bookings', as('crew'), async () => 2, () => 0.5)).toBe('off');
     const en = getRlsConfig({ RLS_MODE: 'enforce', RLS_ENFORCE_TABLES: 'extras', RLS_SHADOW_SAMPLE: '0' });
-    expect(await resolveRlsDecision(en, 'extras', as('crew'), async () => 1, () => 0.5)).toBe('enforce');
-    expect(await resolveRlsDecision(en, 'bookings', as('crew'), async () => 1, () => 0.5)).toBe('off');
+    expect(await resolveRlsDecision(en, 'extras', as('crew'), async () => 2, () => 0.5)).toBe('enforce');
+    expect(await resolveRlsDecision(en, 'bookings', as('crew'), async () => 2, () => 0.5)).toBe('off');
     resetGuardCache();
   });
 });

@@ -65,7 +65,8 @@ import {
   beginAttempt, recordInvalidInput, recordSuccess, unlockAccount, clientIp,
   isValidLoginInput, normEmail, LOGIN_FAILED_MESSAGE, LOGIN_LOCKED_MESSAGE,
 } from './login-guard.js';
-import { parseRpcAllowlist, isRpcAllowed } from './rpc-allowlist.js';
+import { parseRpcAllowlist, isRpcAllowed, mapRpcError } from './rpc-allowlist.js';
+import { applyRpcChecks, getRpcCheckMode, getRlsConfig } from './rls.js';
 
 // Var olmayan hesapta da Argon2 doğrulaması yapılsın diye (süre farkı olmasın).
 const DUMMY_HASH: Promise<string> = hashPassword('login-guard-dummy-' + Math.random());
@@ -335,8 +336,13 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
   const argList = argNames.map((n, i) => `"${n}" => $${i + 1}`).join(', ');
   const sqlText = `SELECT public."${fn}"(${argList}) AS result`;
   const ctx = { userId: auth?.userId, role: auth?.role ?? 'anon', email: auth?.email, jwt: auth?.raw };
+  // 0020 §6.3: RPC iç kontrolleri (RLS_RPC_CHECKS; tanımsız = off = ek sorgu yok, api-vayo).
+  const rpcChecks = getRpcCheckMode();
   try {
     return await withRequestContext(ctx, async (tx) => {
+      if (rpcChecks !== 'off') {
+        await applyRpcChecks(tx as any, rpcChecks, getRlsConfig(), auth, fn, params);
+      }
       const rows = await (tx as any).unsafe(sqlText, argNames.map((n) => params[n]));
       const result = rows[0]?.result;
       // PostgREST: skaler ya da array dönebilir
@@ -344,7 +350,9 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
     });
   } catch (e: any) {
     console.error(`[rpc] ${fn}:`, e.message);
-    return c.json({ message: e.message, code: 'rpc_error' }, 400);
+    // 42501 + crm_rpc_* (0020) → 403 forbidden; diğerleri bugünkü gibi 400 rpc_error.
+    const { status, body: errBody } = mapRpcError(e);
+    return c.json(errBody, status);
   }
 });
 

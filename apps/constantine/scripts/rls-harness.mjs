@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 /**
- * rls-harness.mjs — 0019 RLS policy'lerini kullanıcı başına ölçer (crm_rest olarak).
+ * rls-harness.mjs — 0019 + 0020 RLS policy'lerini kullanıcı başına ölçer (crm_rest olarak).
+ * 0020 ile: daraltılmış bookings_cross_calendar, v_boats_public, v_boat_busy, check_booking_conflicts
+ * (crm_rest'e açık) ve RPC iç kontrolü örnekleri (`app_rpc_check`, bağlantı rolüyle; sonuç = izinli
+ * ya da crm_rpc_* nedeni). 0020'siz kopyada bu satırlar ERR:42P01/42883 basar.
  *
  * Her kullanıcı için tek bir transaction açar:
  *   set_config('request.jwt.claim.sub', <uid>, true)  (+ role/cy.rls GUC'ları)
@@ -85,7 +88,11 @@ const READ_QUERIES = [
   ['bookings', 'select count(*)::int as n from bookings'],
   ['bookings: kendi bekleyen talepleri', "select count(*)::int as n from bookings where requested_by = $1 and approval_status = 'pending'", true],
   ['bookings: gelecek 30 gün', "select count(*)::int as n from bookings where date between current_date and current_date + 30"],
-  ['bookings_cross_calendar (view; crm_rest\'e kapalı, F1 bekliyor)', 'select count(*)::int as n from bookings_cross_calendar'],
+  ['bookings_cross_calendar (0020: daraltılmış, invoker)', 'select count(*)::int as n from bookings_cross_calendar'],
+  ["bookings_cross_calendar: misafir adı 'Dolu' dışı (0 olmalı)", "select count(*)::int as n from bookings_cross_calendar where guest_name is distinct from 'Dolu' or adult is not null"],
+  ['v_boat_busy (0020; tek dolu tanımı)', 'select count(*)::int as n from v_boat_busy'],
+  ['v_boat_busy: gelecek 30 gün', 'select count(*)::int as n from v_boat_busy where date between current_date and current_date + 30'],
+  ['check_booking_conflicts (ilk tekne, bugün 12:00 2 sa; eleman sayısı)', "select jsonb_array_length(check_booking_conflicts((select id from boats order by name limit 1), current_date, '12:00', 2))::int as n"],
   ['expenses', 'select count(*)::int as n from expenses'],
   ['expenses: maaş/Personel/SGK', 'select count(*)::int as n from expenses where lower(btrim(category)) = any(public.app_salary_categories())'],
   ['expenses: kendi girdiği', 'select count(*)::int as n from expenses where created_by = $1', true],
@@ -113,6 +120,8 @@ const READ_QUERIES = [
   ['profiles', 'select count(*)::int as n from profiles'],
   ['profiles: kendi satırım', 'select count(*)::int as n from profiles where id = $1', true],
   ['v_people (view; ad rehberi)', 'select count(*)::int as n from v_people'],
+  ['v_boats_public (0020; tekne rehberi)', 'select count(*)::int as n from v_boats_public'],
+  ['v_boats_public: owner_id dolu (yalnız SA/partner)', 'select count(owner_id)::int as n from v_boats_public'],
   // global sözlükler / ayarlar
   ['channels', 'select count(*)::int as n from channels'],
   ['packages', 'select count(*)::int as n from packages'],
@@ -156,6 +165,24 @@ const READ_QUERIES = [
   ['partner_transactions (kapalı)', 'select count(*)::int as n from partner_transactions'],
   ['activity_user_totals (kapalı)', 'select count(*)::int as n from activity_user_totals'],
 ];
+
+// 0020 RPC iç kontrolleri: bağlantı rolüyle (constantine_user; app_rpc_check crm_rest'e kapalı),
+// kullanıcının claim'iyle. Sonuç 'izinli' ya da crm_rpc_* nedeni. Saf fonksiyon: yazma yok.
+const RPC_CHECKS = [
+  ['rpc heartbeat', "select coalesce(app_rpc_check('heartbeat', '{}'), 'izinli') as n"],
+  ['rpc gen_agency_token', "select coalesce(app_rpc_check('gen_agency_token', '{}'), 'izinli') as n"],
+  ['rpc send_collection_alerts', "select coalesce(app_rpc_check('send_collection_alerts', '{}'), 'izinli') as n"],
+  ['rpc approve_booking (yaklaşan ilk rez.)', "select coalesce(app_rpc_check('approve_booking', jsonb_build_object('p_id', (select id from bookings where date >= current_date order by date, id limit 1))), 'izinli') as n"],
+  ['rpc record_collection full +1 (yaklaşan ilk rez.)', "select coalesce(app_rpc_check('record_collection', (select jsonb_build_object('p_booking_id', id, 'p_mode', 'full', 'p_amount', total_price + 1) from bookings where date >= current_date order by date, id limit 1)), 'izinli') as n"],
+];
+
+async function runRpcChecks(tx) {
+  const out = {};
+  for (const [label, text] of RPC_CHECKS) {
+    out[label] = await inSavepoint(tx, async (sp) => (await sp.unsafe(text, [], { prepare: false }))[0]?.n ?? null);
+  }
+  return out;
+}
 
 async function grantedTables() {
   return sql`
@@ -240,15 +267,17 @@ async function main() {
 
   // Sahip (bağlantı rolü, BYPASSRLS) taban çizgisi
   const owner = await inRolledBackTx(txMode, (tx) => runQueries(tx, null, probes));
+  for (const [label] of RPC_CHECKS) owner[label] = '-';
 
   const results = [];
   for (const u of users) {
     const r = await inRolledBackTx(txMode, async (tx) => {
       await tx`select set_config('request.jwt.claim.sub', ${u.id}, true),
                       set_config('request.jwt.claim.role', ${u.role}, true)`;
+      const rpcChecks = await runRpcChecks(tx);   // rol değişmeden (RPC yolu constantine_user)
       await tx.unsafe('set local role crm_rest');
       await tx`select set_config('cy.rls', 'enforce', true)`;
-      return runQueries(tx, u.id, probes);
+      return { ...(await runQueries(tx, u.id, probes)), ...rpcChecks };
     });
     results.push({ user: u, boats: assignments.filter((a) => a.user_id === u.id).map((a) => `${a.boat}:${a.role}`), counts: r });
   }
