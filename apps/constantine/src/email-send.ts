@@ -171,6 +171,38 @@ Bu mail, Constantine Yachts B2B partner programı kapsamında size gönderilmiş
 Abonelikten çıkmak için: {{unsubscribe_url}}
 `;
 
+// Yabancı (EN) alıcılar — lead 'dil-en' etiketliyse (30 Kas 2026, yabancı acente yılbaşı kampanyası).
+// Etiketsiz tüm leadler eskisi gibi Türkçe alt bilgi alır.
+const FOOTER_HTML_EN = `
+<hr style="margin-top:32px;border:none;border-top:1px solid #e5e5e5"/>
+<p style="font-size:12px;color:#888;margin:8px 0;">
+  Constantine Yachts<br/>
+  Beşiktaş, Istanbul, Türkiye<br/>
+  <a href="mailto:mert@constantineyachts.online">mert@constantineyachts.online</a>
+</p>
+<p style="font-size:11px;color:#aaa;margin:8px 0;">
+  You received this email as part of the Constantine Yachts B2B partner programme.
+  You can unsubscribe <a href="{{unsubscribe_url}}">here</a>.
+</p>
+`;
+
+const FOOTER_TEXT_EN = `
+
+--
+Constantine Yachts
+Beşiktaş, Istanbul, Türkiye
+mert@constantineyachts.online
+
+You received this email as part of the Constantine Yachts B2B partner programme.
+To unsubscribe: {{unsubscribe_url}}
+`;
+
+/** Alt bilgi seçimi: 'dil-en' etiketli lead İngilizce, diğer herkes Türkçe. */
+export function footerFor(tags: unknown): { html: string; text: string } {
+  const ingilizce = Array.isArray(tags) && tags.includes('dil-en');
+  return ingilizce ? { html: FOOTER_HTML_EN, text: FOOTER_TEXT_EN } : { html: FOOTER_HTML, text: FOOTER_TEXT };
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -532,8 +564,9 @@ export async function sendEmailCore(
         // Tokenli backend unsubscribe URL'i — hem footer linki hem List-Unsubscribe header'ı bunu kullanır.
         // (Eski SALES_BASE_URL frontend route'u POST one-click'i handle edemiyordu.)
         const unsubscribeUrl = buildUnsubscribeUrl(lead.id, 'email');
-        const finalHtml = safeBodyHtml + FOOTER_HTML.replaceAll('{{unsubscribe_url}}', unsubscribeUrl);
-        const finalText = bodyText + FOOTER_TEXT.replaceAll('{{unsubscribe_url}}', unsubscribeUrl);
+        const footer = footerFor(lead.tags);
+        const finalHtml = safeBodyHtml + footer.html.replaceAll('{{unsubscribe_url}}', unsubscribeUrl);
+        const finalText = bodyText + footer.text.replaceAll('{{unsubscribe_url}}', unsubscribeUrl);
         const fromField = `${senderName} <${senderEmail}>`;
 
         // ─── 7. Mail provider'a POST (Resend veya başka adapter) ─────

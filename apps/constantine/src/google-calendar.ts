@@ -341,6 +341,22 @@ export async function handleCalendarImport(c: Context): Promise<Response> {
   return c.json({ created, failed });
 }
 
+/**
+ * handleCalendarPush: create/update isteği iptal edilmiş ya da reddedilmiş bir rezervasyon için mi
+ * geldi ve bu durumda etkinlik silinmeli mi? Yalnız CALENDAR_PUSH_CANCEL_DELETES=1 iken (Constantine);
+ * tanımsız (api-vayo, bugünkü Constantine) → false = bugünkü davranış. Saf (env parametreyle).
+ */
+export function shouldDeleteCancelledOnPush(
+  action: string | undefined,
+  status: string | null | undefined,
+  approvalStatus: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (env.CALENDAR_PUSH_CANCEL_DELETES !== '1') return false;
+  if (action === 'delete') return false;
+  return status === 'cancelled' || approvalStatus === 'rejected';
+}
+
 export async function handleCalendarPush(c: Context): Promise<Response> {
   const auth = requireAuth(c);
   if (!auth) return c.json({ error: 'unauthorized' }, 401);
@@ -354,6 +370,7 @@ export async function handleCalendarPush(c: Context): Promise<Response> {
   const rows = await sql`
     SELECT b.id, b.boat_id, b.date, b.start_time, b.duration_hours, b.guest_name, b.contact,
            b.adult, b.child, b.infant, b.notes, b.google_event_id, b.google_calendar_id,
+           b.status::text AS status, b.approval_status,
            bo.google_calendar_id AS boat_cal_id, bo.name AS boat_name,
            bo.google_calendar_connected AS boat_connected,
            ch.name AS channel_name
@@ -365,6 +382,17 @@ export async function handleCalendarPush(c: Context): Promise<Response> {
   const bk = rows[0];
   if (!bk) return c.json({ error: 'booking_not_found' }, 404);
   if (!bk.boat_id) return c.json({ error: 'no_boat' }, 400);
+
+  // İptal/red edilmiş rezervasyon: upsert etkinliği güncellemesin ya da (yoksa) YENİSİNİ açmasın;
+  // etkinlik varsa silinsin (v3 bulgusu). Vayo da aynı server.ts'i çalıştırır → env ile kapılı:
+  // CALENDAR_PUSH_CANCEL_DELETES=1 yalnız Constantine .env'de; tanımsız = bugünkü davranış.
+  let action = body.action;
+  if (shouldDeleteCancelledOnPush(action, bk.status, bk.approval_status)) {
+    if (!bk.google_event_id) {
+      return c.json({ skipped: 'booking_cancelled', boat_id: bk.boat_id, boat_name: bk.boat_name });
+    }
+    action = 'delete';
+  }
 
   // Tekne Google Calendar'a bağlı değilse sessizce skip et — frontend `skipped` bekliyor.
   // Aksi halde getAccessTokenForBoat throw eder, 500 olur, kullanıcıya gereksiz hata gösterilir.
@@ -408,7 +436,7 @@ export async function handleCalendarPush(c: Context): Promise<Response> {
     throw err;
   }
 
-  if (body.action === 'delete') {
+  if (action === 'delete') {
     if (bk.google_event_id) {
       await deleteCalendarEvent({ accessToken, calendarId: calId, eventId: bk.google_event_id });
       await sql`UPDATE bookings SET google_event_id = NULL, google_calendar_id = NULL, google_synced_at = NULL WHERE id = ${body.booking_id}`;
@@ -446,7 +474,7 @@ export async function handleCalendarPush(c: Context): Promise<Response> {
     end:   { dateTime: end.toISOString(),   timeZone: 'Europe/Istanbul' },
   };
 
-  if (body.action === 'create' || !bk.google_event_id) {
+  if (action === 'create' || !bk.google_event_id) {
     const { id, htmlLink } = await createCalendarEvent({ accessToken, calendarId: calId, event });
     await sql`
       UPDATE bookings SET google_event_id = ${id}, google_calendar_id = ${calId}, google_synced_at = now(), google_sync_source = 'pushed'
