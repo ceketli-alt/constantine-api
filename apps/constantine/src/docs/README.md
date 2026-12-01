@@ -35,7 +35,8 @@ modüller arası sözleşmeyi anlatır; kural şartnamededir.
 | `handlers/{files-list,files-upload,content,delete,restore,purge,stats}.ts` | **stub** | 503 `docs_unavailable` (kapalı başarısızlık) |
 | `sanitize.ts` | **stub** | her girdiyi reddeder (boş → 400, diğer → 415 `unknown`) |
 | `authz.ts` | **stub** (`fingerprintOk` tam) | her yoklama 503 `docs_unavailable` fırlatır |
-| `maint.ts`, `limits.ts`, `scanner.ts` | yok | sonraki ajanlar |
+| `maint.ts` | tam | Bakım betiği (§10): gece işi, `--dry-run`, `--init --key`, `--purge-user [--yes]`, `LAST_MAINT`; ayrı süreç, aşağıya bkz. |
+| `limits.ts`, `scanner.ts` | yok | sonraki ajanlar |
 
 ## Sözleşmeler
 
@@ -119,3 +120,65 @@ Eşzamanlılık semaforları, kullanıcı yükleme kilidi, RSS bekçisi işleyic
 | `__tests__/docs-config.test.ts` | T-CFG-01…04, ortak ön adımlar, log biçimi |
 | `__tests__/docs-crypto.test.ts` | T-C-01…06, T-D-01…03, §3.2, §11 |
 | `__tests__/docs-migration-pg.test.ts` | T-MG-01, T-MG-02, §4.1 kısıtları (`RLS_TEST_DATABASE_URL` yoksa atlanır) |
+| `__tests__/docs-maint.test.ts` | T-J-03, T-J-04 (gerçek rsync), T-J-05 fs kısmı, T-J-06 a/b, T-J-07 eşikleri, kilit, bütünlük, LAST_MAINT |
+| `__tests__/docs-maint-pg.test.ts` | T-J-01, T-J-02, T-J-03/04/05 DB'li, T-J-07 uyarılar + `--purge-user` (`RLS_TEST_DATABASE_URL` yoksa atlanır) |
+
+## Bakım betiği (`maint.ts`, §10)
+
+`node --import tsx src/docs/maint.ts [--dry-run | --init --key <id> | --purge-user <uuid> [--yes]]`.
+`server.ts` import etmez; import edilince hiçbir şey çalışmaz (yalnız `process.argv[1]` bu dosyaysa).
+`load-env` yalnız doğrudan çalıştırmada, cwd'deki `.env`'i okur.
+
+- Parametresiz gece işi `DOCS_STORE=on` değilse DB'ye bağlanmadan, fs'e dokunmadan 0 ile çıkar (OPS-1).
+  `--init`, `--dry-run`, `--purge-user` bayraktan muaf.
+- Tek DB bağlantısı (`max: 1`, `lock_timeout` 5 sn); `--dry-run` ve `--purge-user` (yalnız liste)
+  oturumu `default_transaction_read_only` ile açar. Her adım ayrı try; hata sayılır, sonraki adım çalışır.
+- Kilit: cron'daki `flock` + `<DOCS_DIR>/maint.lock` (O_EXCL, pid; sahibi ölmüşse devralınır).
+- Ek koruma (yalnız daraltır): satırsız dosya silme (adım 4) ve aynada satırsız budama (adım 5b) aday
+  sayısı `max(20, dosyaların yarısı)`'nı aşarsa silmez, ALARM yazar (boş tablo / yanlış DB'ye karşı).
+- Çıkış: 0 (tamam ya da yalnız kota uyarısı), 1 (adım hatası, ALARM, kilit dolu), 2 (argüman).
+- Çıktı `[docs-maint] …`; hata yalnız kod (`42P01`, `ENOENT`); dosya adı, `parent_id`, SQL ayrıntısı yok.
+
+### Canlıya alma metinleri (§13 adım 7; Mert onayı, sistem dosyası — bu depoda OLUŞTURULMAZ)
+
+`/etc/cron.d/constantine-docs` (§10.1, birebir):
+
+```
+40 4 * * * root cd /var/www/api/apps/constantine && flock -n /run/constantine-docs-maint.lock nice -n 19 ionice -c3 node --import tsx src/docs/maint.ts >> /var/log/constantine-docs-maint.log 2>&1
+```
+
+`/etc/logrotate.d/constantine-docs` (§11, OPS-11):
+
+```
+/var/log/constantine-docs-maint.log {
+    weekly
+    rotate 8
+    compress
+    missingok
+    notifempty
+}
+```
+
+Monitör (S9, isteğe bağlı; `/root/monitor/constantine-monitor.sh`'teki `dbbackup` kalıbı; OPS-11:
+`.env`'de `DOCS_STORE=on` yoksa hiç çalışmaz):
+
+```bash
+if grep -qx 'DOCS_STORE=on' /var/www/api/apps/constantine/.env 2>/dev/null; then
+  DM=/var/lib/constantine-docs/LAST_MAINT
+  if [[ -f "$DM" ]]; then
+    dm_age_h=$(( ( $(date +%s) - $(stat -c %Y "$DM") ) / 3600 ))
+    if ! grep -q '"ok":true' "$DM"; then
+      evaluate "docsmaint" 0 "son bakım ok=false: $(head -c 200 "$DM")"
+    elif [[ "$dm_age_h" -gt 26 ]]; then
+      evaluate "docsmaint" 0 "LAST_MAINT ${dm_age_h} saattir güncellenmedi (günlük 04:40 koşmalı)"
+    else
+      evaluate "docsmaint" 1 "${dm_age_h}s önce OK"
+    fi
+  else
+    evaluate "docsmaint" 0 "LAST_MAINT yok — bakım hiç koşmamış olabilir"
+  fi
+fi
+```
+
+Elle doğrulama: `node --import tsx src/docs/maint.ts --dry-run` → sonra bir kez parametresiz; `LAST_MAINT`
+`ok=true`; aynada dosya var; `logrotate -d /etc/logrotate.d/constantine-docs`.
