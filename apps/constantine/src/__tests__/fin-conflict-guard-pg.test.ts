@@ -239,7 +239,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
       const ok = await approve(fx.u.partner, r, true);
       okOf(ok);
       expect((await sql`select status, converted_booking_id::text as b from agency_requests where id = ${r}::uuid`)[0])
-        .toMatchObject({ status: 'converted', b: ok.rows[0].id });
+        .toMatchObject({ status: 'converted', b: (ok as any).rows[0].id });
     });
 
     it('19: başka onaylı rezervasyon varken GUC\'lu onay durur; SA izniyle geçer', async () => {

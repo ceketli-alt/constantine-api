@@ -8,7 +8,6 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import type postgres from 'postgres';
 import { openPg } from './docs-pg-helpers.js';
-import { su } from './owner-pg-helpers.js';
 import { FIN_PG_ENABLED, loadFinFx, type FinFx } from './fin-pg-helpers.js';
 import {
   installConflict, uninstallConflict, cfDay, newBk, cfCall, setBuffer, clearBuffers, newProduct,
