@@ -353,10 +353,11 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 5: sahip kararları S2 / 
   });
 
   it('S5 rezervasyon: ekstra + acente talebi bağı, arşiv seçeneği (arsiv=0 dokunmaz, varsayılan redakte eder), D geri alınamaz', async () => {
-    const mkBooking = async (guest: string) => {
+    // Sürüm 9 (S9-3): acente talebinden dönüşen rezervasyonun contact'ı acentenin telefonudur (onay yolu öyle yazar)
+    const mkBooking = async (guest: string, contact = `${guest}@example.invalid`) => {
       const id = randomUUID(); const ex = randomUUID(); const be = randomUUID();
       const r = await SA2('POST', 'bookings', { id, boat_id: alpha, date: '2030-01-05', start_time: '10:00', duration_hours: 2,
-        guest_name: guest, contact: `${guest}@example.invalid`, notes: `${TAG} not ${guest}`, total_price: 100, status: 'confirmed', approval_status: 'approved' });
+        guest_name: guest, contact, notes: `${TAG} not ${guest}`, total_price: 100, status: 'confirmed', approval_status: 'approved' });
       expect(r.status, JSON.stringify(r.body)).toBe(201);
       await db`insert into extras(id, boat_id, name) values (${ex}::uuid, ${alpha}::uuid, ${TAG + '-EX'})`;
       expect((await SA2('POST', 'booking_extras', { id: be, booking_id: id, extra_id: ex, qty: 1, note: `ekstra ${guest}` })).status).toBe(201);
@@ -364,7 +365,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 5: sahip kararları S2 / 
       return { id, ex, be };
     };
     const g1 = `Misafir1${TAG}`; const g2 = `Misafir2${TAG}`;
-    const b1 = await mkBooking(g1); const b2 = await mkBooking(g2);
+    const b1 = await mkBooking(g1, `+90 212 000 ${TAG}`); const b2 = await mkBooking(g2);
     // b1'den dönüşmüş acente talebi
     const ag = randomUUID(); const ar = randomUUID();
     await db`insert into agencies(id, name) values (${ag}::uuid, ${TAG})`;
@@ -395,7 +396,8 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 5: sahip kararları S2 / 
     const a1 = arch(b1.id);
     expect(JSON.stringify(a1)).not.toContain(g1);
     const bArch = a1.find((d) => d.table_name === 'bookings');
-    expect(bArch.row_data).toMatchObject({ guest_name: '[silindi]', contact: '[silindi]', notes: '[silindi]', total_price: 100, boat_id: alpha });
+    // Sürüm 9 (S9-3): acentenin telefonu (contact) belirsiz, arşivde kalır
+    expect(bArch.row_data).toMatchObject({ guest_name: '[silindi]', contact: `+90 212 000 ${TAG}`, notes: '[silindi]', total_price: 100, boat_id: alpha });
     expect(bArch.restored_at).toBeNull();
     // diğer rezervasyonun geçmişi ve arşivi aynen
     expect(JSON.stringify(arch(b2.id))).toBe(arch2Before);
@@ -520,7 +522,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 5: sahip kararları S2 / 
       insert into public.activity_events(id, user_id, event_type, category, points, target_type, target_id, metadata)
         values ('${evL}', '${u.sa}', 'note_added', 'sales', 0, 'deal', '${dl}', '{"note":"olay ${P}"}');
       insert into public.bookings(id, boat_id, date, start_time, duration_hours, guest_name, contact, notes, total_price, status, approval_status)
-        values ('${B}', '${alpha}', '2030-03-07', '10:00', 2, 'Misafir ${P}', '${P}@example.invalid', 'rez ${P}', 100, 'confirmed', 'approved');
+        values ('${B}', '${alpha}', '2030-03-07', '10:00', 2, 'Misafir ${P}', '+90 212 000 0000', 'rez ${P}', 100, 'confirmed', 'approved');  -- S9-3: acente telefonu
       insert into public.extras(id, boat_id, name) values ('${ex}', '${alpha}', '${TAG}-EXP');
       insert into public.booking_extras(id, booking_id, extra_id, qty, note) values ('${be}', '${B}', '${ex}', 1, 'ekstra ${P}');
       insert into public.agencies(id, name) values ('${ag}', '${TAG}');

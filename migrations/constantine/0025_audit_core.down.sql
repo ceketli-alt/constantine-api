@@ -88,6 +88,11 @@ do $$ begin
     -- Sürüm 7 (S7-1); audit._kvkk_live / _kvkk_live_events / (Sürüm 8) _kvkk_live_merged (constantine_user'a ait)
     -- şemayla birlikte düşer.
     execute 'revoke select (created_at) on public.activity_events from crm_audit';
+    -- Sürüm 9 (S9-1, S9-2); _kvkk_live_merged_at / _kvkk_live_merged_into ve change_kvkk_links indeksi şemayla düşer.
+    execute 'revoke select (created_at) on public.deals from crm_audit';
+    execute 'revoke select (created_at) on public.email_threads from crm_audit';
+    execute 'revoke select (created_at) on public.email_messages from crm_audit';
+    execute 'revoke select (created_at) on public.campaign_targets from crm_audit';
   end if;
 end $$;
 

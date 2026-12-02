@@ -9,10 +9,14 @@
 --   basar. Kuru çalıştırmada canli_kayit_var yoksa sıra doğrudur.
 --   Olaylar (activity_events) lead ya da rezervasyon silinince SİLİNMEZ (FK yok): lead/fırsat notları, e-posta gönderim
 --   olayları, rezervasyonun booking_created / payment_collected olayları ve silme tetikleyicisinin kendi yazdığı
---   booking_deleted (metadata.guest_name). Kök silindikten sonra kuru çalıştırma onları canli_ids.activity_events'te listeler;
---   postgres ile silinir: delete from public.activity_events where id in ('<id>', ...);  (silme geçmişe D satırı yazar,
---   komut onu da kapsar). Rezervasyon kökünde acente talebi (agency_requests) silinmez: yalnız guest_name ve notes boşaltılır;
---   contact_name / contact_info acentenin personeli ve iletişimidir, komut onlara dokunmaz (Sürüm 8).
+--   booking_deleted (metadata.guest_name). Kök silindikten sonra kuru çalıştırma onları canli_ids.activity_events'te listeler.
+--   Rezervasyon kökünde acente talebi (agency_requests) silinmez: yalnız guest_name ve notes boşaltılır; contact_name /
+--   contact_info acentenin personeli ve iletişimidir, komut onlara dokunmaz (Sürüm 8).
+--   Sürüm 9 (S9-7): bu temizlik POSTGRES İLE YAPILMAZ. Tablolar constantine_user'a ait; süper kullanıcı oturumunda o
+--   kullanıcının eklediği bir tetikleyici süper kullanıcı yetkisiyle çalışırdı ("set role" yetmez). Uygulamanın kullanıcısıyla:
+--     psql "<uygulamanın DATABASE_URL'i>" -v ON_ERROR_STOP=1 -v olaylar=<id>,<id> [-v talep=<agency_requests id>] \
+--          -f migrations/constantine/ops/kvkk-canli-temizle.sql
+--   (silme geçmişe D satırı yazar, komut onu da kapsar).
 --
 --   1) Kuru çalıştırma (varsayılan; hiçbir şey yazmaz, yalnız sayar):
 --      sudo -u postgres psql -d constantine -v ON_ERROR_STOP=1 -v tablo=leads -v id=<kayıt uuid> \
@@ -33,10 +37,20 @@
 --         SİLİNMEZ: çıktıda "belirsiz" sayılır (tablo başına + belirsiz.change_ids). Operatör bu satırlara bakar
 --         (select id, table_name, op, old_values, new_values from audit.change where id in (...)) ve kişiye aitse elle
 --         redakte eder (CANLIYA-ALMA-SAHIP §6). Arşivdeki belirsiz kopyalar: archive.belirsiz.ids (deleted_records id);
---         elle yol aynı transaction'da "set local role crm_audit" ister (arşiv bekçisi yalnız crm_audit'e açık).
+--         elle yol (Sürüm 9): select audit.kvkk_arsiv_elle(<deleted_records id>, '{<sütun>}', '<talep no>');
+--         (çıplak "set local role crm_audit" + UPDATE KULLANILMAZ: tabloya eklenmiş tetikleyici crm_audit yetkisiyle çalışırdı).
+-- arsiv_engel (Sürüm 9, S9-6): arşive yazılacakken deleted_records'ta beklenmeyen tetikleyici / kural / kısıt varsa kuru
+--         çalıştırma listeler, uygulama reddeder (hiçbir şey yazılmaz). Nesne kaldırılır (kim ekledi bakılır) ya da arsiv=0.
 -- Birleştirilmiş lead (Sürüm 8): lead_merged ile bu lead'e birleşmiş lead'ler "birlesen_kayitlar"da listelenir; onların
---         döneminde yazılmış değerler burada silinmez, belirsiz sayılır. Aynı kişiyse her biri için komut ayrıca çalıştırılır
---         (o kaydın kendi geçmişi de onunla gider). "diger_kokler": bağlı kayıtlarda görülen başka kökler (bilgi).
+--         döneminde yazılmış değerler burada silinmez, belirsiz sayılır. Sürüm 9 (S9-1, S9-2): birleşmeden önce oluşmuş
+--         yazışma, e-posta, kampanya hedefi (taşıması hiç iz bırakmaz) ve 0025 öncesinden kalan fırsat / olay değerleri de
+--         belirsizdir. Aynı kişiyse her biri için komut ayrıca çalıştırılır (o kaydın kendi geçmişi de onunla gider).
+--         Kök lead başka lead'e birleşmişse (Sürüm 9, S9-5) "birlestigi_kayitlar": yazışmaları ve olayları oraya taşındı,
+--         bu çalıştırma bulamaz; o kayıt için kuru çalıştırma yapılır, belirsizlerine bakılır.
+--         "diger_kokler": bağlı kayıtlarda görülen başka kökler (bilgi).
+-- Acente (Sürüm 9): acente talebinden dönüşen rezervasyonda contact acentenin telefonudur: belirsiz sayılır (S9-3). Kökü
+--         acente talebi olan çalıştırma dönüştüğü rezervasyonu "donustugu_rezervasyon"da gösterir (misafir adı ve not oraya
+--         kopyalanır); rezervasyon için ayrıca çalıştırılır (S9-4).
 -- arsiv : 1 (varsayılan) → silinen kayıt arşivindeki kopya da (deleted_records.row_data; bookings / booking_extras),
 --         yalnız hedef köke ait değerler (aynı silmenin geçmiş satırına göre). 0 → yalnız geçmiş. Gerekçe: arşiv
 --         restore_deleted_record'un kaynağıdır; kayıt "geri yüklenebilir" kalsın isteniyorsa 0 verilir. Arşiv redakte
