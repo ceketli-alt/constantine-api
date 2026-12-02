@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { SignJWT } from 'jose';
 import { randomUUID } from 'node:crypto';
 import { PG_URL, openPg } from './docs-pg-helpers.js';
-import { suJson } from './owner-pg-helpers.js';
+import { su, suJson } from './owner-pg-helpers.js';
 import { FIN_PG_ENABLED, loadFinFx, newBooking, collect, istDay, type FinFx } from './fin-pg-helpers.js';
 import { installConflict, uninstallConflict, insertAs, clearBuffers } from './fin-conflict-helpers.js';
 import { installCancel, uninstallCancel, farDay, openCancel, okR } from './fin-cancel-helpers.js';
@@ -34,6 +34,8 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 uçtan uca (server.ts + PG, FIN_CANCEL=on, 
   let fx: FinFx;
   const logs: string[] = [];
   const cal: string[] = [];
+  /** CONSTANTINE'e açılan rezervasyonlar: afterAll'da (fin kaldırıldıktan sonra) silinir — altın testler o teknede başka satır görmemeli. */
+  const constantineRows: string[] = [];
   let calFail = false;
   const sigBefore = { TERM: process.listeners('SIGTERM'), INT: process.listeners('SIGINT') };
   const SECRET = new TextEncoder().encode(process.env.JWT_SECRET!);
@@ -105,6 +107,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 uçtan uca (server.ts + PG, FIN_CANCEL=on, 
       if (FIN_PG_ENABLED) {
         uninstallConflict();
         uninstallCancel(true);
+        if (constantineRows.length) su(['-c', `delete from public.bookings where id in (${constantineRows.map((x) => `'${x}'`).join(',')})`]);
       }
     }
   });
@@ -209,6 +212,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 uçtan uca (server.ts + PG, FIN_CANCEL=on, 
     expect(empty.body.summary.forfeit_try).toBeUndefined();
     expect(empty.body.forfeits).toBeUndefined();
     const b = await newBooking(sql, { boat: fx.constantine, price: 1000, our_share: 800, date: D });
+    constantineRows.push(b);
     expect((await collect(sql, fx.u.partner, b, 1000)).ok).toBe(true);
     okR(await openCancel(sql, fx.u.sa, b, { refund_type: 'partial', refund_amount: '400', approve_now: true }));
     const r = await call('POST', '/functions/v1/settlement-snapshot', fx.u.partner, 'partner', { start: D, end: D });
@@ -219,6 +223,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 uçtan uca (server.ts + PG, FIN_CANCEL=on, 
     expect(Math.round(sum * 100) / 100).toBe(0);
     // 43: Geri alınmış iptalin kaporası yok; milat öncesi tur (2026-11-20) yükleyiciye girmez
     const b2 = await newBooking(sql, { boat: fx.constantine, price: 1000, our_share: 1000, date: D });
+    constantineRows.push(b2);
     expect((await collect(sql, fx.u.partner, b2, 500)).ok).toBe(true);
     const q2 = okR(await openCancel(sql, fx.u.sa, b2, { refund_type: 'none', approve_now: true }));
     const rv = await call('POST', `${F}/cancel/${q2.request.id}/revert`, fx.u.sa, 'super_admin', { reason: 'yanlışlıkla iptal', client_key: randomUUID() });
@@ -226,6 +231,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 uçtan uca (server.ts + PG, FIN_CANCEL=on, 
     const r2 = await call('POST', '/functions/v1/settlement-snapshot', fx.u.partner, 'partner', { start: D, end: D });
     expect(r2.body.summary.forfeit_count).toBe(1);
     const old = await newBooking(sql, { boat: fx.constantine, price: 1000, our_share: 1000, date: '2026-11-20' });
+    constantineRows.push(old);
     expect((await collect(sql, fx.u.partner, old, 500)).ok).toBe(true);
     okR(await openCancel(sql, fx.u.sa, old, { refund_type: 'none', approve_now: true }));
     const r3 = await call('POST', '/functions/v1/settlement-snapshot', fx.u.partner, 'partner', { start: '2026-11-20', end: '2026-11-20' });
