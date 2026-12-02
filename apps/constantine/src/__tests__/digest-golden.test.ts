@@ -3,9 +3,9 @@
  * Sabitlenen bugünkü formüller (snapshot değil, beklenen metin bu dosyada):
  *   tur satırı "kalan"        = deposit ise max(fiyat − kapora, 0), değilse gösterilmez        (digest-render.ts:293/312)
  *   geçmiş ödenmemiş satırı   = deposit ise fiyat − kapora (eksi olabilir), değilse fiyat        (:395)
- *   geçmiş ödenmemiş TOPLAM   = Σ (total_price_try − (deposit ise deposit_amount)) — kapora KURLA ÇEVRİLMEZ (:387)
- * Bilinen tutarsızlıklar (F2 düzeltir; o güne dek bu test kırılmamalı): EUR satırında kapora TL toplamından
- * € cinsinden düşülür (10800 − 50); fiyatsız deposit satırı ₺-2.500 basılır.
+ *   geçmiş ödenmemiş TOPLAM   = Σ (total_price_try − (deposit ise deposit_amount × kur)) — F2 (0031 ile birlikte, 2 Ara)
+ *     kaporayı rezervasyon kuruyla TL'ye çevirir: EUR satırı 10800 − 50×36 = 9000 (kur yoksa 1).
+ * Bilinen tutarsızlık (duruyor): fiyatsız deposit satırı ₺-2.500 basılır.
  * Kısmi girdi: F1 yansıtma kuralında 3 × 3000 kapora → deposit_amount = S = 9000, fiyat 15000 → kalan 6000.
  */
 import { describe, it, expect } from 'vitest';
@@ -18,7 +18,7 @@ const row = (o: Partial<DigestBookingRow> & Pick<DigestBookingRow, 'id' | 'date'
 
 const OVERDUE: DigestBookingRow[] = [
   row({ id: 'o1', date: '2026-11-28', guest_name: 'Golden O1', total_price: 15000, total_price_try: 15000, payment_status: 'deposit', deposit_amount: 9000 }),
-  row({ id: 'o2', date: '2026-11-27', guest_name: 'Golden O2', currency: 'EUR', total_price: 300, total_price_try: 10800, payment_status: 'deposit', deposit_amount: 50 }),
+  row({ id: 'o2', date: '2026-11-27', guest_name: 'Golden O2', currency: 'EUR', total_price: 300, total_price_try: 10800, exchange_rate: 36, payment_status: 'deposit', deposit_amount: 50 }),
   row({ id: 'o3', date: '2026-11-26', guest_name: 'Golden O3', total_price: 8000, total_price_try: 8000, payment_status: 'pending', deposit_amount: 0 }),
   row({ id: 'o4', date: '2026-11-25', guest_name: 'Golden O4', total_price: 0, total_price_try: 0, payment_status: 'deposit', deposit_amount: 2500 }),
 ];
@@ -44,7 +44,7 @@ const OVERDUE_TEXT = [
   '  27 Kas Cum · FX-CONSTANTINE · Golden O2 · €250 (5 gun)',
   '  26 Kas Per · FX-CONSTANTINE · Golden O3 · ₺8.000 (6 gun)',
   '  25 Kas Çar · FX-CONSTANTINE · Golden O4 · ₺-2.500 (7 gun)',
-  '  TOPLAM: ₺22.250',
+  '  TOPLAM: ₺20.500',
 ].join('\n');
 
 const TOUR_MONEY_LINES = [
@@ -57,7 +57,7 @@ describe.each(['partner', 'super_admin'] as const)('F0 günlük özet altın tes
   it('geçmiş ödenmemiş bölümü ve toplamı birebir', () => {
     const r = render(role);
     expect(r.text).toContain(OVERDUE_TEXT);
-    expect(r.html).toContain('Toplam: ₺22.250');
+    expect(r.html).toContain('Toplam: ₺20.500');
   });
 
   it('bugünkü turlarda "kalan" = max(fiyat − kapora, 0); tahmini ciro Σ total_price_try', () => {
