@@ -19,6 +19,9 @@ describe.skipIf(!FIN_PG_ENABLED)('F6 ortaklık yazma yolu ve bekçiler (gerçek 
   let A = '';
   let B = '';
   const suffix = randomUUID().slice(0, 8);
+  /** Bu dosyanın yazmalarından önceki son audit.change id'si: FX-ALPHA kalıcı fikstür, eski koşuların
+   *  (ör. settlement-golden-partnership-pg'nin aktörsüz postgres yazmaları) denetim satırları silinemez. */
+  let auditFloor = 0;
 
   beforeAll(async () => {
     installPartnership();
@@ -29,6 +32,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F6 ortaklık yazma yolu ve bekçiler (gerçek 
     A = fx.u.partner;
     B = fx.u.accountant;
     setOwner(owner);
+    auditFloor = suJson<number>('select coalesce(max(id), 0) from audit.change');
   });
   afterAll(async () => {
     if (!sql) return;
@@ -91,7 +95,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F6 ortaklık yazma yolu ve bekçiler (gerçek 
       ['2026-07-01', '2026-07-14', B, [[A, 50, 1], [B, 50, 2]]], ['2026-07-15', null, A, [[A, 60, 1], [B, 40, 2]]]]);
     expect(list.writable_boats.length).toBeGreaterThanOrEqual(3);
     const actors = suJson<string[]>(`select json_agg(distinct actor_id) from audit.change where table_schema = 'fin'
-      and table_name in ('partnership','settlement_rule') and new_values->>'boat_id' = '${fx.alpha}'`);
+      and table_name in ('partnership','settlement_rule') and new_values->>'boat_id' = '${fx.alpha}' and id > ${auditFloor}`);
     expect(actors).toEqual([owner]);
   });
 
