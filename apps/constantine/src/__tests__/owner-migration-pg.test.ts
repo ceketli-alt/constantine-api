@@ -3,14 +3,18 @@
  * Sürüm 10: KVKK 0028'e ayrıldı (açılışa dahil değil). Döngü 0024–0028; down sırası 0028 → 0027 → 0026 → 0025 → 0024
  * (0025 down, 0028 kuruluyken durur). 0028'siz kurulum ve 0028 up/down/up: owner-kvkk-split-pg.test.ts.
  *
+ * Sürüm 10 düzeltmesi: CANLIYA-ALMA-SAHIP Adım 2 sorgusu migration'ın kendi audit.* satırlarını saymaz (yalnız public +
+ * actor_kind='user'); eski sorgu UI yazması olmadan da ≥ 1 veriyordu.
+ *
  * Migration'lar süper kullanıcıyla (canlıdaki gibi `sudo -u postgres psql`, set role yok). Dosya sonunda 0024–0028
  * UYGULANMIŞ ve crm_owner BOŞ bırakılır (diğer PG dosyaları buna güvenir). PG koşusu --no-file-parallelism.
  */
 import { describe, it, expect, afterAll } from 'vitest';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { MIG } from './docs-pg-helpers.js';
-import { OWNER_PG_ENABLED, su, suJson, suDumpSchema, setOwner, clearOwner } from './owner-pg-helpers.js';
+import { randomUUID } from 'node:crypto';
+import { MIG, openPg } from './docs-pg-helpers.js';
+import { OWNER_PG_ENABLED, su, suJson, suDumpSchema, setOwner, clearOwner, commitAs } from './owner-pg-helpers.js';
 
 const f = (n: string) => path.join(MIG, n);
 const UP = ['0024_owner_identity.sql', '0025_audit_core.sql', '0026_owner_guards.sql', '0027_owner_undo.sql', '0028_kvkk.sql'];
@@ -130,6 +134,36 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper
     } finally {
       up();
     }
+  });
+
+  it('Sürüm 10 düzeltmesi: Adım 2 sorgusu migration satırlarıyla geçmez, yalnız kullanıcı (UI) yazmasıyla geçer', async () => {
+    // CANLIYA-ALMA-SAHIP-v8 (düzeltilmiş) Adım 2; eski sorgu: table_schema / actor_kind süzgeci yoktu
+    const ESKI = `select to_json(count(*)) from audit.change where tx_time > now() - interval '5 minutes'`;
+    const YENI = `select to_json(count(*)) from audit.change where table_schema = 'public' and actor_kind = 'user' and tx_time > now() - interval '5 minutes'`;
+    clearOwner();
+    down();
+    const sql = await openPg(2);
+    const t = randomUUID();
+    const t0 = randomUUID();
+    try {
+      su(['-f', f('0024_owner_identity.sql')]);
+      su(['-f', f('0025_audit_core.sql')]);
+      expect(suJson<number>(ESKI)).toBeGreaterThan(0);   // eski sorgu UI yazması olmadan da geçiyordu (guarded_object satırları)
+      expect(suJson<number>(YENI)).toBe(0);
+      // sistem yazması (claim'siz) da saymaz
+      su(['-c', `insert into public.tasks(id, title, boat_id) select '${t0}', 'Adim2-sistem', id from public.boats where name = 'FX-ALPHA'`]);
+      expect(suJson<number>(`select to_json(count(*)) from audit.change where row_key = '${t0}' and actor_kind = 'system'`)).toBe(1);
+      expect(suJson<number>(YENI)).toBe(0);
+      const sa = suJson<string>(`select to_json(id) from public.profiles where email = 'fx-sa@example.invalid'`);
+      const boat = suJson<string>(`select to_json(id) from public.boats where name = 'FX-ALPHA'`);
+      await commitAs(sql, sa, (tx) => tx.unsafe(`insert into tasks(id, title, boat_id) values ($1::uuid, 'Adim2', $2::uuid)`, [t, boat]) as Promise<any[]>);
+      expect(suJson<number>(YENI)).toBe(1);
+    } finally {
+      await sql`delete from tasks where id in (${t}::uuid, ${t0}::uuid)`;
+      await sql.end({ timeout: 5 });
+      up();
+    }
+    expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
   });
 
   it('R11 döküm gidiş-dönüşü: 0024–0028 sonrası şema yeni boş DB\'ye (crm_audit rolü var) ON_ERROR_STOP ile yüklenir', () => {

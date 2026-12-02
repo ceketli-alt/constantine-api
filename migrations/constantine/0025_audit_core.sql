@@ -22,6 +22,7 @@
 --      inceleme ve onayla uygulanır). Burada yalnız audit.change.pii_redacted_cols sütunu var (0028 yokken hep '{}'):
 --      0028 bir değeri "[silindi]" yaparsa işaretler; 0027 geri alması bu sütuna bakar. Sütun 0028 down'da kalır, böylece
 --      0028 geri alınsa da daha önce silinmiş değerler geri yazılmaz. trg_deleted_records_guard 0016'daki gibi kalır.
+--      0028 kuruluyken yeniden çalıştırılırsa forbid_mutation'ın KVKK gövdesine ve korunan nesne satırına dokunmaz.
 --
 -- NE ZAMAN DEVREYE GİRER: uygulandığı anda kayıt başlar (sahip satırından bağımsız, K4). Hiçbir kullanıcının
 -- yetkisi değişmez. Veri değişmez.
@@ -37,6 +38,18 @@ do $$ begin
   if to_regprocedure('public.app_claim_state()') is null or to_regclass('public.crm_owner') is null then
     raise exception '0025: önkoşul yok (0024)';
   end if;
+end $$;
+
+-- Sürüm 10 düzeltmesi: 0028 (KVKK) kuruluyken 0025 yeniden çalışırsa audit.forbid_mutation'ın KVKK gövdesine ve
+-- korunan nesne satırına ('0028') dokunmaz (eskiden deliksiz gövde yazılıp satır '0025' oluyordu; _guard_broken
+-- bunu görmüyordu, KVKK silmesi de düşüyordu). Ölçüt 0025 down'daki ile aynı.
+do $$ begin
+  perform set_config('cy.kvkk_kurulu',
+    case when to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') is not null
+           or to_regclass('audit.kvkk_redaction') is not null
+           or to_regprocedure('audit._only_redacted(jsonb,jsonb)') is not null
+           or exists (select 1 from pg_proc p where p.oid = to_regprocedure('audit.forbid_mutation()') and p.prosrc ~ 'kvkk_redacting')
+         then '1' else '0' end, true);
 end $$;
 
 create schema if not exists audit authorization crm_audit;
@@ -300,6 +313,13 @@ $$;
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Değişmezlik
 -- ─────────────────────────────────────────────────────────────────────────────
+-- 0028 kuruluysa atlanır (gövde 0028'in; 0028 down bu gövdeyi aynen geri yazar).
+do $do$ begin
+  if current_setting('cy.kvkk_kurulu') = '1' then
+    raise notice '0025: 0028 (KVKK) kurulu; audit.forbid_mutation KVKK gövdesiyle bırakıldı';
+    return;
+  end if;
+  execute $f$
 create or replace function audit.forbid_mutation() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
@@ -309,7 +329,9 @@ begin
   end if;
   raise exception 'Değişiklik geçmişi değiştirilemez (%).', tg_table_name
     using errcode = '42501', constraint = 'crm_guard_owner_audit';
-end $$;
+end $$
+$f$;
+end $do$;
 
 create or replace function audit.forbid_truncate() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
@@ -695,6 +717,8 @@ begin
     'audit._guard_broken_touching(boolean,oid[],oid[],oid[])', 'audit.forbid_mutation()',
     'audit.forbid_truncate()', 'audit.log_change()', 'audit.log_denied(uuid,text,text,text,text,integer)',
     'audit.ddl_guard()'] loop
+    -- 0028 kuruluysa forbid_mutation satırı 0028'in (iz ve etiket aynen kalır)
+    continue when v_ev = 'audit.forbid_mutation()' and current_setting('cy.kvkk_kurulu') = '1';
     perform audit._guard_put('function', 'audit', v_ev, '0025');
   end loop;
 end $$;

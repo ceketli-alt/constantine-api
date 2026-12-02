@@ -7,6 +7,8 @@
  *   K10-2  0028 up → down → up: down sonrası `pg_dump -s` ve guarded_object 0028'siz kurulumla birebir, drg gövdesi 0016;
  *          ikinci up ilk up ile birebir. 0028 up iki kez çalıştırılabilir.
  *   K10-3  0028 ile "[silindi]" yapılmış değer 0028 geri alınınca da geri yazılmaz (pii_redacted_cols 0025'te kalır).
+ *   K10-4  (Sürüm 10 düzeltmesi) 0028 kuruluyken 0025 (ve 0024–0027) yeniden çalıştırılırsa forbid_mutation'ın KVKK gövdesi
+ *          ve korunan nesne satırı ('0028') yerinde kalır; şema birebir; KVKK silmesi çalışır (rollback'li).
  *
  * Migration'lar süper kullanıcıyla. Dosya sonunda 0024–0028 UYGULANMIŞ ve crm_owner BOŞ (diğer PG dosyaları buna güvenir).
  * PG koşusu --no-file-parallelism. Kişiler sentetik (@test.invalid).
@@ -15,6 +17,8 @@ import { describe, it, expect, afterAll } from 'vitest';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import type postgres from 'postgres';
 import { MIG, PG_URL, openPg } from './docs-pg-helpers.js';
 import { OWNER_PG_ENABLED, OPS, su, suJson, suDumpSchema, setOwner, clearOwner, commitAs } from './owner-pg-helpers.js';
@@ -207,5 +211,52 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 10: KVKK 0028 ayrımı (g
       up28();
     }
     expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
+  });
+
+  it('K10-4 0028 kuruluyken 0025 yeniden çalışırsa KVKK deliği ve korunan nesne satırı yerinde kalır; KVKK silmesi çalışır', () => {
+    expect(suJson(`select to_json(to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)')::text)`)).not.toBeNull();
+    const fm = () => suJson<any>(`select json_build_object('kvkk', p.prosrc ~ 'kvkk_redacting', 'by',
+        (select added_by from audit.guarded_object where kind = 'function' and name = 'audit.forbid_mutation()'))
+      from pg_proc p where p.oid = 'audit.forbid_mutation()'::regprocedure`);
+    expect(fm()).toEqual({ kvkk: true, by: '0028' });
+    // KVKK silmesi gerçekten çalışır (her şey rollback: kvkk_redaction'a kalıcı satır yazılmaz)
+    const redactWorks = () => {
+      const L = randomUUID();
+      const dir = mkdtempSync(path.join(os.tmpdir(), 'k10-4-'));
+      try {
+        const file = path.join(dir, 'k.sql');
+        writeFileSync(file, `begin;
+          insert into public.leads(id, type, segment, company_name, source, primary_contact_name, notes)
+            values ('${L}', 'other', 'other', 'K10-4', 'K10-4', 'Kisi K10-4', 'not 1');
+          update public.leads set notes = 'not 2 Kisi K10-4' where id = '${L}';
+          select audit.kvkk_redact('leads', '${L}', true, false, 'T-K10-4') is not null;
+          select json_build_object('log', (select count(*) from audit.kvkk_redaction where ref = 'T-K10-4'),
+            'red', (select count(*) from audit.change where table_name = 'leads' and row_key = '${L}' and pii_redacted_cols <> '{}'));
+          rollback;
+`);
+        const r = su(['-At', '-f', file], true);
+        expect(r.status, r.stderr).toBe(0);
+        const out = r.stdout.trim().split('\n').filter((l) => l.startsWith('{'));
+        expect(JSON.parse(out[out.length - 1]!)).toEqual({ log: 1, red: 2 });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+      expect(suJson<number>(`select count(*) from audit.kvkk_redaction where ref = 'T-K10-4'`)).toBe(0);
+      expect(suJson<number>(`select count(*) from public.leads where id = '${L}'`)).toBe(0);
+    };
+    redactWorks();
+    const dump = suDumpSchema();
+    const g = strip(guards());
+    su(['-f', f('0025_audit_core.sql')]);   // yalnız 0025 yeniden
+    expect(fm()).toEqual({ kvkk: true, by: '0028' });
+    expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
+    redactWorks();
+    coreUp();   // 0024–0027 hepsi yeniden
+    expect(fm()).toEqual({ kvkk: true, by: '0028' });
+    expect(suDumpSchema()).toBe(dump);
+    expect(strip(guards())).toEqual(g);
+    expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
+    expect(drgMd5()).not.toBe(DRG_0016_MD5);
+    redactWorks();
   });
 });
