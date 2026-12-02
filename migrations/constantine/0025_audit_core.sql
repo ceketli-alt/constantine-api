@@ -18,6 +18,13 @@
 --      silinir, fonksiyon gövdesi değişir ya da tablo düşerse ve session_user postgres değilse DDL geri alınır.
 --      Sürüm 4 (OWN-P2): yalnız DDL'in DOKUNDUĞU korunan nesnelere bakar; ilgisiz DDL (CREATE TEMP TABLE …) geçer.
 --   5  audit.log_denied(): reddedilen sahip işlemleri (API, OWNER_LAYER=on) yalnız ekleme.
+--   6  (Sürüm 5, S5) KVKK bakım komutu: audit.kvkk_redact(tablo, id, uygula, arşiv, ref) — yalnız sunucuda postgres
+--      (ops/kvkk-redact.sql). Kişisel alan listesi audit.kvkk_pii_cols(). Geçmişteki (audit.change) ve isteğe bağlı
+--      silinen kayıt arşivindeki (deleted_records.row_data) değerler "[silindi]" olur, satırlar kalır;
+--      audit.change.pii_redacted_cols işaretlenir (geri alma bu değerleri geri yazmaz, 0027). İşlem
+--      audit.kvkk_redaction'a yazılır. Değişmezlik kuralı yalnız bu yol için delinir: forbid_mutation ve
+--      trg_deleted_records_guard yalnız session_user = postgres + audit.kvkk_redacting = '1' + yalnız "[silindi]"
+--      değiştirmesi (deleted_records'ta ayrıca current_user = crm_audit) iken geçirir.
 --
 -- NE ZAMAN DEVREYE GİRER: uygulandığı anda kayıt başlar (sahip satırından bağımsız, K4). Hiçbir kullanıcının
 -- yetkisi değişmez. Veri değişmez.
@@ -123,8 +130,12 @@ create table if not exists audit.change (
   client_batch  uuid,
   undo_batch_id bigint,
   undo_of       bigint,
-  config_missing boolean not null default false
+  config_missing boolean not null default false,
+  -- Sürüm 5 (S5): KVKK redaksiyonuyla değeri "[silindi]" yapılan kişisel sütunlar (audit.kvkk_redact). Geri alma bu
+  -- sütunların "[silindi]" tarafını geri yazmaz (0027: redacted_values + accept_loss).
+  pii_redacted_cols text[] not null default '{}'
 );
+alter table audit.change add column if not exists pii_redacted_cols text[] not null default '{}';
 create index if not exists change_row   on audit.change (table_name, row_key, id desc);
 create index if not exists change_tx    on audit.change (txid);
 create index if not exists change_actor on audit.change (actor_id, id desc) where actor_id is not null;
@@ -152,10 +163,25 @@ create table if not exists audit.alert (
   detail jsonb not null
 );
 
+-- Sürüm 5 (S5): KVKK redaksiyonu kaydı (yalnız ekleme). Kişi yazılmaz: işlem her zaman sunucuda postgres'tir.
+create table if not exists audit.kvkk_redaction (
+  id bigint generated always as identity primary key,
+  at timestamptz not null default now(),
+  actor text not null default 'server' check (actor = 'server'),
+  table_name text not null,
+  record_id uuid not null,
+  ref text,                        -- talep numarası (yalnız [A-Za-z0-9._:/-], kişisel veri değil)
+  archive_included boolean not null,
+  change_rows int not null,        -- değeri değişen audit.change satırı
+  change_values int not null,      -- "[silindi]" yapılan değer
+  archive_rows int not null,       -- değeri değişen deleted_records satırı
+  detail jsonb not null            -- {tables:{<tablo>:{keys, rows, values}}, archive:{rows, values}}
+);
+
 do $$
 declare t text;
 begin
-  foreach t in array array['tracked_table','guarded_object','undo_batch','undo_calendar','change','denied_attempt','alert'] loop
+  foreach t in array array['tracked_table','guarded_object','undo_batch','undo_calendar','change','denied_attempt','alert','kvkk_redaction'] loop
     execute format('alter table audit.%I owner to crm_audit', t);
     execute format('revoke all on audit.%I from public, constantine_user, crm_rest', t);
   end loop;
@@ -292,12 +318,37 @@ $$;
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Değişmezlik
 -- ─────────────────────────────────────────────────────────────────────────────
+-- Sürüm 5 (S5): b, a'dan yalnız bazı değerlerin "[silindi]" yapılmasıyla mı elde edilmiş (anahtar kümesi aynı).
+create or replace function audit._only_redacted(a jsonb, b jsonb) returns boolean
+language sql immutable set search_path = pg_catalog, pg_temp as $$
+  select case
+    when a is null or b is null or jsonb_typeof(a) <> 'object' or jsonb_typeof(b) <> 'object' then a is not distinct from b
+    else (select coalesce(array_agg(k order by k), '{}') from jsonb_object_keys(a) k)
+           = (select coalesce(array_agg(k order by k), '{}') from jsonb_object_keys(b) k)
+     and not exists (select 1 from jsonb_each(b) e where e.value is distinct from (a -> e.key) and e.value <> '"[silindi]"'::jsonb)
+  end
+$$;
+
 create or replace function audit.forbid_mutation() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
   if tg_table_name in ('tracked_table', 'guarded_object') and session_user = 'postgres' then
     if tg_level = 'ROW' then return coalesce(new, old); end if;
     return null;
+  end if;
+  -- Sürüm 5 (S5): KVKK redaksiyonu — tek delik. Yalnız postgres oturumu (audit.kvkk_redact; UPDATE yetkisi zaten yalnız
+  -- crm_audit ve süper kullanıcıda), yalnız audit.change UPDATE'i, yalnız değerlerin "[silindi]" yapılması ve
+  -- pii_redacted_cols'un büyümesi; diğer her sütun aynı kalmalı.
+  if tg_table_name = 'change' and tg_op = 'UPDATE' and tg_level = 'ROW' then
+    if session_user = 'postgres' and coalesce(current_setting('audit.kvkk_redacting', true), '') = '1' then
+      if (to_jsonb(new) - array['old_values', 'new_values', 'pii_redacted_cols'])
+           = (to_jsonb(old) - array['old_values', 'new_values', 'pii_redacted_cols'])
+         and audit._only_redacted(old.old_values, new.old_values)
+         and audit._only_redacted(old.new_values, new.new_values)
+         and old.pii_redacted_cols <@ new.pii_redacted_cols then
+        return new;
+      end if;
+    end if;
   end if;
   raise exception 'Değişiklik geçmişi değiştirilemez (%).', tg_table_name
     using errcode = '42501', constraint = 'crm_guard_owner_audit';
@@ -518,6 +569,228 @@ language sql security definer set search_path = pg_catalog, pg_temp as $$
           left(coalesce(p_constraint, '?'), 128), greatest(coalesce(p_repeat, 1), 1))
 $$;
 
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Sürüm 5 (S5): KVKK bakım komutu (yalnız sunucuda postgres; ops/kvkk-redact.sql)
+-- ─────────────────────────────────────────────────────────────────────────────
+
+-- Kişisel alan listesi (tablo bazında, açık). Değiştirmek migration ister (fonksiyon guarded_object'te sabit).
+-- Bilerek DIŞARIDA: unsubscribes.identifier (abonelikten çıkma kaydı gönderimi engellemek için tutulur; İYS/KVKK
+-- yasal yükümlülük), tasks (personel işi; gerekirse ayrıca ele alınır), profiles (personel; KVKK talebi kapsamı
+-- müşteri/aday), app_config anahtar adları (§5.5).
+create or replace function audit.kvkk_pii_cols()
+returns table(table_schema text, table_name text, cols text[], note text)
+language sql immutable set search_path = pg_catalog, pg_temp as $$
+  values
+    ('public', 'leads', array['company_name', 'legal_name', 'tax_no', 'website', 'instagram_handle', 'primary_contact_name',
+       'primary_contact_role', 'primary_contact_phone', 'primary_contact_email', 'address', 'notes', 'custom_fields',
+       'source_meta', 'opted_out_reason'], 'aday / müşteri: ad, unvan, vergi no, iletişim, adres, not, serbest alanlar'),
+    ('public', 'deals', array['title', 'notes'], 'adayın fırsatı: başlık ve not'),
+    ('public', 'email_threads', array['subject'], 'adayın yazışması: konu'),
+    ('public', 'email_messages', array['from_email', 'from_name', 'to_email', 'cc_emails', 'subject', 'body_html', 'body_text',
+       'raw_payload', 'in_reply_to', 'message_id_header', 'bounce_reason'], 'adayın e-postaları: adresler, ad, konu, gövde, ham yük'),
+    ('public', 'campaign_targets', array['subject_override', 'body_text_override', 'error'], 'kampanya hedefi: kişiye özel metin'),
+    ('public', 'bookings', array['guest_name', 'contact', 'notes', 'rejection_reason', 'collection_skip_note'], 'rezervasyon: misafir adı, iletişim, notlar'),
+    ('public', 'booking_extras', array['note'], 'rezervasyon ekstrası: not'),
+    ('public', 'agency_requests', array['guest_name', 'contact_name', 'contact_info', 'notes'], 'acente talebi: misafir ve iletişim'),
+    ('public', 'boat_owners', array['name', 'phone', 'email', 'notes'], 'tekne sahibi: ad ve iletişim'),
+    ('public', 'activity_events', array['metadata'], 'kaydın olayları: metadata (misafir adı, açıklama)')
+$$;
+
+-- v'deki p_cols anahtarlarından değeri boş olmayanlar (NULL, "", {}, [] ve zaten "[silindi]" sayılmaz).
+create or replace function audit._kvkk_hits(v jsonb, p_cols text[]) returns text[]
+language sql immutable set search_path = pg_catalog, pg_temp as $$
+  select case when v is null or jsonb_typeof(v) <> 'object' then '{}'::text[] else
+    coalesce((select array_agg(k order by k) from unnest(p_cols) k
+               where v ? k and not ((v -> k) = any(array['null', '""', '{}', '[]', '"[silindi]"']::jsonb[]))), '{}') end
+$$;
+
+create or replace function audit._kvkk_scrub(v jsonb, p_cols text[]) returns jsonb
+language sql immutable set search_path = pg_catalog, pg_temp as $$
+  select case when v is null or jsonb_typeof(v) <> 'object' then v else
+    v || coalesce((select jsonb_object_agg(k, '[silindi]'::text) from unnest(audit._kvkk_hits(v, p_cols)) k), '{}') end
+$$;
+
+-- Kaydın ve bağlı kayıtlarının geçmişteki anahtarları: {<tablo>: [row_key, ...]}. Bağlar geçmişten (D satırları tüm
+-- satırı taşır) ve gerektiğinde canlı tablodan (yalnız id/lead_id sütunu) bulunur.
+create or replace function audit._kvkk_targets(p_table text, p_id uuid) returns jsonb
+language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
+declare
+  k text := p_id::text;
+  v_deals text[]; v_threads text[]; v_msgs text[]; v_ct text[]; v_ex text[]; v_ar text[]; v_ev text[];
+  v_res jsonb;
+begin
+  v_res := jsonb_build_object(p_table, jsonb_build_array(k));
+  if p_table = 'leads' then
+    select coalesce(array_agg(distinct c.row_key), '{}') into v_deals from audit.change c
+     where c.table_schema = 'public' and c.table_name = 'deals' and k in (c.new_values ->> 'lead_id', c.old_values ->> 'lead_id');
+    select coalesce(array_agg(distinct x), '{}') into v_threads from (
+      select c.row_key as x from audit.change c
+       where c.table_schema = 'public' and c.table_name = 'email_threads' and k in (c.new_values ->> 'lead_id', c.old_values ->> 'lead_id')
+      union select t.id::text from public.email_threads t where t.lead_id = p_id) s;
+    select coalesce(array_agg(distinct c.row_key), '{}') into v_msgs from audit.change c
+     where c.table_schema = 'public' and c.table_name = 'email_messages'
+       and coalesce(c.old_values ->> 'thread_id', c.new_values ->> 'thread_id') = any(v_threads);
+    select coalesce(array_agg(distinct c.row_key), '{}') into v_ct from audit.change c
+     where c.table_schema = 'public' and c.table_name = 'campaign_targets' and k in (c.new_values ->> 'lead_id', c.old_values ->> 'lead_id');
+    v_res := v_res || jsonb_build_object('deals', to_jsonb(v_deals), 'email_threads', to_jsonb(v_threads),
+                                         'email_messages', to_jsonb(v_msgs), 'campaign_targets', to_jsonb(v_ct));
+    v_ev := array[k] || v_deals;
+  elsif p_table = 'bookings' then
+    select coalesce(array_agg(distinct x), '{}') into v_ex from (
+      select c.row_key as x from audit.change c
+       where c.table_schema = 'public' and c.table_name = 'booking_extras' and k in (c.new_values ->> 'booking_id', c.old_values ->> 'booking_id')
+      union select d.record_id::text from public.deleted_records d
+       where d.table_name = 'booking_extras' and d.row_data ->> 'booking_id' = k and d.record_id is not null) s;
+    select coalesce(array_agg(distinct c.row_key), '{}') into v_ar from audit.change c
+     where c.table_schema = 'public' and c.table_name = 'agency_requests'
+       and k in (c.new_values ->> 'converted_booking_id', c.old_values ->> 'converted_booking_id');
+    v_res := v_res || jsonb_build_object('booking_extras', to_jsonb(v_ex), 'agency_requests', to_jsonb(v_ar));
+    v_ev := array[k] || v_ex;
+  else
+    v_ev := array[k];
+  end if;
+  select coalesce(array_agg(distinct c.row_key), '{}') into v_ev from audit.change c
+   where c.table_schema = 'public' and c.table_name = 'activity_events'
+     and coalesce(c.old_values ->> 'target_id', c.new_values ->> 'target_id') = any(v_ev);
+  return v_res || jsonb_build_object('activity_events', to_jsonb(v_ev));
+end $$;
+
+-- KVKK silme talebi: kaydın geçmişteki kişisel değerlerini "[silindi]" yapar (satırlar kalır).
+--   p_table   : leads | bookings | agency_requests | boat_owners
+--   p_apply   : false → kuru çalıştırma (yalnız sayım, hiçbir şey yazılmaz); true → uygula + audit.kvkk_redaction
+--   p_archive : true → deleted_records.row_data'daki kopya da (bookings / booking_extras arşivi)
+--   p_ref     : talep numarası (isteğe bağlı; kişisel veri yazılmaz, yalnız [A-Za-z0-9._:/-]{1,64})
+-- Yalnız session_user = postgres (sunucu). EXECUTE kimseye verilmez (constantine_user, crm_rest, API çağıramaz).
+create or replace function audit.kvkk_redact(p_table text, p_id uuid, p_apply boolean, p_archive boolean, p_ref text)
+returns jsonb
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+declare
+  v_targets jsonb;
+  v_t text;
+  v_keys text[];
+  v_cols text[];
+  r record;
+  v_hits text[];
+  v_n int;
+  v_rows int; v_vals int;
+  v_tot_rows int := 0; v_tot_vals int := 0;
+  v_ar_rows int := 0; v_ar_vals int := 0;
+  v_detail jsonb := '{}';
+  v_log bigint;
+begin
+  if session_user <> 'postgres' then
+    raise exception 'KVKK redaksiyonu yalnız sunucuda postgres olarak çalışır (ops/kvkk-redact.sql).'
+      using errcode = '42501', constraint = 'crm_guard_owner_kvkk';
+  end if;
+  if p_table is null or p_table not in ('leads', 'bookings', 'agency_requests', 'boat_owners') then
+    raise exception 'KVKK: desteklenmeyen tablo: % (leads, bookings, agency_requests, boat_owners)', p_table;
+  end if;
+  if p_id is null then raise exception 'KVKK: kayıt id gerekli'; end if;
+  if p_ref is not null and p_ref !~ '^[A-Za-z0-9._:/-]{1,64}$' then
+    raise exception 'KVKK: ref yalnız talep numarası olabilir ([A-Za-z0-9._:/-], en çok 64; kişisel veri yazmayın)';
+  end if;
+  -- Geri alma ile aynı kilit: önizleme/uygulama sırasında geçmiş değişmesin.
+  perform pg_advisory_xact_lock(hashtextextended('cy-owner-undo', 0));
+
+  v_targets := audit._kvkk_targets(p_table, p_id);
+  if coalesce(p_apply, false) then perform set_config('audit.kvkk_redacting', '1', true); end if;
+
+  for v_t, v_cols in select p.table_name, p.cols from audit.kvkk_pii_cols() p where p.table_schema = 'public' order by p.table_name loop
+    continue when not (v_targets ? v_t);
+    v_keys := array(select jsonb_array_elements_text(v_targets -> v_t));
+    v_rows := 0; v_vals := 0;
+    for r in select c.id, c.old_values, c.new_values, c.pii_redacted_cols from audit.change c
+              where c.table_schema = 'public' and c.table_name = v_t and c.row_key = any(v_keys)
+              order by c.id loop
+      v_hits := audit._kvkk_hits(r.old_values, v_cols) || audit._kvkk_hits(r.new_values, v_cols);
+      v_n := cardinality(v_hits);
+      continue when v_n = 0;
+      v_rows := v_rows + 1; v_vals := v_vals + v_n;
+      if coalesce(p_apply, false) then
+        update audit.change c
+           set old_values = audit._kvkk_scrub(r.old_values, v_cols),
+               new_values = audit._kvkk_scrub(r.new_values, v_cols),
+               pii_redacted_cols = array(select distinct x from unnest(r.pii_redacted_cols || v_hits) x order by 1)
+         where c.id = r.id;
+      end if;
+    end loop;
+    v_detail := v_detail || jsonb_build_object(v_t, jsonb_build_object('keys', cardinality(v_keys), 'rows', v_rows, 'values', v_vals));
+    v_tot_rows := v_tot_rows + v_rows; v_tot_vals := v_tot_vals + v_vals;
+
+    -- Silinen kayıt arşivi (isteğe bağlı): aynı kayıtların row_data kopyası.
+    if coalesce(p_archive, false) and v_t in ('bookings', 'booking_extras') then
+      for r in select d.id, d.row_data from public.deleted_records d
+                where d.table_name = v_t and d.record_id::text = any(v_keys) order by d.id loop
+        v_n := cardinality(audit._kvkk_hits(r.row_data, v_cols));
+        continue when v_n = 0;
+        v_ar_rows := v_ar_rows + 1; v_ar_vals := v_ar_vals + v_n;
+        if coalesce(p_apply, false) then
+          update public.deleted_records d set row_data = audit._kvkk_scrub(r.row_data, v_cols) where d.id = r.id;
+        end if;
+      end loop;
+    end if;
+  end loop;
+
+  if coalesce(p_apply, false) then
+    perform set_config('audit.kvkk_redacting', '', true);
+    insert into audit.kvkk_redaction(table_name, record_id, ref, archive_included, change_rows, change_values, archive_rows, detail)
+    values (p_table, p_id, p_ref, coalesce(p_archive, false), v_tot_rows, v_tot_vals, v_ar_rows,
+            jsonb_build_object('tables', v_detail, 'archive', jsonb_build_object('rows', v_ar_rows, 'values', v_ar_vals)))
+    returning id into v_log;
+  end if;
+
+  return jsonb_strip_nulls(jsonb_build_object(
+    'mode', case when coalesce(p_apply, false) then 'applied' else 'dry_run' end,
+    'table', p_table, 'record_id', p_id, 'tables', v_detail,
+    'change_rows', v_tot_rows, 'change_values', v_tot_vals,
+    'archive', jsonb_build_object('included', coalesce(p_archive, false), 'rows', v_ar_rows, 'values', v_ar_vals),
+    'log_id', v_log));
+end $$;
+
+-- deleted_records erişimi (yalnız kvkk_redact için): row_data güncelleme + yazışmanın lead bağı (canlı).
+grant update (row_data) on public.deleted_records to crm_audit;
+grant select (id, lead_id) on public.email_threads to crm_audit;
+
+-- Silinen kayıt arşivi koruması (0016) + Sürüm 5 (S5) tek delik: yalnız audit.kvkk_redact (current_user = crm_audit,
+-- session_user = postgres, audit.kvkk_redacting = '1') ve yalnız row_data değerlerinin "[silindi]" yapılması.
+-- Fonksiyon constantine_user'da kalır; gövde guarded_object'te sabit (DDL bekçisi). Down 0016 gövdesini aynen yazar.
+create or replace function public.trg_deleted_records_guard()
+ returns trigger
+ language plpgsql
+ set search_path to 'public'
+as $function$
+begin
+  if tg_op = 'DELETE' then
+    raise exception 'Silinen kayıt arşivi silinemez';
+  end if;
+  -- İç içe: audit._only_redacted yalnız crm_audit bağlamında çağrılır (başka rolün EXECUTE yetkisi yok).
+  if current_user = 'crm_audit' and session_user = 'postgres' then
+    if current_setting('audit.kvkk_redacting', true) = '1'
+       and new.table_name is not distinct from old.table_name
+       and new.record_id is not distinct from old.record_id
+       and new.deleted_by is not distinct from old.deleted_by
+       and new.deleted_role is not distinct from old.deleted_role
+       and new.deleted_at is not distinct from old.deleted_at
+       and new.restored_at is not distinct from old.restored_at
+       and new.restored_by is not distinct from old.restored_by then
+      if audit._only_redacted(old.row_data, new.row_data) then
+        return new;
+      end if;
+    end if;
+  end if;
+  if current_setting('cy.restoring', true) is distinct from '1'
+     or new.table_name is distinct from old.table_name
+     or new.record_id is distinct from old.record_id
+     or new.row_data is distinct from old.row_data
+     or new.deleted_by is distinct from old.deleted_by
+     or new.deleted_role is distinct from old.deleted_role
+     or new.deleted_at is distinct from old.deleted_at then
+    raise exception 'Silinen kayıt arşivi değiştirilemez (geri almak için restore_deleted_record)';
+  end if;
+  return new;
+end;
+$function$;
+
 -- DDL bekçisi (§5.6). Sürüm 4 (OWN-P2): yalnız bu DDL'in dokunduğu nesnelere bakar (pg_event_trigger_ddl_commands /
 -- pg_event_trigger_dropped_objects ∩ guarded_object). postgres'in daha önce bozduğu bir korunan nesne, ona dokunmayan
 -- DDL'i (ör. CREATE TEMP TABLE r (LIKE public.bookings)) düşürmez; o nesneye (ya da tablosuna) dokunan DDL yine düşer.
@@ -568,7 +841,8 @@ begin
     'audit._guard_put(text,text,text,text)', 'audit._guard_is_broken(audit.guarded_object)', 'audit._guard_broken()',
     'audit._guard_broken_touching(boolean,oid[],oid[],oid[])', 'audit.forbid_mutation()',
     'audit.forbid_truncate()', 'audit.log_change()', 'audit.log_denied(uuid,text,text,text,text,integer)',
-    'audit.ddl_guard()'] loop
+    'audit.ddl_guard()', 'audit._only_redacted(jsonb,jsonb)', 'audit.kvkk_pii_cols()', 'audit._kvkk_hits(jsonb,text[])',
+    'audit._kvkk_scrub(jsonb,text[])', 'audit._kvkk_targets(text,uuid)', 'audit.kvkk_redact(text,uuid,boolean,boolean,text)'] loop
     execute format('alter function %s owner to crm_audit', f);
     execute format('revoke all on function %s from public', f);
   end loop;
@@ -664,7 +938,7 @@ begin
     end if;
   end loop;
 
-  foreach v_ev in array array['tracked_table','guarded_object','undo_batch','undo_calendar','change','denied_attempt','alert'] loop
+  foreach v_ev in array array['tracked_table','guarded_object','undo_batch','undo_calendar','change','denied_attempt','alert','kvkk_redaction'] loop
     execute format('drop trigger if exists audit_immutable on audit.%I', v_ev);
     execute format('drop trigger if exists audit_immutable_truncate on audit.%I', v_ev);
     execute format('create trigger audit_immutable before %s on audit.%I for each row execute function audit.forbid_mutation()',
@@ -686,9 +960,13 @@ begin
     'audit._guard_put(text,text,text,text)', 'audit._guard_is_broken(audit.guarded_object)', 'audit._guard_broken()',
     'audit._guard_broken_touching(boolean,oid[],oid[],oid[])', 'audit.forbid_mutation()',
     'audit.forbid_truncate()', 'audit.log_change()', 'audit.log_denied(uuid,text,text,text,text,integer)',
-    'audit.ddl_guard()'] loop
+    'audit.ddl_guard()', 'audit._only_redacted(jsonb,jsonb)', 'audit.kvkk_pii_cols()', 'audit._kvkk_hits(jsonb,text[])',
+    'audit._kvkk_scrub(jsonb,text[])', 'audit._kvkk_targets(text,uuid)', 'audit.kvkk_redact(text,uuid,boolean,boolean,text)'] loop
     perform audit._guard_put('function', 'audit', v_ev, '0025');
   end loop;
+  -- Sürüm 5 (S5): silinen kayıt arşivi koruması (KVKK deliği olan gövde) sabitlenir.
+  perform audit._guard_put('function', 'public', 'public.trg_deleted_records_guard()', '0025');
+  perform audit._guard_put('trigger', 'public', 'deleted_records.deleted_records_guard', '0025');
 end $$;
 
 drop event trigger if exists audit_ddl_guard;

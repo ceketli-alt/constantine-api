@@ -6,7 +6,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ownerFlagOn, APP_CONFIG_OPEN_KEY_RE } from '../owner/flag.js';
 import { buildFnRules, resolveFnRule, fnKeyFromPath } from '../fn-authz.js';
 import { parseListFilter, parseUndoTarget, mapOwnerDbError, UNDO_CODE_STATUS, undoTouchesIdentity } from '../owner/routes.js';
-import { secretGateDenies, serverOnlyWriteDenies } from '../owner/secret-gate.js';
+import { secretGateDenies, secretGateDecision, serverOnlyWriteDenies, cronWriteIsStop, CRON_STOP_VALUE, CRON_START_OWNER_BODY } from '../owner/secret-gate.js';
 import { clientBatchHeader } from '../rest.js';
 import { logDenied, _setDeniedWriter, _resetDenied, ownerGuardConstraint } from '../owner/denied.js';
 import { runUndoCalendar, _setCalendarOps, calendarUndoDecision } from '../owner/calendar.js';
@@ -158,6 +158,30 @@ describe('sır okuma kapısı (§4.4)', () => {
     expect(secretGateDenies('app_config', 'POST', pq(''), false, [{ key: 'sales.cron_enabled', value: 't' }, { key: 'onesignal_api_key', value: 'x' }])).toBe(true);
     expect(secretGateDenies('app_config', 'POST', pq(''), false, { key: 'sales.cron_enabled', value: 't', updated_by: 'x' })).toBe(true);
     expect(secretGateDenies('app_config', 'POST', pq(''), false, [])).toBe(true);
+  });
+
+  it('Sürüm 5 (S2): sahip satırı doluyken SA olmayanın yazması yalnız durdurma (tam \'false\'); boşken bugünkü gibi', () => {
+    const W = (m: string, q: string, body: unknown, configured: boolean) => secretGateDecision('app_config', m, pq(q), false, body, configured);
+    expect(W('PATCH', 'key=eq.sales.cron_enabled', { value: 'false' }, true)).toBe('allow');
+    expect(W('POST', '', { key: 'sales.cron_enabled', value: 'false' }, true)).toBe('allow');
+    expect(W('POST', '', [{ key: 'sales.cron_enabled', value: 'false' }], true)).toBe('allow');
+    for (const v of ['true', 'False', 'FALSE', '0', ' false', 'false ', '"false"', '']) {
+      expect(W('PATCH', 'key=eq.sales.cron_enabled', { value: v }, true), JSON.stringify(v)).toBe('owner_only');
+      expect(W('PATCH', 'key=eq.sales.cron_enabled', { value: v }, false), JSON.stringify(v)).toBe('allow');
+    }
+    expect(W('PATCH', 'key=eq.sales.cron_enabled', { value: false }, true)).toBe('owner_only');   // JSON false durdurma sayılmaz
+    expect(W('POST', '', [{ key: 'sales.cron_enabled', value: 'false' }, { key: 'sales.cron_enabled', value: 'true' }], true)).toBe('owner_only');
+    expect(W('DELETE', 'key=eq.sales.cron_enabled', undefined, true)).toBe('secret_table');
+    expect(W('DELETE', 'key=eq.sales.cron_enabled', undefined, false)).toBe('secret_table');
+    expect(W('PATCH', 'key=eq.sales.campaign_defaults', { value: 'false' }, true)).toBe('secret_table');
+    expect(W('PATCH', 'key=eq.sales.cron_enabled', { key: 'x', value: 'false' }, true)).toBe('secret_table');
+    // SA'yı kapı geçirir (sahip dışı SA'nın başlatmasını DB reddeder)
+    expect(secretGateDecision('app_config', 'PATCH', pq('key=eq.sales.cron_enabled'), true, { value: 'true' }, true)).toBe('allow');
+    expect(cronWriteIsStop({ value: 'false' })).toBe(true);
+    expect(cronWriteIsStop([])).toBe(false);
+    expect(cronWriteIsStop(null)).toBe(false);
+    expect(CRON_STOP_VALUE).toBe('false');
+    expect(CRON_START_OWNER_BODY).toMatchObject({ code: 'owner_only' });
     expect(secretGateDenies('app_config', 'DELETE', pq('key=eq.sales.cron_enabled'), false, undefined)).toBe(true);
   });
   it('Sürüm 4 DB-3: sunucuya ait tablolar REST yazmasına kapalı (okuma P7\'de)', () => {

@@ -41,7 +41,10 @@ import {
 import { getFnCheckMode } from './fn-authz.js';
 import type { RequestDbOptions } from './db.js';
 import { ownerFlagOn, UUID_RE } from './owner/flag.js';
-import { secretGateDenies, SECRET_TABLES, SECRET_TABLE_BODY, serverOnlyWriteDenies, SERVER_ONLY_BODY } from './owner/secret-gate.js';
+import {
+  appConfigWriteAllowed, cronWriteIsStop, CRON_START_OWNER_BODY, secretGateDecision, SECRET_TABLES, SECRET_TABLE_BODY,
+  serverOnlyWriteDenies, SERVER_ONLY_BODY,
+} from './owner/secret-gate.js';
 import { logDenied, ownerGuardConstraint } from './owner/denied.js';
 
 /** SPEC-OWNER §4.4 sır okuma kapısı için çağıranın DB'deki durumu (aktif SA mı). Test için değiştirilebilir. */
@@ -53,6 +56,15 @@ const defaultDbSaLoader: DbSaLoader = async (userId) => {
 };
 let dbSaLoader: DbSaLoader = defaultDbSaLoader;
 export function _setDbSaLoader(fn: DbSaLoader | null): void { dbSaLoader = fn ?? defaultDbSaLoader; }
+
+/** SPEC-OWNER Sürüm 5 (S2): crm_owner dolu mu (yalnız SA olmayanın app_config başlatma yazmasında sorulur). */
+export type OwnerConfiguredLoader = () => Promise<boolean>;
+const defaultOwnerConfiguredLoader: OwnerConfiguredLoader = async () => {
+  const r = await (sql as any)`SELECT public.app_owner_id() IS NOT NULL AS c`;
+  return r?.[0]?.c === true;
+};
+let ownerConfiguredLoader: OwnerConfiguredLoader = defaultOwnerConfiguredLoader;
+export function _setOwnerConfiguredLoader(fn: OwnerConfiguredLoader | null): void { ownerConfiguredLoader = fn ?? defaultOwnerConfiguredLoader; }
 
 /** SPEC-OWNER §7.3: geçerli uuid ise küçük harfli değer, değilse undefined (hata yok). */
 export function clientBatchHeader(v: string | undefined): string | undefined {
@@ -212,7 +224,17 @@ export async function handleRest(c: Context, method: string, table: string): Pro
     if (!isDbSA && table === 'app_config' && (method === 'POST' || method === 'PATCH')) {
       try { body = await c.req.json(); } catch { body = undefined; }
     }
-    if (secretGateDenies(table, method, pq, isDbSA, body)) {
+    // Sürüm 5 (S2): yapısal olarak izinli ama durdurma olmayan (başlatma) yazmada sahip satırı sorulur; hata → dolu say.
+    let ownerConfigured = false;
+    if (body !== undefined && appConfigWriteAllowed(method, pq, body) && !cronWriteIsStop(body)) {
+      try { ownerConfigured = await ownerConfiguredLoader(); } catch { ownerConfigured = true; }
+    }
+    const decision = secretGateDecision(table, method, pq, isDbSA, body, ownerConfigured);
+    if (decision === 'owner_only') {
+      await logDenied(auth.userId, auth.role, 'rest', table, 'crm_guard_owner_settings');
+      return c.json(CRON_START_OWNER_BODY, 403);
+    }
+    if (decision !== 'allow') {
       await logDenied(auth.userId, auth.role, 'rest', table, 'secret_table');
       return c.json(SECRET_TABLE_BODY, 403);
     }

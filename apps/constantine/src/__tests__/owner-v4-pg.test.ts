@@ -336,10 +336,11 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 4: ikinci inceleme bulgul
     } finally {
       setOwner(u.sa!);
     }
-    // hedef durum: sahip dışı (ortak, ikinci SA) DB'de reddedilir, mesaj yanıtta; sahip yazar
+    // hedef durum: sahip dışı (ortak, ikinci SA) başlatamaz, mesaj yanıtta; sahip yazar. Sürüm 5 (S2): ortağın başlatması
+    // artık kapıda 403 owner_only (sahip satırı doluyken), ikinci SA'nınki DB'de 400; durdurma açık (owner-v5-pg).
     for (const [sub, role] of [[u.partner!, 'partner'], [u.sa2!, 'super_admin']] as const) {
       const r = await req('PATCH', '/rest/v1/app_config?key=eq.sales.cron_enabled', sub, role, { value: 'true' });
-      expect(r.status, role).toBe(400);
+      expect(r.status, role).toBe(role === 'partner' ? 403 : 400);
       expect(String(r.body?.message)).toMatch(/yalnız sahip/);
     }
     expect((await req('PATCH', '/rest/v1/app_config?key=eq.sales.cron_enabled', u.sa!, 'super_admin', { value: before })).status).toBe(200);

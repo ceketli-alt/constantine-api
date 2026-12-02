@@ -20,6 +20,7 @@ drop function if exists audit._max_change_id();
 drop function if exists audit._begin_batch(text, bigint[], boolean, boolean, text, text, jsonb);
 drop function if exists audit._undo_policy(jsonb, jsonb);
 drop function if exists audit._last_known_value(text, text, text, text, bigint);
+drop function if exists audit._pii_gone(jsonb, text, text);
 drop function if exists audit._marker_matches(jsonb, jsonb);
 drop function if exists audit._is_marker(jsonb);
 drop function if exists audit._changes_for_undo(jsonb);

@@ -19,6 +19,8 @@
 --      Sürüm 3 (F3): claim'siz (sistem) yazmada hedef sahip ya da SA ise şifre değişikliği yalnız session_user =
 --      postgres (psql bakımı); OWNER_LAYER kapalıyken admin-set-password'ün claim'siz yazması sahibi açmaz.
 --   4  crm_owner_guard_settings: app_config, system_email_credentials, activity_weights, badge_definitions yazması yalnız sahip.
+--      Sürüm 5 (S2): tek istisna 'sales.cron_enabled' → 'false' (satış otomasyonunu durdurma) sahip dışı aktif super_admin
+--      ve ortağa açık; başlatma ve anahtarı silme yalnız sahip.
 --   5  crm_owner_guard_purge: boats DELETE yalnız sahip (basamaklı silme sır tablosuna gidiyor).
 --   6  crm_owner_guard_events (activity_events BEFORE I/U/D; Sürüm 3 OWN-R3/R4): 'owner_undo' ve 'admin_%' olayını
 --      yazmak (INSERT) ya da böyle bir satırı değiştirmek / bu türe çevirmek (UPDATE) yalnız geri alma içinde sahip;
@@ -212,11 +214,35 @@ create or replace function public.crm_owner_guard_settings() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
   if public.app_owner_id() is null or public.app_claim_state() = 'none' then return coalesce(new, old); end if;
-  if not public.app_is_owner() then
-    raise exception 'Sistem ayarlarını yalnız sahip değiştirebilir.'
-      using errcode = '42501', constraint = 'crm_guard_owner_settings';
+  if public.app_is_owner() then return coalesce(new, old); end if;
+  -- Sürüm 5 (S2, sahip kararı 2 Ara): satış otomasyonunun ACİL DURDURMASI sahip dışı aktif super_admin ve ortağa
+  -- (profil rolü partner) açık. Dar istisna: yalnız app_config, yalnız 'sales.cron_enabled' anahtarı, yalnız value'nun
+  -- kapalı değeri 'false' (tam bu metin: API okuyucusu 'true'/'1' dışını kapalı, FE okuyucusu yalnız 'false'yi kapalı
+  -- sayar; ikisinin de kapalı saydığı tek biçim 'false'). Anahtar değiştirilemez. BAŞLATMA ('false' dışı her değer)
+  -- ve anahtarın silinmesi (silinince okuyucular "açık" varsayar) yalnız sahip.
+  if tg_table_name = 'app_config' and tg_op in ('INSERT', 'UPDATE') then
+    if new.key = 'sales.cron_enabled' and new.value = 'false' and public.app_claim_state() = 'uuid' then
+      if tg_op = 'INSERT' or old.key = 'sales.cron_enabled' then
+        if exists (select 1 from public.profiles p
+                    where p.id = current_setting('request.jwt.claim.sub', true)::uuid and p.active is true
+                      and p.role in ('super_admin'::public.user_role, 'partner'::public.user_role)) then
+          return new;
+        end if;
+      end if;
+    end if;
+    if new.key = 'sales.cron_enabled' or (tg_op = 'UPDATE' and old.key = 'sales.cron_enabled') then
+      raise exception 'Satış otomasyonunu yalnız sahip başlatabilir; durdurmak (kapatmak) yönetici ve ortağa açık.'
+        using errcode = '42501', constraint = 'crm_guard_owner_settings';
+    end if;
+  elsif tg_table_name = 'app_config' then
+    -- DELETE (alanlara yalnız app_config dalında erişilir: fonksiyon dört tabloda ortak)
+    if old.key = 'sales.cron_enabled' then
+      raise exception 'Satış otomasyonu anahtarını yalnız sahip silebilir.'
+        using errcode = '42501', constraint = 'crm_guard_owner_settings';
+    end if;
   end if;
-  return coalesce(new, old);
+  raise exception 'Sistem ayarlarını yalnız sahip değiştirebilir.'
+    using errcode = '42501', constraint = 'crm_guard_owner_settings';
 end $$;
 
 create or replace function public.crm_owner_guard_purge() returns trigger

@@ -206,7 +206,9 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER §4 sahip kısıtları (gerçek P
 
         it('ayar tabloları sahip dışına kapalı; sistem (claim\'siz) yazabilir', async () => {
           await inTx(sql, async (tx) => {
-            expectGuard(await T(tx, fx.sa2, `insert into app_config(key, value) values ('sales.cron_enabled', 'false') on conflict (key) do update set value = excluded.value`), 'crm_guard_owner_settings', expect);
+            // Sürüm 5 (S2): 'false' (durdurma) sahip dışı SA'ya açık (owner-v5-pg); başlatma ('true') ve başka anahtar kapalı.
+            expectGuard(await T(tx, fx.sa2, `insert into app_config(key, value) values ('sales.cron_enabled', 'true') on conflict (key) do update set value = excluded.value`), 'crm_guard_owner_settings', expect);
+            expectGuard(await T(tx, fx.sa2, `insert into app_config(key, value) values ('fx.owner.sa2', 'false') on conflict (key) do update set value = excluded.value`), 'crm_guard_owner_settings', expect);
             await tx`insert into system_email_credentials(id, email, refresh_token) values ('singleton', 'sys@test.invalid', 'x') on conflict (id) do nothing`;
             const sec = await T(tx, fx.sa2, `delete from system_email_credentials`);
             if (m.crmRest) { expect(sec.ok).toBe(false); expect((sec as any).error.code).toBe('42501'); } // crm_rest'in grant'i yok

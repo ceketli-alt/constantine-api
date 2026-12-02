@@ -4,6 +4,7 @@
 --   1) dışa aktar (denetim satırı 0023 kalıbı):
 --      sudo -u postgres psql -d constantine -c "\copy (select * from audit.change) to '/root/arsiv/audit-change-<tarih>.csv' csv header"
 --   2) sudo -u postgres psql -d constantine -v ON_ERROR_STOP=1 -v audit_drop_ok=1 -f .../0025_audit_core.down.sql
+-- Sürüm 5 (S5): public.trg_deleted_records_guard 0016 gövdesine döner; kvkk_redact grant'leri geri alınır.
 -- İki kez çalıştırılabilir.
 \if :{?audit_drop_ok}
 \else
@@ -36,6 +37,35 @@ begin
             where tg.tgname in ('zz_audit_change', 'zz_audit_truncate') and not tg.tgisinternal loop
     execute format('drop trigger %I on %s.%I', r.g, r.s, r.t);
   end loop;
+end $$;
+
+-- Sürüm 5 (S5): silinen kayıt arşivi korumasının 0016 gövdesi (KVKK deliği olmadan) ve kvkk_redact grant'leri.
+create or replace function public.trg_deleted_records_guard()
+ returns trigger
+ language plpgsql
+ set search_path to 'public'
+as $function$
+begin
+  if tg_op = 'DELETE' then
+    raise exception 'Silinen kayıt arşivi silinemez';
+  end if;
+  if current_setting('cy.restoring', true) is distinct from '1'
+     or new.table_name is distinct from old.table_name
+     or new.record_id is distinct from old.record_id
+     or new.row_data is distinct from old.row_data
+     or new.deleted_by is distinct from old.deleted_by
+     or new.deleted_role is distinct from old.deleted_role
+     or new.deleted_at is distinct from old.deleted_at then
+    raise exception 'Silinen kayıt arşivi değiştirilemez (geri almak için restore_deleted_record)';
+  end if;
+  return new;
+end;
+$function$;
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'crm_audit') then
+    execute 'revoke update (row_data) on public.deleted_records from crm_audit';
+    execute 'revoke select (id, lead_id) on public.email_threads from crm_audit';
+  end if;
 end $$;
 
 drop schema if exists audit cascade;
