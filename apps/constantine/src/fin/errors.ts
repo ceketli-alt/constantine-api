@@ -23,6 +23,8 @@ const P0001_STATUS: Readonly<Record<string, 400 | 409 | 422>> = {
   overpay_class_required: 422, bad_currency: 422, bad_holder: 422, price_already_set: 422, no_drift: 422,
   reverse_instead: 422, bad_amount: 422, bad_price: 422, bad_method: 422, bad_rate: 422, bad_overpay_class: 422,
   already_paid: 422, nothing_to_close: 422, bad_reason: 422,
+  // F3 (PARCA-F3 §5.3)
+  bad_date: 422, bad_buffer: 422, already_resolved: 409,
 };
 
 const errName = (s: number) => (s === 400 ? 'bad_request' : s === 403 ? 'forbidden' : s === 404 ? 'not_found' : s === 422 ? 'unprocessable' : 'conflict');
@@ -41,6 +43,16 @@ export function mapFinDbError(e: unknown): FinErrorOut {
   const err = (e ?? {}) as Record<string, unknown>;
   const code = typeof err.code === 'string' ? err.code : '';
   const constraint = typeof err.constraint_name === 'string' ? err.constraint_name : '';
+  // F3: rezervasyon çakışması (0033 tetikleyicisi). fin uçları rezervasyon yazmadığı için bugün ulaşılmaz; savunma.
+  if (code === '23P01' && constraint === 'crm_guard_fin_conflict') {
+    const message = safeMessage(err);
+    const d = parseDetail(err.detail);
+    return {
+      status: 409,
+      // constraint bilerek yok: çakışma iş kuralı, sahibin "reddedilen denemeler" listesine düşmez (PARCA-F3 §9 S-7).
+      body: { error: 'conflict', code: 'booking_conflict', ...(message ? { message } : {}), ...(d !== undefined ? { detail: d } : {}) },
+    };
+  }
   if (code === '42501' && /^crm_guard_fin_[a-z0-9_]+$/.test(constraint)) {
     const message = safeMessage(err);
     if (FORBIDDEN.has(constraint)) return { status: 403, body: { error: 'forbidden', code: 'forbidden', ...(message ? { message } : {}) }, constraint };

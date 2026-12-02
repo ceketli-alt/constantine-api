@@ -31,7 +31,7 @@ vi.mock('../campaign-worker.js', async (o) => ({ ...(await o<object>()), startCa
 vi.mock('../cron-scheduler.js', async (o) => ({ ...(await o<object>()), startCronScheduler: () => {}, stopCronScheduler: () => {} }));
 vi.mock('../mailcow-reply-poller.js', async (o) => ({ ...(await o<object>()), startMailcowReplyPoller: () => {}, stopMailcowReplyPoller: () => {} }));
 
-const KEYS = ['OWNER_LAYER', 'RLS_MODE', 'RLS_FN_CHECKS', 'RLS_RPC_CHECKS', 'RPC_ALLOWLIST', 'AUTH_2FA', 'CORS_ORIGINS', 'FIN_LEDGER'] as const;
+const KEYS = ['OWNER_LAYER', 'RLS_MODE', 'RLS_FN_CHECKS', 'RLS_RPC_CHECKS', 'RPC_ALLOWLIST', 'AUTH_2FA', 'CORS_ORIGINS', 'FIN_LEDGER', 'FIN_CONFLICT'] as const;
 const savedEnv: Record<string, string | undefined> = {};
 for (const k of KEYS) { savedEnv[k] = process.env[k]; delete process.env[k]; }
 const sigBefore = { TERM: process.listeners('SIGTERM'), INT: process.listeners('SIGINT') };
@@ -120,6 +120,18 @@ describe('FIN_* tanımsız: birebir bugün', () => {
       expect(H.state.wrc.at(-1)!.trace.some((t) => String(t.unsafe ?? '').includes(`public."${fn}"`)), fn).toBe(true);
     }
     expect(logs.some((l) => l.includes('[fin]'))).toBe(false);
+  });
+});
+
+describe('F3 kapalı: acente onayında talep GUC\'u yok (PARCA-F3 §7.2)', () => {
+  it('approve_agency_request işleminde cy.fin_conflict_request kurulmaz', async () => {
+    H.state.wrc.length = 0;
+    const r = await req('POST', '/rest/v1/rpc/approve_agency_request', U.sa, 'super_admin',
+      { p_request_id: '33333333-3333-4333-8333-333333333333', p_total_price: 700, p_channel_id: null, p_user_id: U.sa });
+    expect(r.status).toBe(200);
+    const trace = H.state.wrc.at(-1)!.trace;
+    expect(trace.some((t) => String(t.unsafe ?? '').includes('public."approve_agency_request"'))).toBe(true);
+    expect(JSON.stringify(trace)).not.toContain('cy.fin_conflict_request');
   });
 });
 

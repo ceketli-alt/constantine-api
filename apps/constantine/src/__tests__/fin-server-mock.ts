@@ -15,6 +15,8 @@ export function createFinServerMock() {
     finResult: { ok: true } as unknown,
     finThrow: null as null | Rec,
     installed: true,
+    /** F3: 0032 kurulu mu (fin/status conflict_installed sütunu) */
+    conflictInstalled: true,
     movementsPages: [] as unknown[],
   };
   function fakeTx(ctx: any, trace: Rec[]) {
@@ -23,14 +25,14 @@ export function createFinServerMock() {
       trace.push({ text, values });
       if (/app_active_uid\(\) IS NOT NULL AS active/.test(text)) {
         const u = state.users[String(ctx.userId)];
-        return Promise.resolve([{ active: !!u?.active, installed: state.installed }]);
+        return Promise.resolve([{ active: !!u?.active, installed: state.installed, conflict_installed: state.conflictInstalled }]);
       }
       if (/fin\.movements/.test(text)) {
         if (state.finThrow) return Promise.reject(state.finThrow);
         const page = state.movementsPages.length ? state.movementsPages.shift() : state.finResult;
         return Promise.resolve([{ r: page }]);
       }
-      if (/fin\.(ledger|reconcile)/.test(text)) {
+      if (/fin\.(ledger|reconcile|conflict_settings)/.test(text)) {
         if (state.finThrow) return Promise.reject(state.finThrow);
         return Promise.resolve([{ r: state.finResult }]);
       }

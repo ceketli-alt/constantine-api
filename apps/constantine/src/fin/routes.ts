@@ -18,6 +18,7 @@ import { movementsCsv, type FinCsvRow } from './csv.js';
 import {
   parseCollect, parseReverse, parseAgency, parseClose, parseAdopt, parseMovementsQuery, type Parsed,
 } from './ledger.js';
+import { parseCheck, parseOverride, parseSetting, parseConflictsQuery, parseResolve } from './conflict.js';
 import { UUID_RE } from '../owner/flag.js';
 
 export const FIN_PREFIX = '/functions/v1/fin';
@@ -62,6 +63,7 @@ const badRequest = (c: Context, field: string) => c.json({ error: 'bad_request',
 async function run(
   c: Context, endpoint: string, opts: FinRouteOptions,
   fn: (tx: Tx, auth: AuthContext) => Promise<{ body: unknown; booking?: string | null; raw?: Response }>,
+  runOpts: { quiet?: boolean } = {},
 ): Promise<Response> {
   const auth = requireAuth(c);
   if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
@@ -69,7 +71,8 @@ async function run(
   try {
     const out = await withRequestContext(ctxOf(c, auth, opts.owner), (tx) => fn(tx, auth));
     const b = typeof out.booking === 'string' && UUID_RE.test(out.booking) ? out.booking : '-';
-    console.log(`[fin] ${endpoint} ok booking=${b} ms=${Date.now() - t0}`);
+    // quiet: form her değişiklikte sorar (fin/conflict/check); başarı satırı log gürültüsü olur.
+    if (!runOpts.quiet) console.log(`[fin] ${endpoint} ok booking=${b} ms=${Date.now() - t0}`);
     if (out.raw) return out.raw;
     return c.json(out.body as Record<string, unknown>);
   } catch (e) {
@@ -110,23 +113,32 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
   if (!opts.flags.any) return;
 
   // Durum: her girişli ve DB'de aktif kullanıcı (yalnız yönetici değil). 0029 uygulanmamışsa ledger=false (FE eski ekranlarda kalır).
+  // F3: FIN_CONFLICT açıkken sorguya 0032 kurulu mu sütunu eklenir; kapalıyken sorgu metni F1'deki ile birebir aynı.
   app.get(`${P}/status`, async (c) => {
     const auth = requireAuth(c);
     if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
     try {
-      const rows = await withRequestContext(ctxOf(c, auth, false), (tx) => tx`
-        SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed`);
-      const s = (rows[0] ?? {}) as { active?: boolean; installed?: boolean };
+      const rows = await withRequestContext(ctxOf(c, auth, false), (tx) => (opts.flags.conflict
+        ? tx`
+        SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed,
+               to_regclass('fin.conflict_setting') IS NOT NULL AS conflict_installed`
+        : tx`
+        SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed`));
+      const s = (rows[0] ?? {}) as { active?: boolean; installed?: boolean; conflict_installed?: boolean };
       if (s.active !== true) return c.json({ error: 'forbidden', code: 'inactive' }, 403);
       return c.json({
         ledger: opts.flags.ledger && s.installed === true,
-        conflict: false, cancel: false, fx: false, partnership: false, kasa: false, cutover: null,
+        conflict: opts.flags.conflict && s.conflict_installed === true,
+        cancel: false, fx: false, partnership: false, kasa: false, cutover: null,
       });
     } catch (e) {
       const m = mapFinDbError(e);
       return c.json(m.body, m.status);
     }
   });
+
+  // F3 (PARCA-F3 §5.2): kendi bayrağıyla, defter rotalarından ÖNCE (F1 kapalı, F3 açık olabilir).
+  if (opts.flags.conflict) registerConflictRoutes(app, opts);
 
   if (!opts.flags.ledger) return;
 
@@ -189,5 +201,46 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
       });
       return { body: null, raw };
     });
+  });
+}
+
+/** SPEC-FIN §6, PARCA-F3 §5.2 — çakışma engeli uçları (yalnız FIN_CONFLICT=on). Rol kuralı DB'de (fin.conflict_*). */
+function registerConflictRoutes(app: Hono, opts: FinRouteOptions): void {
+  const P = FIN_PREFIX;
+  const call = (c: Context, endpoint: string, parsed: Parsed, sqlFn: string, quiet = false) => {
+    if (!parsed.ok) return badRequest(c, parsed.field);
+    return run(c, endpoint, opts, async (tx) => {
+      const rows = await tx.unsafe(`SELECT fin.${sqlFn}($1::text::jsonb) AS r`, [JSON.stringify(parsed.value)]);
+      return { body: rows[0]?.r ?? null };
+    }, { quiet });
+  };
+  const authed = (c: Context) => { const a = requireAuth(c); return !!a && !!a.userId; };
+
+  app.post(`${P}/conflict/check`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'conflict/check', parseCheck(await readJson(c)), 'conflict_check', true);
+  });
+  app.post(`${P}/conflict/override`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'conflict/override', parseOverride(await readJson(c)), 'conflict_grant_override');
+  });
+  app.get(`${P}/conflict/settings`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return run(c, 'conflict/settings', opts, async (tx) => {
+      const rows = await tx`SELECT fin.conflict_settings() AS r`;
+      return { body: rows[0]?.r ?? null };
+    }, { quiet: true });
+  });
+  app.post(`${P}/conflict/settings`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'conflict/settings', parseSetting(await readJson(c)), 'conflict_set_setting');
+  });
+  app.get(`${P}/conflicts`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'conflicts', parseConflictsQuery(queryOf(c)), 'conflicts_list', true);
+  });
+  app.post(`${P}/conflicts/:id/resolve`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'conflicts/resolve', parseResolve(c.req.param('id'), await readJson(c)), 'conflict_resolve');
   });
 }

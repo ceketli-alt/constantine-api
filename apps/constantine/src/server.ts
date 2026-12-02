@@ -76,6 +76,7 @@ import { registerOwnerRoutes } from './owner/routes.js';
 import { logDenied, ownerGuardConstraint } from './owner/denied.js';
 import { parseFinFlags } from './fin/flags.js';
 import { registerFinRoutes } from './fin/routes.js';
+import { UUID_RE as FIN_UUID_RE } from './owner/flag.js';
 import { clientBatchHeader } from './rest.js';
 import { writePasswordHash } from './auth.js';
 
@@ -398,6 +399,10 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
     console.warn(`[fin] rpc blocked fn=${fn}`);
     return c.json({ message: 'Tahsilatlar artık hareket kaydında. Sayfayı yenileyin.', code: 'fin_ledger_active' }, 409);
   }
+  // SPEC-FIN F3 (PARCA-F3 §5.4): onaylanan acente talebi, kendi rezervasyon INSERT'inde "bekleyen talep" olarak sayılmasın
+  // (0020 RPC'si booking'i talep hâlâ pending iken yazar). Bayrak kapalıyken null: ek sorgu yok.
+  const conflictReq = FIN.conflict && fn === 'approve_agency_request' && typeof params.p_request_id === 'string'
+    && FIN_UUID_RE.test(params.p_request_id) ? params.p_request_id.toLowerCase() : null;
   const argList = argNames.map((n, i) => `"${n}" => $${i + 1}`).join(', ');
   const sqlText = `SELECT public."${fn}"(${argList}) AS result`;
   const ctx: { userId?: string; role: string; email?: string; jwt?: string; clientBatch?: string } =
@@ -413,6 +418,7 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
       if (rpcChecks !== 'off') {
         await applyRpcChecks(tx as any, rpcChecks, rlsCfg, auth, fn, params, rpcIsSA);
       }
+      if (conflictReq) await (tx as any)`SELECT set_config('cy.fin_conflict_request', ${conflictReq}, true)`;
       const rows = await (tx as any).unsafe(sqlText, argNames.map((n) => params[n]));
       const result = rows[0]?.result;
       // PostgREST: skaler ya da array dönebilir

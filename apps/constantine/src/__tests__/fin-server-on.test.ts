@@ -32,7 +32,7 @@ vi.mock('../campaign-worker.js', async (o) => ({ ...(await o<object>()), startCa
 vi.mock('../cron-scheduler.js', async (o) => ({ ...(await o<object>()), startCronScheduler: () => {}, stopCronScheduler: () => {} }));
 vi.mock('../mailcow-reply-poller.js', async (o) => ({ ...(await o<object>()), startMailcowReplyPoller: () => {}, stopMailcowReplyPoller: () => {} }));
 
-const KEYS = ['OWNER_LAYER', 'RLS_MODE', 'RLS_FN_CHECKS', 'RLS_RPC_CHECKS', 'RPC_ALLOWLIST', 'AUTH_2FA', 'CORS_ORIGINS', 'FIN_LEDGER'] as const;
+const KEYS = ['OWNER_LAYER', 'RLS_MODE', 'RLS_FN_CHECKS', 'RLS_RPC_CHECKS', 'RPC_ALLOWLIST', 'AUTH_2FA', 'CORS_ORIGINS', 'FIN_LEDGER', 'FIN_CONFLICT'] as const;
 const savedEnv: Record<string, string | undefined> = {};
 for (const k of KEYS) { savedEnv[k] = process.env[k]; delete process.env[k]; }
 process.env.FIN_LEDGER = 'on';
@@ -121,6 +121,12 @@ describe('status', () => {
       expect(await r.json()).toEqual({ ledger: true, conflict: false, cancel: false, fx: false, partnership: false, kasa: false, cutover: null });
     }
     expect((await req('GET', '/functions/v1/fin/status', U.pasif, 'crew')).status).toBe(403);
+    // F3 kapalı (FIN_CONFLICT yok): sorgu metni F1'deki ile aynı (conflict_installed sütunu yok); conflict uçları yok
+    const stText = H.state.wrc.map((w) => w.trace.map((t) => String(t.text ?? '')).join('\n')).join('\n');
+    expect(stText).toContain('AS installed');
+    expect(stText).not.toContain('conflict_installed');
+    const cc = await req('POST', '/functions/v1/fin/conflict/check', U.sa, 'super_admin', {});
+    expect([cc.status, ((await cc.json()) as any).error]).toEqual([404, 'function_not_found']);
     H.state.installed = false;
     expect(((await (await req('GET', '/functions/v1/fin/status', U.sa, 'super_admin')).json()) as any).ledger).toBe(false);
   });

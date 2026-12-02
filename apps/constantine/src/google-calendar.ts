@@ -6,6 +6,8 @@ import type { Context } from 'hono';
 import { sql } from './db.js';
 import { requireAuth } from './middleware.js';
 import { asUser } from './owner/origin.js';
+import { ownerFlagOn } from './owner/flag.js';
+import { finConflictOn } from './fin/flags.js';
 import {
   getAccessTokenForBoat,
   listCalendarEventsAll,
@@ -13,6 +15,11 @@ import {
   updateCalendarEvent,
   deleteCalendarEvent,
 } from './google.js';
+
+/** SPEC-FIN F3: içe aktarmada çakışma "işaretle, reddetme" mi (FIN_CONFLICT ve OWNER_LAYER açık). Log yazmaz, sorgu yok. */
+function finConflictImport(): boolean {
+  return finConflictOn(process.env) && ownerFlagOn(process.env);
+}
 
 export function isoToLocalParts(iso: string, tz: string): { date: string; time: string } {
   const d = new Date(iso);
@@ -283,6 +290,7 @@ export async function handleCalendarImport(c: Context): Promise<Response> {
 
   const created: string[] = [];
   const failed: Array<{ event_id: string; error: string }> = [];
+  const FIN_CONFLICT_IMPORT = finConflictImport();
 
   for (const row of body.imports) {
     try {
@@ -309,7 +317,11 @@ export async function handleCalendarImport(c: Context): Promise<Response> {
       // Takvim içe aktarımının para birimi kavramı yok — tutarlar TRY girilir,
       // dolayısıyla kur 1 ve TRY aynası tutarın kendisidir.
       // SPEC-OWNER §4.4 Sınıf A (OWNER_LAYER=on: istek bağlamı + fn: kökeni; kapalıyken global sql, bit-aynı)
-      const inserted: any[] = await asUser({ userId: auth.userId, role: auth.role }, 'fn:google-calendar-import', (db) => db`
+      // SPEC-FIN F3 (PARCA-F3 §5.5): FIN_CONFLICT + OWNER_LAYER açıkken aynı işlemde cy.sync_import → çakışma engeli
+      // reddetmez, işaretler (OWNER kapalıyken asUser global sql verir: claim yok, tetikleyici zaten "eşitleme" sayar).
+      const inserted: any[] = await asUser({ userId: auth.userId, role: auth.role }, 'fn:google-calendar-import', async (db) => {
+        if (FIN_CONFLICT_IMPORT) await db`SELECT set_config('cy.sync_import', '1', true)`;
+        return db`
         INSERT INTO bookings (
           date, guest_name, contact,
           adult, child, infant,
@@ -332,7 +344,8 @@ export async function handleCalendarImport(c: Context): Promise<Response> {
           ${row.google_event_id}, ${row.google_calendar_id}, now(), 'pulled'
         )
         RETURNING id
-      `);
+      `;
+      });
       const newId = inserted[0]?.id;
       if (!newId) throw new Error('insert returned no id');
       created.push(newId);
