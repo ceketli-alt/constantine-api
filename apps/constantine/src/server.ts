@@ -19,7 +19,9 @@ import { logger } from 'hono/logger';
 import { secureHeaders } from 'hono/secure-headers';
 import { sql, withRequestContext } from './db.js';
 import { authnMiddleware, requireAuth } from './middleware.js';
-import { handleRest } from './rest.js';
+import { handleRest, rpcRoleGate } from './rest.js';
+import { fnAuthz, fnGateBypassesJwt } from './fn-authz.js';
+import { parseGateTransition, transitionEnforceOverlap, rpcGateUnmapped } from './rls-gate.js';
 // functions-stub.ts kaldırıldı (Faz 4 cleanup, 2026-05-24) — tüm fn'ler artık port edildi
 // storage-proxy decommissioned (Faz 4) — nginx artık /storage/v1/* için direkt /var/www/storage'tan serv ediyor
 import { handleResendWebhook } from './email-webhook.js';
@@ -67,6 +69,8 @@ import {
 } from './login-guard.js';
 import { parseRpcAllowlist, isRpcAllowed, mapRpcError } from './rpc-allowlist.js';
 import { applyRpcChecks, getRpcCheckMode, getRlsConfig } from './rls.js';
+import { docsFlagOn, registerDocsRoutes } from './docs/routes.js';
+import { mfaFlagOn, createMfa } from './mfa/index.js';
 
 // Var olmayan hesapta da Argon2 doğrulaması yapılsın diye (süre farkı olmasın).
 const DUMMY_HASH: Promise<string> = hashPassword('login-guard-dummy-' + Math.random());
@@ -74,7 +78,10 @@ const DUMMY_HASH: Promise<string> = hashPassword('login-guard-dummy-' + Math.ran
 const PORT = Number(process.env.PORT ?? 4001);
 const CORS_ORIGINS = (process.env.CORS_ORIGINS ?? '*').split(',').map((s) => s.trim());
 
-const app = new Hono();
+// export: yalnız testler rota listesini (app.routes) ve gerçek kablolamayı okusun diye (SPEC-P7 §6, §11).
+export const app = new Hono();
+// SPEC-2FA §2.2: AUTH_2FA tanımsız/off → null (rota, sorgu, timer, log yok); tanınmayan değer → throw.
+const MFA = mfaFlagOn(process.env) ? createMfa({ env: process.env, sql, buildUser: buildSupabaseUser }) : null;
 app.use('*', logger());
 app.use('*', secureHeaders());
 app.use('*', cors({
@@ -122,7 +129,10 @@ app.use('*', authnMiddleware);
 app.post('/auth/v1/token', async (c) => {
   const grant = c.req.query('grant_type');
   let body: any;
-  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_request' }, 400); }
+  try { body = await c.req.json(); } catch {
+    if (grant === 'mfa' && MFA) return MFA.mfaGrant(c, undefined); // SPEC-2FA v3 §6.3 (CONF-03)
+    return c.json({ error: 'invalid_request' }, 400);
+  }
 
   // ---------- PASSWORD GRANT ----------
   if (grant === 'password') {
@@ -159,10 +169,16 @@ app.post('/auth/v1/token', async (c) => {
     recordSuccess(gate.attempt);
     // Pasif bilgisi yalnız şifreyi bilen kişiye gösterilir.
     if (!user.active) return c.json({ error: 'invalid_grant', error_description: 'Hesap pasif' }, 403);
+    let rtExtra;
+    if (MFA) { // SPEC-2FA §6.3: 2FA'lıda token yok (401 mfa_required); 2FA'sızda refresh'e gen
+      const h = await MFA.afterPassword(c, user);
+      if ('response' in h) return h.response;
+      rtExtra = h.extra;
+    }
 
     const session = { id: user.id, email: user.email, role: user.role ?? 'authenticated', active: user.active };
     const access_token = await issueAccessToken(session);
-    const refresh_token = await issueRefreshToken(session);
+    const refresh_token = await issueRefreshToken(session, rtExtra);
     const rows = await sql`
       SELECT u.id, u.email, u.created_at, p.role::text AS role, p.active, p.full_name
       FROM auth.users u
@@ -187,7 +203,7 @@ app.post('/auth/v1/token', async (c) => {
     if (!refreshTokenIn) {
       return c.json({ error: 'invalid_request', error_description: 'refresh_token gerekli' }, 400);
     }
-    let payload: { sub: string };
+    let payload: Awaited<ReturnType<typeof verifyRefreshToken>>;
     try {
       payload = await verifyRefreshToken(refreshTokenIn);
     } catch (e: any) {
@@ -208,6 +224,12 @@ app.post('/auth/v1/token', async (c) => {
     if (userRow.active === false) {
       return c.json({ error: 'invalid_grant', error_description: 'Hesap pasif' }, 403);
     }
+    let rtExtra;
+    if (MFA) { // SPEC-2FA §6.4: oturum nesli + mfa claim'i + auth_time ömrü
+      const h = await MFA.onRefresh(c, userRow.id, payload.payload);
+      if ('response' in h) return h.response;
+      rtExtra = h.extra;
+    }
     const session = {
       id: userRow.id,
       email: userRow.email,
@@ -216,7 +238,7 @@ app.post('/auth/v1/token', async (c) => {
     };
     const access_token = await issueAccessToken(session);
     // Rotating refresh — her refresh'te yeni token, eskisi (jwt stateless) doğal expire eder.
-    const refresh_token = await issueRefreshToken(session);
+    const refresh_token = await issueRefreshToken(session, rtExtra);
     return c.json({
       access_token,
       token_type: 'bearer',
@@ -226,6 +248,8 @@ app.post('/auth/v1/token', async (c) => {
       user: buildSupabaseUser(userRow),
     });
   }
+
+  if (grant === 'mfa' && MFA) return MFA.mfaGrant(c, body); // SPEC-2FA §6.3
 
   return c.json({ error: 'unsupported_grant_type', error_description: `grant_type=${grant} desteklenmiyor` }, 400);
 });
@@ -302,6 +326,20 @@ app.all('/rest/v1/:table', async (c) => {
 const RPC_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const RPC_ALLOWLIST = parseRpcAllowlist(process.env.RPC_ALLOWLIST);
 
+// SPEC-P7 açılış uyarıları (yalnız RLS_MODE ≠ off; off'ta hiçbir satır yazılmaz).
+{
+  const cfg0 = getRlsConfig();
+  if (cfg0.mode !== 'off') {
+    if (parseGateTransition(process.env.RLS_GATE_TRANSITION) && transitionEnforceOverlap(cfg0.enforceTables).length > 0) {
+      console.warn("[rls] geçiş tablosu enforce listesinde (geçiş hücreleri shadow'a zorlanıyor)");
+    }
+    const unmapped = rpcGateUnmapped(RPC_ALLOWLIST);
+    if (unmapped.length > 0) {
+      console.warn(`[rls] RPC_ALLOWLIST'te rol kapısı haritasında olmayan ad: ${unmapped.join(',')} (enforce'ta yalnız SA)`);
+    }
+  }
+}
+
 app.post('/rest/v1/rpc/:fn', async (c) => {
   const fn = c.req.param('fn');
   if (!RPC_RE.test(fn)) return c.json({ message: 'invalid rpc', code: 'bad_request' }, 400);
@@ -323,6 +361,15 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
   if (!isRpcAllowed(fn, RPC_ALLOWLIST)) {
     return c.json({ message: 'Bu fonksiyon çağrılamaz', code: 'forbidden' }, 403);
   }
+  // SPEC-P7 §4: RPC rol kapısı — allowlist'ten hemen sonra, gövde ayrıştırılmadan önce.
+  // RLS_MODE tanımsız/off → hiçbir şey (kimlik sorgusu yok; api-vayo).
+  const rlsCfg = getRlsConfig();
+  let rpcIsSA: boolean | undefined;
+  if (rlsCfg.mode !== 'off') {
+    const g = await rpcRoleGate(c, rlsCfg, auth, fn);
+    if ('response' in g) return g.response;
+    rpcIsSA = g.isSA;
+  }
   let body: Record<string, any> = {};
   try { body = await c.req.json(); } catch {}
   const params = body && typeof body === 'object' ? body : {};
@@ -341,7 +388,7 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
   try {
     return await withRequestContext(ctx, async (tx) => {
       if (rpcChecks !== 'off') {
-        await applyRpcChecks(tx as any, rpcChecks, getRlsConfig(), auth, fn, params);
+        await applyRpcChecks(tx as any, rpcChecks, rlsCfg, auth, fn, params, rpcIsSA);
       }
       const rows = await (tx as any).unsafe(sqlText, argNames.map((n) => params[n]));
       const result = rows[0]?.result;
@@ -359,6 +406,10 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
 // ─────────────────────────────────────────────────────────
 // /functions/v1/<name> — Edge function: gerçek + stublar
 // ─────────────────────────────────────────────────────────
+// SPEC-P7 §6: /functions/v1 yetki kapısı. authnMiddleware'den sonra, ilk fonksiyon rotasından önce.
+// RLS_FN_CHECKS tanımsız/off → ilk satırı `return next()` (gövde okunmaz, sorgu/log yok).
+app.use('/functions/v1/*', fnAuthz);
+
 app.get('/functions/v1/', (c) => c.json({
   ports: [
     'email-send', 'email-inbound', 'email-webhook', 'reply-classify',
@@ -405,9 +456,20 @@ app.post('/functions/v1/admin-set-password', async (c) => {
     SELECT id, email FROM auth.users WHERE id = ${userId} LIMIT 1
   `;
   if (!target[0]) return c.json({ error: 'user_not_found' }, 404);
+  let mfaCommit: ((pw: string) => Promise<Response | null>) | undefined;
+  if (MFA) { // SPEC-2FA §6.7 (v3): yeniden doğrulama; şifre + iki kişi kuralı + gen bump tek transaction'da
+    const g = await MFA.adminSetPasswordGate(c, auth.userId, target[0], body);
+    if ('response' in g) return g.response;
+    mfaCommit = g.commit;
+  }
 
   try {
-    await setUserPassword(userId, newPassword);
+    if (mfaCommit) {
+      const r = await mfaCommit(newPassword);
+      if (r) return r;
+    } else {
+      await setUserPassword(userId, newPassword);
+    }
     unlockAccount(target[0].email); // şifre sıfırlanan hesabın giriş kilidi de kalkar
     try {
       await sql`
@@ -447,6 +509,7 @@ app.post('/functions/v1/admin-unlock-login', async (c) => {
   `;
   if (!target[0]) return c.json({ error: 'user_not_found' }, 404);
   const wasLocked = unlockAccount(target[0].email);
+  if (MFA) await MFA.softUnlock(userId); // SPEC-2FA §6.7: yalnız yumuşak ikinci faktör kilidi
   try {
     await sql`
       INSERT INTO activity_events (user_id, event_type, category, points, target_type, target_id, metadata)
@@ -462,13 +525,15 @@ app.post('/functions/v1/admin-unlock-login', async (c) => {
 });
 
 // Rol kapısı: girişsiz → 401, rol dışı → 403. Rol, giriş anındaki token'dan gelir.
+// SPEC-P7 §6 adım 5: RLS_FN_CHECKS=enforce iken fnAuthz isteği DB kimliğiyle onayladıysa (fnGateOk)
+// JWT rolü atlanır (DB rolü esas; JWT'si bayat ama DB'de yetkili kişi reddedilmez). Off/shadow: bugünkü JWT.
 const ADMIN = ['super_admin'] as const;
 const SALES = ['super_admin', 'partner'] as const; // satış uygulamasının kapısıyla aynı
 function onlyRoles(roles: readonly string[], h: (c: Context) => Response | Promise<Response>) {
   return async (c: Context) => {
     const auth = requireAuth(c);
     if (!auth) return c.json({ error: 'unauthorized' }, 401);
-    if (!roles.includes(auth.role)) return c.json({ error: 'forbidden' }, 403);
+    if (!roles.includes(auth.role) && !fnGateBypassesJwt(c)) return c.json({ error: 'forbidden' }, 403);
     return h(c);
   };
 }
@@ -559,7 +624,7 @@ app.delete('/functions/v1/settlement-transfer/:id', (c) => handleSettlementTrans
 app.post('/functions/v1/email-test', async (c) => {
   const auth = requireAuth(c);
   if (!auth) return c.json({ message: 'Auth gerek' }, 401);
-  if (auth.role !== 'super_admin') return c.json({ message: 'super_admin gerek' }, 403);
+  if (auth.role !== 'super_admin' && !fnGateBypassesJwt(c)) return c.json({ message: 'super_admin gerek' }, 403);
   const body = await c.req.json().catch(() => ({}));
   const to = body.to ?? auth.email;
   const result = await sendTestEmail(to);
@@ -582,6 +647,9 @@ app.all('/storage/v1/*', (c) => c.json({
   error: 'storage_proxy_decommissioned',
   message: 'nginx config kontrol et — /storage/v1/* lokal disk\'ten serv edilmeli',
 }, 410));
+
+if (docsFlagOn(process.env)) registerDocsRoutes(app);
+if (MFA) MFA.register(app); // SPEC-2FA §6: /auth/v1/mfa/*, /auth/v1/admin/mfa-*
 
 // ─────────────────────────────────────────────────────────
 // 404 + error

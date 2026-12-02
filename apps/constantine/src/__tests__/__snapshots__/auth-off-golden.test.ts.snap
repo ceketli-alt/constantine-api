@@ -1,0 +1,2181 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`auth off golden: admin uçları + logout + yeni yollar yok > admin-set-password başarı + 400'ler + 404 + kilit açılır 1`] = `
+{
+  "guardLockedAtEnd": false,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "email": "crew@test.invalid",
+        "ok": true,
+        "user_id": "00000000-0000-0000-0000-0000000000c1",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-set-password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+        {
+          "text": "
+    SELECT id, email FROM auth.users WHERE id = $? LIMIT 1
+  ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000c1",
+          ],
+        },
+        {
+          "text": "
+    INSERT INTO auth.users (id, email, encrypted_password, password_hash)
+    VALUES ($?, '', '', $?)
+    ON CONFLICT (id) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = now()
+  ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000c1",
+            "<argon2>",
+          ],
+        },
+        {
+          "text": "
+        INSERT INTO activity_events (user_id, event_type, category, points, target_type, target_id, metadata)
+        VALUES (
+          $?::uuid, 'admin_password_reset', 'critical', 0, 'profile', $?::uuid,
+          $?
+        )
+      ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+            "00000000-0000-0000-0000-0000000000c1",
+            {
+              "__json": {
+                "source": "admin_panel",
+                "target_email": "crew@test.invalid",
+              },
+            },
+          ],
+        },
+      ],
+      "status": 200,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "detail": "user_id gerekli",
+        "error": "invalid_request",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-set-password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "detail": "new_password en az 6 karakter olmalı",
+        "error": "invalid_request",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-set-password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "detail": "new_password en az 6 karakter olmalı",
+        "error": "invalid_request",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-set-password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_json",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-set-password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "user_not_found",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-set-password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+        {
+          "text": "
+    SELECT id, email FROM auth.users WHERE id = $? LIMIT 1
+  ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000f9",
+          ],
+        },
+      ],
+      "status": 404,
+    },
+    {
+      "body": {
+        "email": "sa@test.invalid",
+        "ok": true,
+        "user_id": "00000000-0000-0000-0000-0000000000a1",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-set-password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+        {
+          "text": "
+    SELECT id, email FROM auth.users WHERE id = $? LIMIT 1
+  ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+        {
+          "text": "
+    INSERT INTO auth.users (id, email, encrypted_password, password_hash)
+    VALUES ($?, '', '', $?)
+    ON CONFLICT (id) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = now()
+  ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+            "<argon2>",
+          ],
+        },
+        {
+          "text": "
+        INSERT INTO activity_events (user_id, event_type, category, points, target_type, target_id, metadata)
+        VALUES (
+          $?::uuid, 'admin_password_reset', 'critical', 0, 'profile', $?::uuid,
+          $?
+        )
+      ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+            "00000000-0000-0000-0000-0000000000a1",
+            {
+              "__json": {
+                "source": "admin_panel",
+                "target_email": "sa@test.invalid",
+              },
+            },
+          ],
+        },
+      ],
+      "status": 200,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: admin uçları + logout + yeni yollar yok > admin-unlock-login başarı (kilitli ve kilitsiz) 1`] = `
+{
+  "guardLockedAtEnd": false,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "ok": true,
+        "user_id": "00000000-0000-0000-0000-0000000000c1",
+        "was_locked": true,
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-unlock-login",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+        {
+          "text": "
+    SELECT id, email FROM auth.users WHERE id = $? LIMIT 1
+  ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000c1",
+          ],
+        },
+        {
+          "text": "
+      INSERT INTO activity_events (user_id, event_type, category, points, target_type, target_id, metadata)
+      VALUES (
+        $?::uuid, 'admin_login_unlock', 'critical', 0, 'profile', $?::uuid,
+        $?
+      )
+    ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+            "00000000-0000-0000-0000-0000000000c1",
+            {
+              "__json": {
+                "target_email": "crew@test.invalid",
+                "was_locked": true,
+              },
+            },
+          ],
+        },
+      ],
+      "status": 200,
+    },
+    {
+      "body": {
+        "ok": true,
+        "user_id": "00000000-0000-0000-0000-0000000000c1",
+        "was_locked": false,
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-unlock-login",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+        {
+          "text": "
+    SELECT id, email FROM auth.users WHERE id = $? LIMIT 1
+  ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000c1",
+          ],
+        },
+        {
+          "text": "
+      INSERT INTO activity_events (user_id, event_type, category, points, target_type, target_id, metadata)
+      VALUES (
+        $?::uuid, 'admin_login_unlock', 'critical', 0, 'profile', $?::uuid,
+        $?
+      )
+    ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+            "00000000-0000-0000-0000-0000000000c1",
+            {
+              "__json": {
+                "target_email": "crew@test.invalid",
+                "was_locked": false,
+              },
+            },
+          ],
+        },
+      ],
+      "status": 200,
+    },
+    {
+      "body": {
+        "access_token": {
+          "claims": {
+            "aud": "authenticated",
+            "email": "crew@test.invalid",
+            "role": "crew",
+            "sub": "00000000-0000-0000-0000-0000000000c1",
+          },
+          "jwt": [
+            "aud",
+            "email",
+            "exp",
+            "iat",
+            "role",
+            "sub",
+          ],
+          "ttl": 3600,
+        },
+        "expires_at": 3600,
+        "expires_in": 3600,
+        "refresh_token": {
+          "claims": {
+            "sub": "00000000-0000-0000-0000-0000000000c1",
+            "typ": "refresh",
+          },
+          "jwt": [
+            "exp",
+            "iat",
+            "sub",
+            "typ",
+          ],
+          "ttl": 2592000,
+        },
+        "token_type": "bearer",
+        "user": {
+          "app_metadata": {
+            "provider": "email",
+            "providers": [
+              "email",
+            ],
+          },
+          "aud": "authenticated",
+          "confirmed_at": "2026-01-02T03:04:05.000Z",
+          "created_at": "2026-01-02T03:04:05.000Z",
+          "email": "crew@test.invalid",
+          "email_confirmed_at": "2026-01-02T03:04:05.000Z",
+          "id": "00000000-0000-0000-0000-0000000000c1",
+          "identities": [
+            {
+              "created_at": "2026-01-02T03:04:05.000Z",
+              "id": "00000000-0000-0000-0000-0000000000c1",
+              "identity_data": {
+                "email": "crew@test.invalid",
+                "email_verified": true,
+                "sub": "00000000-0000-0000-0000-0000000000c1",
+              },
+              "identity_id": "00000000-0000-0000-0000-0000000000c1",
+              "last_sign_in_at": "<now>",
+              "provider": "email",
+              "updated_at": "<now>",
+              "user_id": "00000000-0000-0000-0000-0000000000c1",
+            },
+          ],
+          "is_anonymous": false,
+          "last_sign_in_at": "<now>",
+          "phone": "",
+          "role": "authenticated",
+          "updated_at": "<now>",
+          "user_metadata": {
+            "email": "crew@test.invalid",
+            "email_verified": true,
+            "full_name": "crew@test.invalid",
+            "phone_verified": false,
+            "role": "crew",
+            "sub": "00000000-0000-0000-0000-0000000000c1",
+          },
+        },
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+        {
+          "text": "
+      SELECT u.id, u.email, u.created_at, p.role::text AS role, p.active, p.full_name
+      FROM auth.users u
+      LEFT JOIN public.profiles p ON p.id = u.id
+      WHERE u.id = $?
+    ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000c1",
+          ],
+        },
+      ],
+      "status": 200,
+    },
+    {
+      "body": {
+        "detail": "Sadece super_admin giriş kilidi açabilir",
+        "error": "forbidden",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /functions/v1/admin-unlock-login",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "SELECT role::text AS role FROM profiles WHERE id = $? LIMIT 1",
+          "values": [
+            "00000000-0000-0000-0000-0000000000c1",
+          ],
+        },
+      ],
+      "status": 403,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: admin uçları + logout + yeni yollar yok > logout 204; /auth/v1/mfa/* ve /auth/v1/admin/mfa-* 404; signup/recover/PUT user 404 1`] = `
+{
+  "guardLockedAtEnd": null,
+  "logs": [],
+  "steps": [
+    {
+      "body": "",
+      "cacheControl": null,
+      "contentType": null,
+      "request": "POST /auth/v1/logout",
+      "retryAfter": null,
+      "sql": [],
+      "status": 204,
+    },
+    {
+      "body": "",
+      "cacheControl": null,
+      "contentType": null,
+      "request": "POST /auth/v1/logout",
+      "retryAfter": null,
+      "sql": [],
+      "status": 204,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "GET /auth/v1/mfa/status",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "GET /auth/v1/mfa/status",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/mfa/enroll/start",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/mfa/enroll/confirm",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/mfa/disable",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/mfa/recovery-codes",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/admin/mfa-reset",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "GET /auth/v1/admin/mfa-users",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/signup",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/recover",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "code": "not_found",
+        "message": "Bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "PUT /auth/v1/user",
+      "retryAfter": null,
+      "sql": [],
+      "status": 404,
+    },
+    {
+      "body": {
+        "app_metadata": {
+          "provider": "email",
+          "providers": [
+            "email",
+          ],
+        },
+        "aud": "authenticated",
+        "confirmed_at": "2026-01-02T03:04:05.000Z",
+        "created_at": "2026-01-02T03:04:05.000Z",
+        "email": "sa@test.invalid",
+        "email_confirmed_at": "2026-01-02T03:04:05.000Z",
+        "id": "00000000-0000-0000-0000-0000000000a1",
+        "identities": [
+          {
+            "created_at": "2026-01-02T03:04:05.000Z",
+            "id": "00000000-0000-0000-0000-0000000000a1",
+            "identity_data": {
+              "email": "sa@test.invalid",
+              "email_verified": true,
+              "sub": "00000000-0000-0000-0000-0000000000a1",
+            },
+            "identity_id": "00000000-0000-0000-0000-0000000000a1",
+            "last_sign_in_at": "<now>",
+            "provider": "email",
+            "updated_at": "<now>",
+            "user_id": "00000000-0000-0000-0000-0000000000a1",
+          },
+        ],
+        "is_anonymous": false,
+        "last_sign_in_at": "<now>",
+        "phone": "",
+        "role": "authenticated",
+        "updated_at": "<now>",
+        "user_metadata": {
+          "email": "sa@test.invalid",
+          "email_verified": true,
+          "full_name": "Test SA",
+          "phone_verified": false,
+          "role": "super_admin",
+          "sub": "00000000-0000-0000-0000-0000000000a1",
+        },
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "GET /auth/v1/user",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.created_at, p.role::text AS role, p.active, p.full_name
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE u.id = $?
+  ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+      ],
+      "status": 200,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: password grant > 4 yanlış + doğru → sayaç sıfır, sonra 4 yanlış kilitlemez 1`] = `
+{
+  "guardLockedAtEnd": false,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "access_token": {
+          "claims": {
+            "aud": "authenticated",
+            "email": "crew@test.invalid",
+            "role": "crew",
+            "sub": "00000000-0000-0000-0000-0000000000c1",
+          },
+          "jwt": [
+            "aud",
+            "email",
+            "exp",
+            "iat",
+            "role",
+            "sub",
+          ],
+          "ttl": 3600,
+        },
+        "expires_at": 3600,
+        "expires_in": 3600,
+        "refresh_token": {
+          "claims": {
+            "sub": "00000000-0000-0000-0000-0000000000c1",
+            "typ": "refresh",
+          },
+          "jwt": [
+            "exp",
+            "iat",
+            "sub",
+            "typ",
+          ],
+          "ttl": 2592000,
+        },
+        "token_type": "bearer",
+        "user": {
+          "app_metadata": {
+            "provider": "email",
+            "providers": [
+              "email",
+            ],
+          },
+          "aud": "authenticated",
+          "confirmed_at": "2026-01-02T03:04:05.000Z",
+          "created_at": "2026-01-02T03:04:05.000Z",
+          "email": "crew@test.invalid",
+          "email_confirmed_at": "2026-01-02T03:04:05.000Z",
+          "id": "00000000-0000-0000-0000-0000000000c1",
+          "identities": [
+            {
+              "created_at": "2026-01-02T03:04:05.000Z",
+              "id": "00000000-0000-0000-0000-0000000000c1",
+              "identity_data": {
+                "email": "crew@test.invalid",
+                "email_verified": true,
+                "sub": "00000000-0000-0000-0000-0000000000c1",
+              },
+              "identity_id": "00000000-0000-0000-0000-0000000000c1",
+              "last_sign_in_at": "<now>",
+              "provider": "email",
+              "updated_at": "<now>",
+              "user_id": "00000000-0000-0000-0000-0000000000c1",
+            },
+          ],
+          "is_anonymous": false,
+          "last_sign_in_at": "<now>",
+          "phone": "",
+          "role": "authenticated",
+          "updated_at": "<now>",
+          "user_metadata": {
+            "email": "crew@test.invalid",
+            "email_verified": true,
+            "full_name": "crew@test.invalid",
+            "phone_verified": false,
+            "role": "crew",
+            "sub": "00000000-0000-0000-0000-0000000000c1",
+          },
+        },
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+        {
+          "text": "
+      SELECT u.id, u.email, u.created_at, p.role::text AS role, p.active, p.full_name
+      FROM auth.users u
+      LEFT JOIN public.profiles p ON p.id = u.id
+      WHERE u.id = $?
+    ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000c1",
+          ],
+        },
+      ],
+      "status": 200,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: password grant > 5 yanlış → kilit 429 (doğru şifre de), Retry-After 1`] = `
+{
+  "guardLockedAtEnd": true,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "too_many_attempts",
+        "error_description": "Çok fazla hatalı deneme. 15 dakika sonra tekrar deneyin.",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": "900",
+      "sql": [],
+      "status": 429,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: password grant > başarı (SA) 1`] = `
+{
+  "guardLockedAtEnd": false,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "access_token": {
+          "claims": {
+            "aud": "authenticated",
+            "email": "sa@test.invalid",
+            "role": "super_admin",
+            "sub": "00000000-0000-0000-0000-0000000000a1",
+          },
+          "jwt": [
+            "aud",
+            "email",
+            "exp",
+            "iat",
+            "role",
+            "sub",
+          ],
+          "ttl": 3600,
+        },
+        "expires_at": 3600,
+        "expires_in": 3600,
+        "refresh_token": {
+          "claims": {
+            "sub": "00000000-0000-0000-0000-0000000000a1",
+            "typ": "refresh",
+          },
+          "jwt": [
+            "exp",
+            "iat",
+            "sub",
+            "typ",
+          ],
+          "ttl": 2592000,
+        },
+        "token_type": "bearer",
+        "user": {
+          "app_metadata": {
+            "provider": "email",
+            "providers": [
+              "email",
+            ],
+          },
+          "aud": "authenticated",
+          "confirmed_at": "2026-01-02T03:04:05.000Z",
+          "created_at": "2026-01-02T03:04:05.000Z",
+          "email": "sa@test.invalid",
+          "email_confirmed_at": "2026-01-02T03:04:05.000Z",
+          "id": "00000000-0000-0000-0000-0000000000a1",
+          "identities": [
+            {
+              "created_at": "2026-01-02T03:04:05.000Z",
+              "id": "00000000-0000-0000-0000-0000000000a1",
+              "identity_data": {
+                "email": "sa@test.invalid",
+                "email_verified": true,
+                "sub": "00000000-0000-0000-0000-0000000000a1",
+              },
+              "identity_id": "00000000-0000-0000-0000-0000000000a1",
+              "last_sign_in_at": "<now>",
+              "provider": "email",
+              "updated_at": "<now>",
+              "user_id": "00000000-0000-0000-0000-0000000000a1",
+            },
+          ],
+          "is_anonymous": false,
+          "last_sign_in_at": "<now>",
+          "phone": "",
+          "role": "authenticated",
+          "updated_at": "<now>",
+          "user_metadata": {
+            "email": "sa@test.invalid",
+            "email_verified": true,
+            "full_name": "Test SA",
+            "phone_verified": false,
+            "role": "super_admin",
+            "sub": "00000000-0000-0000-0000-0000000000a1",
+          },
+        },
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "sa@test.invalid",
+          ],
+        },
+        {
+          "text": "
+      SELECT u.id, u.email, u.created_at, p.role::text AS role, p.active, p.full_name
+      FROM auth.users u
+      LEFT JOIN public.profiles p ON p.id = u.id
+      WHERE u.id = $?
+    ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+      ],
+      "status": 200,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: password grant > başarı (full_name yok) 1`] = `
+{
+  "guardLockedAtEnd": false,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "access_token": {
+          "claims": {
+            "aud": "authenticated",
+            "email": "crew@test.invalid",
+            "role": "crew",
+            "sub": "00000000-0000-0000-0000-0000000000c1",
+          },
+          "jwt": [
+            "aud",
+            "email",
+            "exp",
+            "iat",
+            "role",
+            "sub",
+          ],
+          "ttl": 3600,
+        },
+        "expires_at": 3600,
+        "expires_in": 3600,
+        "refresh_token": {
+          "claims": {
+            "sub": "00000000-0000-0000-0000-0000000000c1",
+            "typ": "refresh",
+          },
+          "jwt": [
+            "exp",
+            "iat",
+            "sub",
+            "typ",
+          ],
+          "ttl": 2592000,
+        },
+        "token_type": "bearer",
+        "user": {
+          "app_metadata": {
+            "provider": "email",
+            "providers": [
+              "email",
+            ],
+          },
+          "aud": "authenticated",
+          "confirmed_at": "2026-01-02T03:04:05.000Z",
+          "created_at": "2026-01-02T03:04:05.000Z",
+          "email": "crew@test.invalid",
+          "email_confirmed_at": "2026-01-02T03:04:05.000Z",
+          "id": "00000000-0000-0000-0000-0000000000c1",
+          "identities": [
+            {
+              "created_at": "2026-01-02T03:04:05.000Z",
+              "id": "00000000-0000-0000-0000-0000000000c1",
+              "identity_data": {
+                "email": "crew@test.invalid",
+                "email_verified": true,
+                "sub": "00000000-0000-0000-0000-0000000000c1",
+              },
+              "identity_id": "00000000-0000-0000-0000-0000000000c1",
+              "last_sign_in_at": "<now>",
+              "provider": "email",
+              "updated_at": "<now>",
+              "user_id": "00000000-0000-0000-0000-0000000000c1",
+            },
+          ],
+          "is_anonymous": false,
+          "last_sign_in_at": "<now>",
+          "phone": "",
+          "role": "authenticated",
+          "updated_at": "<now>",
+          "user_metadata": {
+            "email": "crew@test.invalid",
+            "email_verified": true,
+            "full_name": "crew@test.invalid",
+            "phone_verified": false,
+            "role": "crew",
+            "sub": "00000000-0000-0000-0000-0000000000c1",
+          },
+        },
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+        {
+          "text": "
+      SELECT u.id, u.email, u.created_at, p.role::text AS role, p.active, p.full_name
+      FROM auth.users u
+      LEFT JOIN public.profiles p ON p.id = u.id
+      WHERE u.id = $?
+    ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000c1",
+          ],
+        },
+      ],
+      "status": 200,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: password grant > geçersiz girdi (ASCII dışı, boş, eksik, tip) 1`] = `
+{
+  "guardLockedAtEnd": null,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_request",
+        "error_description": "email + password gerekli",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_request",
+        "error_description": "email + password gerekli",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_request",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: password grant > hash yok (sahte hash ile doğrulama) 1`] = `
+{
+  "guardLockedAtEnd": false,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "nohash@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: password grant > olmayan hesap 1`] = `
+{
+  "guardLockedAtEnd": false,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "yok@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: password grant > pasif 403 (doğru şifre); pasif yanlış şifre 400 1`] = `
+{
+  "guardLockedAtEnd": false,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Hesap pasif",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "pasif@test.invalid",
+          ],
+        },
+      ],
+      "status": 403,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "pasif@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: password grant > yanlış şifre 1`] = `
+{
+  "guardLockedAtEnd": false,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Kullanıcı bilgileri veya şifre hatalı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=password",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+    SELECT u.id, u.email, u.password_hash, p.role::text AS role, p.active
+    FROM auth.users u
+    LEFT JOIN public.profiles p ON p.id = u.id
+    WHERE lower(u.email) = lower($?)
+    LIMIT 1
+  ",
+          "values": [
+            "crew@test.invalid",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: refresh grant > başarı + payload anahtarları 1`] = `
+{
+  "guardLockedAtEnd": null,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "access_token": {
+          "claims": {
+            "aud": "authenticated",
+            "email": "sa@test.invalid",
+            "role": "super_admin",
+            "sub": "00000000-0000-0000-0000-0000000000a1",
+          },
+          "jwt": [
+            "aud",
+            "email",
+            "exp",
+            "iat",
+            "role",
+            "sub",
+          ],
+          "ttl": 3600,
+        },
+        "expires_at": 3600,
+        "expires_in": 3600,
+        "refresh_token": {
+          "claims": {
+            "sub": "00000000-0000-0000-0000-0000000000a1",
+            "typ": "refresh",
+          },
+          "jwt": [
+            "exp",
+            "iat",
+            "sub",
+            "typ",
+          ],
+          "ttl": 2592000,
+        },
+        "token_type": "bearer",
+        "user": {
+          "app_metadata": {
+            "provider": "email",
+            "providers": [
+              "email",
+            ],
+          },
+          "aud": "authenticated",
+          "confirmed_at": "2026-01-02T03:04:05.000Z",
+          "created_at": "2026-01-02T03:04:05.000Z",
+          "email": "sa@test.invalid",
+          "email_confirmed_at": "2026-01-02T03:04:05.000Z",
+          "id": "00000000-0000-0000-0000-0000000000a1",
+          "identities": [
+            {
+              "created_at": "2026-01-02T03:04:05.000Z",
+              "id": "00000000-0000-0000-0000-0000000000a1",
+              "identity_data": {
+                "email": "sa@test.invalid",
+                "email_verified": true,
+                "sub": "00000000-0000-0000-0000-0000000000a1",
+              },
+              "identity_id": "00000000-0000-0000-0000-0000000000a1",
+              "last_sign_in_at": "<now>",
+              "provider": "email",
+              "updated_at": "<now>",
+              "user_id": "00000000-0000-0000-0000-0000000000a1",
+            },
+          ],
+          "is_anonymous": false,
+          "last_sign_in_at": "<now>",
+          "phone": "",
+          "role": "authenticated",
+          "updated_at": "<now>",
+          "user_metadata": {
+            "email": "sa@test.invalid",
+            "email_verified": true,
+            "full_name": "Test SA",
+            "phone_verified": false,
+            "role": "super_admin",
+            "sub": "00000000-0000-0000-0000-0000000000a1",
+          },
+        },
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=refresh_token",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+      SELECT u.id, u.email, u.created_at, p.role::text AS role, p.active, p.full_name
+      FROM auth.users u
+      LEFT JOIN public.profiles p ON p.id = u.id
+      WHERE u.id = $?
+      LIMIT 1
+    ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000a1",
+          ],
+        },
+      ],
+      "status": 200,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: refresh grant > bozuk / eksik / erişim token'ı refresh olarak 1`] = `
+{
+  "guardLockedAtEnd": null,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "JWS Protected Header is invalid",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=refresh_token",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_request",
+        "error_description": "refresh_token gerekli",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=refresh_token",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Bu bir refresh token değil",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=refresh_token",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Bu bir refresh token değil",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=refresh_token",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Refresh token sub eksik",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=refresh_token",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "signature verification failed",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=refresh_token",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: refresh grant > desteklenmeyen grant ve grant_type=mfa 1`] = `
+{
+  "guardLockedAtEnd": null,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "unsupported_grant_type",
+        "error_description": "grant_type=mfa desteklenmiyor",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=mfa",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "unsupported_grant_type",
+        "error_description": "grant_type=nope desteklenmiyor",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=nope",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+    {
+      "body": {
+        "error": "unsupported_grant_type",
+        "error_description": "grant_type=undefined desteklenmiyor",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token",
+      "retryAfter": null,
+      "sql": [],
+      "status": 400,
+    },
+  ],
+}
+`;
+
+exports[`auth off golden: refresh grant > pasif 403, hesap yok 400 1`] = `
+{
+  "guardLockedAtEnd": null,
+  "logs": [],
+  "steps": [
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Hesap pasif",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=refresh_token",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+      SELECT u.id, u.email, u.created_at, p.role::text AS role, p.active, p.full_name
+      FROM auth.users u
+      LEFT JOIN public.profiles p ON p.id = u.id
+      WHERE u.id = $?
+      LIMIT 1
+    ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000d1",
+          ],
+        },
+      ],
+      "status": 403,
+    },
+    {
+      "body": {
+        "error": "invalid_grant",
+        "error_description": "Hesap bulunamadı",
+      },
+      "cacheControl": null,
+      "contentType": "application/json",
+      "request": "POST /auth/v1/token?grant_type=refresh_token",
+      "retryAfter": null,
+      "sql": [
+        {
+          "text": "
+      SELECT u.id, u.email, u.created_at, p.role::text AS role, p.active, p.full_name
+      FROM auth.users u
+      LEFT JOIN public.profiles p ON p.id = u.id
+      WHERE u.id = $?
+      LIMIT 1
+    ",
+          "values": [
+            "00000000-0000-0000-0000-0000000000f9",
+          ],
+        },
+      ],
+      "status": 400,
+    },
+  ],
+}
+`;

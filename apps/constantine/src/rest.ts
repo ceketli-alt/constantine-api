@@ -21,12 +21,24 @@
  */
 import type { Context } from 'hono';
 import { sql, withRequestContext } from './db.js';
-import { parseQuery, buildSelectSQL, buildCountSQL, buildInsertSQL, buildPatchSQL, buildDeleteSQL } from './pgrst-parser.js';
-import { checkTableAccess, requireAuth } from './middleware.js';
 import {
-  getRlsConfig, resolveRlsDecision, restOpFor, queryShape,
-  shadowRead, shadowWriteProbe, reportShadowWrite, type ShadowMeta,
+  parseQuery, buildSelectSQL, buildCountSQL, buildInsertSQL, buildPatchSQL, buildDeleteSQL, droppedFilterKeys,
+} from './pgrst-parser.js';
+import { checkTableAccess, requireAuth, type AuthContext } from './middleware.js';
+import {
+  getRlsConfig, resolveRlsDecision, restOpFor, restCrudOps, queryShape,
+  shadowRead, shadowWriteProbe, reportShadowWrite, reportGate, mapRestError, isPkOnlyFilter, probeHiddenRow,
+  ROW_FORBIDDEN_MSG, type ShadowMeta, type RlsConfig, type RlsDecision,
 } from './rls.js';
+import {
+  decideTableGate, decideRpcGate, parseGateTransition, rlsDecisionForGate, gateDenyBody, rpcGateDenyBody,
+  RPC_GATE, type GateDecision,
+} from './rls-gate.js';
+import {
+  getIdentity, invalidateIdentityCache, invalidateIdentityUsers, identityErrorOutcome, reportIdentityError, ROLE_UNAVAILABLE_BODY,
+  type Identity,
+} from './rls-identity.js';
+import { getFnCheckMode } from './fn-authz.js';
 import type { RequestDbOptions } from './db.js';
 
 // DİKKAT: buraya SADECE içeriği herkese açık olabilecek tablolar girer.
@@ -67,6 +79,100 @@ async function guardVersionProbe(): Promise<number | null> {
   return Number.isFinite(v) ? v : null;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SPEC-P7: DB kimliği + kapı (yalnız RLS_MODE ≠ off; off'ta bu fonksiyonlar hiç çağrılmaz)
+// ─────────────────────────────────────────────────────────────────────────────
+
+type IdentityStep = { kind: 'ok'; identity: Identity } | { kind: 'skip' } | { kind: 'unavailable' };
+
+/**
+ * §3 okuma hatası: shadow → kapı bu istekte değerlendirilmez ('skip'); enforce → (son bilinen ≤5 dk
+ * rls-identity içinde) JWT SA geçer ('skip'), diğerleri 503 ('unavailable').
+ */
+async function loadGateIdentity(auth: AuthContext, mode: 'shadow' | 'enforce', where: 'rest' | 'rpc'): Promise<IdentityStep> {
+  try {
+    return { kind: 'ok', identity: await getIdentity(auth.userId, { jwtRole: auth.role, mode }) };
+  } catch (e) {
+    reportIdentityError(where, e);
+    return identityErrorOutcome(mode, auth.role) === 'unavailable' ? { kind: 'unavailable' } : { kind: 'skip' };
+  }
+}
+
+/** Red öncesi taze okuma (rls-identity kullanıcı başına 5 sn'de 1 ile sınırlar). Hata → null (ilk karar geçerli). */
+async function freshGateIdentity(auth: AuthContext, mode: 'shadow' | 'enforce'): Promise<Identity | null> {
+  try { return await getIdentity(auth.userId, { fresh: true, jwtRole: auth.role, mode }); } catch { return null; }
+}
+
+/**
+ * Kimliğin kayıt/kapı işlemlerinde kullanılan rolü (§3 effAuth). Bilinmeyen kimlik (pasif, member,
+ * profilsiz) 'none': pasif bir super_admin'in profil rolü RLS kararında "SA → off" sayılmasın,
+ * shadow karşılaştırması onun için de çalışsın (SPEC-P7 v3 §15 F4; "pasif = diğer").
+ */
+export function effectiveRole(identity: Identity): string {
+  if (identity.isSA) return 'super_admin';
+  return identity.known ? (identity.profileRole ?? 'none') : 'none';
+}
+
+/**
+ * profiles / boat_assignments yazmasında kimlik önbelleğinden düşecek kullanıcılar (§3, P7-SEC-4).
+ * Satırlar `RETURNING *` sonucu (yalnız gerçekten yazılan satırlar). profiles → id, boat_assignments → user_id.
+ * 'all': etkilenen kullanıcı satırdan bilinemiyor (PATCH gövdesi anahtar sütunu değiştiriyor ya da satırda
+ * anahtar yok) → tüm önbellek. Boş dizi → temizlik yok (0 satır).
+ */
+export function identityWriteTargets(table: string, rows: unknown, patchBody?: unknown): string[] | 'all' {
+  const col = table === 'profiles' ? 'id' : 'user_id';
+  if (patchBody !== null && typeof patchBody === 'object' && Object.hasOwn(patchBody, col)) return 'all';
+  if (!Array.isArray(rows)) return 'all';
+  const out: string[] = [];
+  for (const r of rows) {
+    const v = r !== null && typeof r === 'object' ? (r as Record<string, unknown>)[col] : undefined;
+    if (typeof v !== 'string' || v === '') return 'all';
+    out.push(v);
+  }
+  return out;
+}
+
+const RPC_RULE_NAME = (fn: string): string => (Object.hasOwn(RPC_GATE, fn) ? RPC_GATE[fn]!.kind : 'unmapped');
+
+/**
+ * SPEC-P7 §4: RPC rol kapısı. server.ts'te allowlist kontrolünden hemen sonra, gövde ayrıştırılmadan
+ * önce çağrılır; yalnız RLS_MODE ≠ off. service_role atlanır (kimlik okunmaz).
+ * Dönüş: `response` → istek burada biter (enforce 403 / 503); değilse `isSA` applyRpcChecks'e gider
+ * (undefined = kimlik okunamadı/atlandı → bugünkü JWT davranışı).
+ */
+export async function rpcRoleGate(
+  c: Context,
+  cfg: RlsConfig,
+  auth: AuthContext,
+  fn: string,
+): Promise<{ response: Response } | { isSA: boolean | undefined }> {
+  if (cfg.mode === 'off' || auth.role === 'service_role') return { isSA: undefined };
+  const mode = cfg.mode;
+  const step = await loadGateIdentity(auth, mode, 'rpc');
+  if (step.kind === 'unavailable') return { response: c.json(ROLE_UNAVAILABLE_BODY, 503) };
+  if (step.kind === 'skip') return { isSA: undefined };
+  let identity = step.identity;
+  let d = decideRpcGate(fn, identity);
+  if (!d.allow && mode === 'enforce') {
+    const fresh = await freshGateIdentity(auth, mode);
+    if (fresh) { identity = fresh; d = decideRpcGate(fn, fresh); }
+  }
+  if (!d.allow) {
+    reportGate({
+      user: auth.userId, role: identity.profileRole ?? 'none', jwtRole: auth.role,
+      method: 'RPC', table: `rpc:${fn}`, query: `rule=${RPC_RULE_NAME(fn)}`,
+      constraint: d.constraint, kind: 'gate', wouldStatus: 403,
+    });
+    if (mode === 'enforce') return { response: c.json(rpcGateDenyBody(d), 403) };
+  }
+  return { isSA: identity.isSA };
+}
+
+const UNSUPPORTED_FILTER_BODY = { code: 'unsupported_filter', message: 'Gömülü kaynak filtresi yazmada desteklenmiyor' } as const;
+const FORBIDDEN_ROW_BODY = { code: 'forbidden_row', message: ROW_FORBIDDEN_MSG } as const;
+/** Bu tablolara başarılı yazmadan sonra (commit SONRASI) kimlik önbelleği temizlenir (§3). */
+const IDENTITY_TABLES: ReadonlySet<string> = new Set(['profiles', 'boat_assignments']);
+
 export async function handleRest(c: Context, method: string, table: string): Promise<Response> {
   const auth = c.get('auth');
   // HEAD (supabase-js `{ count: 'exact', head: true }`) bir OKUMADIR; 2026-11-30'a kadar 'write'
@@ -98,16 +204,82 @@ export async function handleRest(c: Context, method: string, table: string): Pro
     jwt: auth?.raw,
   };
 
-  // RLS geçişi (0019, rls.ts). RLS_MODE tanımsız/off → rls='off': dbOpts ve shadow yok,
-  // aşağıdaki her dal bugünkü kodun aynısını çalıştırır.
+  // RLS geçişi (0019, rls.ts). RLS_MODE tanımsız/off → rls='off': kimlik, kapı, dbOpts ve shadow yok,
+  // aşağıdaki her dal bugünkü kodun aynısını çalıştırır (Vayo bit-aynılığı, rls-off-golden.test.ts).
   const rlsCfg = getRlsConfig();
-  const rls = rlsCfg.mode === 'off' ? 'off' : await resolveRlsDecision(rlsCfg, table, auth, guardVersionProbe);
+  let effAuth: AuthContext | undefined = auth;
+  let identity: Identity | null = null;
+  let gate: GateDecision | null = null;
+  if (rlsCfg.mode !== 'off') {
+    // SPEC-P7 sıra: (eski checkTableAccess yukarıda) → kimlik → kapı → nested → effAuth ile karar.
+    const mode = rlsCfg.mode;
+    const ops = restCrudOps(method, prefer);
+    const logBase = () => ({
+      user: auth?.userId ?? '?', role: identity ? (identity.profileRole ?? 'none') : (auth?.role ?? 'none'),
+      jwtRole: auth?.role, method, table, query: queryShape(url.searchParams),
+    });
+    if (ops && auth && auth.role !== 'service_role') {
+      const step = await loadGateIdentity(auth, mode, 'rest');
+      if (step.kind === 'unavailable') return c.json(ROLE_UNAVAILABLE_BODY, 503);
+      if (step.kind === 'ok') {
+        identity = step.identity;
+        const transitionOn = parseGateTransition(process.env.RLS_GATE_TRANSITION);
+        gate = decideTableGate(table, ops, identity, transitionOn);
+        if (!gate.allow && mode === 'enforce') {
+          const fresh = await freshGateIdentity(auth, mode);
+          if (fresh) { identity = fresh; gate = decideTableGate(table, ops, fresh, transitionOn); }
+        }
+        if (!gate.allow) {
+          reportGate({ ...logBase(), constraint: gate.constraint, kind: 'gate', wouldStatus: 403 });
+          if (mode === 'enforce') return c.json(gateDenyBody(gate), 403);
+        } else if (gate.transition) {
+          reportGate({ ...logBase(), constraint: gate.constraint, kind: 'gate', wouldStatus: 200, transition: true });
+        }
+        effAuth = { ...auth, role: effectiveRole(identity) };
+      }
+    }
+    // §5.1 yazmada düşen gömülü filtre: SA dahil herkese (istek biçimi hatası, yetki reddi değil).
+    if (method === 'PATCH' || method === 'DELETE') {
+      if (droppedFilterKeys(url.searchParams).length > 0) {
+        reportGate({ ...logBase(), constraint: 'crm_gate_nested_filter', kind: 'nested_filter', wouldStatus: 400, code: '0A000' });
+        if (mode === 'enforce') return c.json(UNSUPPORTED_FILTER_BODY, 400);
+      }
+    }
+  }
+  let rls: RlsDecision = rlsCfg.mode === 'off' ? 'off' : await resolveRlsDecision(rlsCfg, table, effAuth, guardVersionProbe);
+  // §2.3: geçiş hücresinden geçen istekte RLS kararı enforce olamaz (crm_rest altında sessiz 0 satır olurdu).
+  if (gate) rls = rlsDecisionForGate(gate, rls);
   const dbOpts: RequestDbOptions | undefined = rls === 'enforce'
-    ? { dbRole: 'crm_rest', rlsGuc: 'enforce', skipRoleIfDbAdmin: auth?.role === 'super_admin' }
+    // §3: transaction içindeki app_is_admin() tek yetkili kaynak (önbellek bayat olsa da DB'de SA crm_rest'e düşmez).
+    ? { dbRole: 'crm_rest', rlsGuc: 'enforce', skipRoleIfDbAdmin: true }
     : undefined;
   const shadow: ShadowMeta | null = rls === 'shadow'
-    ? { user: auth?.userId ?? '', role: auth?.role ?? '', method, table, query: queryShape(url.searchParams) }
+    ? { user: auth?.userId ?? '', role: effAuth?.role ?? '', method, table, query: queryShape(url.searchParams) }
     : null;
+  // §5.3: enforce'ta id filtreli PATCH/DELETE 0 satıra dokunduysa gizli satır yoklaması (DB'de SA değilse).
+  const probeRow = rls === 'enforce' && !identity?.isSA && isPkOnlyFilter(pq);
+  const pkOnly = shadow !== null && isPkOnlyFilter(pq);
+  const forbiddenRow = (tx: any): Promise<Response | null> => probeHiddenRow(tx, rlsCfg, table, pq).then((hidden) => {
+    if (!hidden) return null;
+    reportGate({
+      user: auth?.userId ?? '?', role: identity ? (identity.profileRole ?? 'none') : (auth?.role ?? 'none'), jwtRole: auth?.role,
+      method, table, query: queryShape(url.searchParams), constraint: 'crm_gate_forbidden_row', kind: 'forbidden_row', wouldStatus: 403,
+    });
+    return c.json(FORBIDDEN_ROW_BODY, 403);
+  });
+  // §3: profiles / boat_assignments yazmasından sonra kimlik önbelleği, withRequestContext döndükten
+  // (COMMIT'ten) SONRA temizlenir. Kimlik önbelleği yalnız RLS_MODE ya da RLS_FN_CHECKS açıkken kullanılır.
+  // Yalnız gerçekten satır yazan istekte ve yalnız o satırların kullanıcıları (P7-SEC-4): 0 satır,
+  // forbidden_row 403'ü ve hata temizlemez; başka kullanıcıların önbelleğine dokunulmaz.
+  let written: unknown[] | null = null;
+  let patchBody: unknown;
+  const afterWrite = (res: Response): Response => {
+    if (!IDENTITY_TABLES.has(table) || (rlsCfg.mode === 'off' && getFnCheckMode() === 'off')) return res;
+    if (written === null || written.length === 0) return res;
+    const targets = identityWriteTargets(table, written, patchBody);
+    if (targets === 'all') invalidateIdentityCache(); else invalidateIdentityUsers(targets);
+    return res;
+  };
 
   // NOT (2026-08-19): aşağıdaki tüm `.unsafe(...)` çağrıları `{ simple: false }` taşır.
   // postgres.js protokolü şöyle seçiyor: `simple = 'simple' in options ? options.simple
@@ -156,11 +328,12 @@ export async function handleRest(c: Context, method: string, table: string): Pro
     if (method === 'POST') {
       const body = await c.req.json();
       const rows = Array.isArray(body) ? body : [body];
-      return await withRequestContext(ctx, async (tx) => {
+      return afterWrite(await withRequestContext(ctx, async (tx) => {
         const params: unknown[] = [];
         const { sqlText } = buildInsertSQL(table, rows, params, prefer.includes('resolution=ignore-duplicates') ? 'ignore' : undefined);
         const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const inserted = await (tx as any).unsafe(sqlText, params, { simple: false });
+        written = inserted;
         if (shadow && probe) reportShadowWrite(shadow, probe, inserted);
         // PostgREST: INSERT → 201 Created. Body null değil; representation yoksa boş array konvansiyonu.
         // Not: 201 null-body status değil, '' yerine null da kabul olur ama '[]' supabase-js client
@@ -177,17 +350,23 @@ export async function handleRest(c: Context, method: string, table: string): Pro
           return new Response(JSON.stringify({ code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'Results contain ' + inserted.length + ' rows' }), { status: 406, headers: { 'Content-Type': 'application/json' } });
         }
         return new Response(safeStringify(inserted), { status: 201, headers: { 'Content-Type': 'application/json' } });
-      }, dbOpts);
+      }, dbOpts));
     }
 
     if (method === 'PATCH') {
       const body = await c.req.json();
-      return await withRequestContext(ctx, async (tx) => {
+      patchBody = body;
+      return afterWrite(await withRequestContext(ctx, async (tx) => {
         const params: unknown[] = [];
         const { sqlText } = buildPatchSQL(table, pq, body, params);
         const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const updated = await (tx as any).unsafe(sqlText, params, { simple: false });
-        if (shadow && probe) reportShadowWrite(shadow, probe, updated);
+        written = updated;
+        if (shadow && probe) reportShadowWrite(shadow, probe, updated, { pkOnly });
+        if (probeRow && updated.length === 0) {
+          const denied = await forbiddenRow(tx);
+          if (denied) return denied;
+        }
         // Fetch spec: 204 No Content MUST have null body. '' bile undici Response constructor'da
         // TypeError atar. representation yoksa null body + 204 dön.
         if (!returnRepresentation) {
@@ -201,16 +380,21 @@ export async function handleRest(c: Context, method: string, table: string): Pro
           return new Response(JSON.stringify({ code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'Results contain ' + updated.length + ' rows' }), { status: 406, headers: { 'Content-Type': 'application/json' } });
         }
         return new Response(safeStringify(updated), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }, dbOpts);
+      }, dbOpts));
     }
 
     if (method === 'DELETE') {
-      return await withRequestContext(ctx, async (tx) => {
+      return afterWrite(await withRequestContext(ctx, async (tx) => {
         const params: unknown[] = [];
         const { sqlText } = buildDeleteSQL(table, pq, params);
         const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const deleted = await (tx as any).unsafe(sqlText, params, { simple: false });
-        if (shadow && probe) reportShadowWrite(shadow, probe, deleted);
+        written = deleted;
+        if (shadow && probe) reportShadowWrite(shadow, probe, deleted, { pkOnly });
+        if (probeRow && deleted.length === 0) {
+          const denied = await forbiddenRow(tx);
+          if (denied) return denied;
+        }
         if (!returnRepresentation) {
           return new Response(null, { status: 204 });
         }
@@ -222,12 +406,14 @@ export async function handleRest(c: Context, method: string, table: string): Pro
           return new Response(JSON.stringify({ code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'Results contain ' + deleted.length + ' rows' }), { status: 406, headers: { 'Content-Type': 'application/json' } });
         }
         return new Response(safeStringify(deleted), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }, dbOpts);
+      }, dbOpts));
     }
 
     return c.json({ message: `Method ${method} desteklenmiyor`, code: 'method_not_allowed' }, 405);
   } catch (e: any) {
     console.error(`[rest] ${method} ${table}:`, e.message);
-    return c.json({ message: e.message, code: 'rest_error' }, 400);
+    // §5.2: enforce + 42501 → 403; off/shadow ve diğer her hata bugünkü 400 rest_error.
+    const m = mapRestError(e, rlsCfg);
+    return c.json(m.body, m.status);
   }
 }

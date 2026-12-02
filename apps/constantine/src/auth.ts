@@ -10,7 +10,7 @@
  *
  * Supabase JWT (eski token'lar): Authorization: Bearer eyJ... → verify et, geçir
  */
-import { jwtVerify, SignJWT } from 'jose';
+import { jwtVerify, SignJWT, type JWTPayload } from 'jose';
 import argon2 from 'argon2';
 import { sql } from './db.js';
 
@@ -68,8 +68,11 @@ export async function issueAccessToken(user: SessionUser): Promise<string> {
     .sign(ourSecret);
 }
 
-export async function issueRefreshToken(user: SessionUser): Promise<string> {
-  return new SignJWT({ sub: user.id, typ: 'refresh' })
+/** SPEC-2FA §6.4: yalnız AUTH_2FA=on iken verilir. Verilmezse payload bugünküyle aynı ({sub,typ,iat,exp}). */
+export interface RefreshExtra { gen: number; mfa?: true; auth_time?: number }
+
+export async function issueRefreshToken(user: SessionUser, extra?: RefreshExtra): Promise<string> {
+  return new SignJWT(extra ? { sub: user.id, typ: 'refresh', ...extra } : { sub: user.id, typ: 'refresh' })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setIssuedAt()
     .setExpirationTime(`${REFRESH_TTL}s`)
@@ -78,7 +81,7 @@ export async function issueRefreshToken(user: SessionUser): Promise<string> {
 
 /** Refresh token verify — sadece kendi secret'imizle imzalanmış VE typ='refresh' olmalı.
  *  Access token'la mix kullanılamaz (separation). */
-export async function verifyRefreshToken(token: string): Promise<{ sub: string }> {
+export async function verifyRefreshToken(token: string): Promise<{ sub: string; payload: JWTPayload }> {
   const { payload } = await jwtVerify(token, ourSecret, { algorithms: ['HS256'] });
   if (payload.typ !== 'refresh') {
     throw new Error('Bu bir refresh token değil');
@@ -86,7 +89,8 @@ export async function verifyRefreshToken(token: string): Promise<{ sub: string }
   if (!payload.sub || typeof payload.sub !== 'string') {
     throw new Error('Refresh token sub eksik');
   }
-  return { sub: payload.sub };
+  // Ham payload (SPEC-2FA §6.4): tip denetimleri yalnız AUTH_2FA=on dalında (server.ts), burada değil.
+  return { sub: payload.sub, payload };
 }
 
 export async function lookupUserByEmail(email: string): Promise<{ id: string; email: string; password_hash: string | null; role: string; active: boolean } | null> {
@@ -115,7 +119,15 @@ export async function hashPassword(plain: string): Promise<string> {
 /** Bir auth.users satırı oluştur veya güncelle (admin reset link mesajı sonrası kullanılır) */
 export async function setUserPassword(userId: string, newPassword: string): Promise<void> {
   const hash = await hashPassword(newPassword);
-  await sql`
+  await writePasswordHash(sql, userId, hash);
+}
+
+/**
+ * Hazır hash'i yazar. `db` global `sql` ya da bir transaction (SPEC-2FA v3 §6.7: AUTH_2FA=on iken
+ * admin-set-password şifreyi floor bump + admin_actions ile aynı transaction'da yazar).
+ */
+export async function writePasswordHash(db: any, userId: string, hash: string): Promise<void> {
+  await db`
     INSERT INTO auth.users (id, email, encrypted_password, password_hash)
     VALUES (${userId}, '', '', ${hash})
     ON CONFLICT (id) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = now()

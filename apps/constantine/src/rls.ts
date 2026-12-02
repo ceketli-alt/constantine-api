@@ -36,6 +36,8 @@
  */
 import { createHash } from 'node:crypto';
 import type { AuthContext } from './middleware.js';
+import { buildExistsSQL, type ParsedQuery } from './pgrst-parser.js';
+import { GATE_TABLE, RPC_GATE, type GateOp } from './rls-gate.js';
 
 export type RlsMode = 'off' | 'shadow' | 'enforce';
 export type RlsDecision = 'off' | 'shadow' | 'enforce';
@@ -197,6 +199,22 @@ export async function resolveRlsDecision(
 /** REST yöntemi → kapı işlemi. HEAD (supabase-js count/head) bir OKUMADIR. */
 export function restOpFor(method: string): 'read' | 'write' {
   return method === 'GET' || method === 'HEAD' ? 'read' : 'write';
+}
+
+/**
+ * SPEC-P7 §2.4: REST yöntemi (+ Prefer) → kapı işlemleri. `prefer` küçük harfli Prefer başlığı.
+ *   GET/HEAD → select · PATCH → update · DELETE → delete · POST → insert
+ *   POST + resolution=merge-duplicates → insert + update (ON CONFLICT DO UPDATE iki yetkiyi de ister)
+ *   PUT ve diğerleri → null (kapı atlanır, bugünkü 405)
+ */
+export function restCrudOps(method: string, prefer: string): GateOp[] | null {
+  switch (method) {
+    case 'GET': case 'HEAD': return ['select'];
+    case 'PATCH': return ['update'];
+    case 'DELETE': return ['delete'];
+    case 'POST': return prefer.includes('resolution=merge-duplicates') ? ['insert', 'update'] : ['insert'];
+    default: return null;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -362,7 +380,8 @@ export interface ShadowMeta {
 /** Hata özeti: SQLSTATE + PG hata alanlarındaki tanımlayıcı adlar + sınıf. Mesaj metni YOK. */
 export interface ShadowError {
   code: string;
-  kind?: 'rls_policy' | 'permission' | 'guard' | 'rpc_check' | 'timeout' | 'other';
+  kind?: 'rls_policy' | 'permission' | 'guard' | 'rpc_check' | 'timeout' | 'other'
+    | 'gate' | 'nested_filter' | 'forbidden_row';
   table?: string;
   constraint?: string;
   column?: string;
@@ -384,6 +403,7 @@ export function sanitizeError(e: unknown): ShadowError {
   let kind: ShadowError['kind'] = 'other';
   if (constraint?.startsWith('crm_guard_')) kind = 'guard';
   else if (constraint?.startsWith('crm_rpc_')) kind = 'rpc_check';
+  else if (constraint?.startsWith('crm_gate_')) kind = 'gate';
   else if (code === '57014') kind = 'timeout';
   else if (code === '42501' && /row-level security/.test(msg)) kind = 'rls_policy';
   else if (code === '42501') kind = 'permission';
@@ -398,19 +418,37 @@ export function sanitizeError(e: unknown): ShadowError {
 
 const stats = { checks: 0, mismatches: 0, errors: 0, since: Date.now(), lastEmit: Date.now() };
 const STATS_EVERY_MS = 15 * 60 * 1000;
+/** SPEC-P7 §8: kapı sayaçları ([rls-shadow-stats] satırına eklenir). */
+const gateStats = { gate_denies: 0, gate_transitions: 0, forbidden_rows: 0, nested_filters: 0 };
+/** rls-identity kendi sayaçlarını (role_mismatches, identity_errors) buradan verir; rls.ts db'yi import etmez. */
+let extraStatsSource: (() => { role_mismatches: number; identity_errors: number }) | null = null;
+
+/** rls-identity modülü yüklenirken çağırır (yalnız atama; sorgu/log yok). */
+export function registerIdentityStatsSource(fn: () => { role_mismatches: number; identity_errors: number }): void {
+  extraStatsSource = fn;
+}
 
 function bumpStats(mismatch: boolean, error: boolean): void {
   stats.checks++;
   if (mismatch) stats.mismatches++;
   if (error) stats.errors++;
+  maybeEmitStats();
+}
+
+function maybeEmitStats(): void {
   const now = Date.now();
   if (now - stats.lastEmit >= STATS_EVERY_MS) {
     stats.lastEmit = now;
-    safeLog('[rls-shadow-stats]', { since: new Date(stats.since).toISOString(), checks: stats.checks, mismatches: stats.mismatches, errors: stats.errors });
+    let extra = { role_mismatches: 0, identity_errors: 0 };
+    try { if (extraStatsSource) { const e = extraStatsSource(); extra = { role_mismatches: e.role_mismatches, identity_errors: e.identity_errors }; } } catch { /* yok say */ }
+    safeLog('[rls-shadow-stats]', {
+      since: new Date(stats.since).toISOString(), checks: stats.checks, mismatches: stats.mismatches, errors: stats.errors,
+      ...gateStats, ...extra,
+    });
   }
 }
 
-export function getShadowStats() { return { ...stats }; }
+export function getShadowStats() { return { ...stats, ...gateStats }; }
 
 function safeLog(tag: string, obj: Record<string, unknown>): void {
   try { console.log(`${tag} ${JSON.stringify(obj)}`); } catch { /* log asla isteği bozmasın */ }
@@ -424,6 +462,8 @@ export interface ShadowReport {
   realTotal?: number;
   rlsTotal?: number | null;
   error?: ShadowError;
+  /** SPEC-P7 §5.3: enforce'ta alınacak yanıt (forbidden_row önizlemesi / 42501 → 403). */
+  wouldStatus?: number;
 }
 
 /** Fark ya da hata varsa tek JSON satırı basar. true = loglandı. */
@@ -449,11 +489,176 @@ export function reportShadow(r: ShadowReport): boolean {
     }
     if (r.realTotal !== undefined) { line.real_total = r.realTotal; line.rls_total = r.rlsTotal ?? null; }
     line.error = r.error ?? null;
+    if (r.wouldStatus !== undefined) line.would_status = r.wouldStatus;
     safeLog('[rls-shadow]', line);
     return true;
   } catch {
     return false;
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SPEC-P7 §8: kapı satırları (REST / RPC / FN ortak). Dedupe 60 sn, en çok 5000 anahtar.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type GateLogKind = 'gate' | 'nested_filter' | 'forbidden_row';
+
+export interface GateReport {
+  /** Kullanıcı id'si (uuid biçiminde değilse '?'). */
+  user: string;
+  /** DB rolü ya da 'none'. */
+  role: string;
+  /** JWT rolü; yalnız `role`'den farklıysa yazılır. */
+  jwtRole?: string;
+  /** GET|HEAD|POST|PATCH|DELETE|RPC|FN */
+  method: string;
+  /** tablo | rpc:<ad> | fn:<ad> */
+  table: string;
+  /** queryShape | action=<delete|upsert> | rule=<kural> (değer yok). */
+  query: string;
+  /** crm_gate_* */
+  constraint: string;
+  kind: GateLogKind;
+  wouldStatus: number;
+  /** SQLSTATE (varsayılan 42501). */
+  code?: string;
+  /** §2.3 geçiş hücresi (would_status 200). */
+  transition?: boolean;
+  /** §6.1 via_agency dalı doğrulanmadan kullanıldı. */
+  viaAgencyUnverified?: boolean;
+}
+
+export const GATE_DEDUPE_MS = 60_000;
+export const GATE_DEDUPE_MAX = 5000;
+const gateDedupe = new Map<string, { until: number; suppressed: number }>();
+
+/** Test için: dedupe haritası ve kapı sayaçları sıfırlanır. */
+export function resetGateState(): void {
+  gateDedupe.clear();
+  gateStats.gate_denies = 0; gateStats.gate_transitions = 0; gateStats.forbidden_rows = 0; gateStats.nested_filters = 0;
+}
+
+export function getGateStats() { return { ...gateStats, dedupe_keys: gateDedupe.size }; }
+
+/** Kullanıcı alanı: uuid ya da yalnız harf/rakam/tire (e-posta vb. asla). */
+const USER_FIELD_RE = /^[A-Za-z0-9-]{1,64}$/;
+const FN_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$/;
+const SQLSTATE_RE = /^[0-9A-Z]{5}$/;
+const GATE_CONSTRAINT_RE = /^crm_gate_[a-z0-9_]{1,54}$/;
+
+/** Satırın table alanı: tablo adı tanımlayıcı (≤63), rpc:/fn: önekli adlar da aynı sınırla; değilse '?'. */
+function gateTableField(t: string): string {
+  if (t.startsWith('rpc:')) return `rpc:${NAME_RE.test(t.slice(4)) ? t.slice(4) : '?'}`;
+  if (t.startsWith('fn:')) return `fn:${FN_NAME_RE.test(t.slice(3)) ? t.slice(3) : '?'}`;
+  return NAME_RE.test(t) ? t : '?';
+}
+
+/**
+ * Dedupe anahtarında adı olduğu gibi kullanılabilecek (sayısı sınırlı) adlar: kapı tablosundaki tablolar,
+ * RPC rol haritasındaki adlar ve fn: kural adları (fn-authz yalnız tablodaki adla log yazar).
+ */
+function isBoundedGateName(t: string): boolean {
+  if (t.startsWith('fn:')) return true;
+  if (t.startsWith('rpc:')) return Object.hasOwn(RPC_GATE, t.slice(4));
+  return Object.hasOwn(GATE_TABLE, t);
+}
+
+/**
+ * Tek `[rls-shadow]` satırı (§8). Satır içeriği, gövde değeri, id, e-posta ya da isim YOK.
+ * Aynı (user|method|table|constraint) 60 sn içinde bir kez yazılır; pencere kapanınca sonraki satır
+ * `repeat:n` (bastırılan sayısı) taşır. İstemcinin seçtiği ad taşıyan kısıtlarda
+ * (crm_gate_unknown_table, crm_gate_rpc_unmapped) ve kısıt ne olursa olsun kapı tablosunda olmayan
+ * düz tablo adlarında (ör. crm_gate_nested_filter + /rest/v1/a1, a2, …; SPEC-P7 v3 §15 F2) anahtardaki
+ * table yerine '?' kullanılır (sınırsız anahtar/satır üretilemesin); satırın table alanı yine yazılır.
+ * Sayaçlar dedupe'tan ÖNCE artar. Asla fırlatmaz. true = yazıldı.
+ */
+export function reportGate(r: GateReport, now: number = Date.now()): boolean {
+  try {
+    if (r.kind === 'nested_filter') gateStats.nested_filters++;
+    else if (r.kind === 'forbidden_row') gateStats.forbidden_rows++;
+    else if (r.transition) gateStats.gate_transitions++;
+    else if (r.constraint !== 'crm_gate_fn_eval_error') gateStats.gate_denies++;
+    const user = USER_FIELD_RE.test(r.user) ? r.user : '?';
+    const table = gateTableField(r.table);
+    const constraint = GATE_CONSTRAINT_RE.test(r.constraint) ? r.constraint : 'crm_gate_unknown';
+    const keyTable = constraint === 'crm_gate_unknown_table' || constraint === 'crm_gate_rpc_unmapped'
+      || !isBoundedGateName(table) ? '?' : table;
+    const method = /^[A-Z]{2,8}$/.test(r.method) ? r.method : '?';
+    const key = `${user}|${method}|${keyTable}|${constraint}`;
+    const prev = gateDedupe.get(key);
+    if (prev && now < prev.until) { prev.suppressed++; maybeEmitStats(); return false; }
+    const repeat = prev?.suppressed ?? 0;
+    gateDedupe.delete(key);
+    gateDedupe.set(key, { until: now + GATE_DEDUPE_MS, suppressed: 0 });
+    while (gateDedupe.size > GATE_DEDUPE_MAX) {
+      const oldest = gateDedupe.keys().next().value;
+      if (oldest === undefined) break;
+      gateDedupe.delete(oldest);
+    }
+    const role = /^[a-z_]{1,32}$/.test(r.role) ? r.role : '?';
+    const line: Record<string, unknown> = { ts: new Date(now).toISOString(), user, role };
+    if (r.jwtRole !== undefined && r.jwtRole !== r.role) line.jwt_role = /^[a-z_]{1,32}$/.test(r.jwtRole) ? r.jwtRole : '?';
+    line.method = method;
+    line.table = table;
+    line.query = r.query;
+    line.real_rows = null;
+    line.rls_rows = null;
+    line.error = { code: r.code && SQLSTATE_RE.test(r.code) ? r.code : (r.code === undefined ? '42501' : 'unknown'), kind: r.kind, constraint };
+    line.would_status = r.wouldStatus;
+    if (r.transition) line.transition = true;
+    if (r.viaAgencyUnverified) line.via_agency_unverified = true;
+    if (repeat > 0) line.repeat = repeat;
+    safeLog('[rls-shadow]', line);
+    maybeEmitStats();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SPEC-P7 §5.2: REST 42501 → 403 (yalnız enforce)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const CRM_CONSTRAINT_RE = /^crm_(guard|rpc|gate)_[a-z0-9_]+$/;
+export const ROW_FORBIDDEN_MSG = 'Bu kayıt için yetkin yok.';
+
+export type RestErrorResponse =
+  | { status: 400; body: { message: unknown; code: 'rest_error' } }
+  | { status: 403; body: { code: 'forbidden'; message: string; constraint?: string; column?: string } };
+
+/**
+ * REST catch bloğu. Off ve shadow'da (ve 42501 dışı her hatada) bugünkü `400 {message, code:'rest_error'}`
+ * aynen. Enforce + 42501 → 403: mesaj bizim RAISE'imizse (routine = exec_stmt_raise; sabit Türkçe,
+ * değer yok) olduğu gibi; değilse RLS için 'Bu kayıt için yetkin yok.', grant için 'Yetki yok.'.
+ * constraint yalnız crm_(guard|rpc|gate)_* biçimindeyse, column yalnız o durumda ve tanımlayıcıysa.
+ */
+export function mapRestError(e: any, cfg: Pick<RlsConfig, 'mode'>): RestErrorResponse {
+  if (cfg.mode === 'enforce' && e && e.code === '42501') {
+    const raw = typeof e.message === 'string' ? e.message : '';
+    const message = e.routine === 'exec_stmt_raise' && raw
+      ? raw
+      : /row-level security/i.test(raw) ? ROW_FORBIDDEN_MSG : 'Yetki yok.';
+    const body: { code: 'forbidden'; message: string; constraint?: string; column?: string } = { code: 'forbidden', message };
+    if (typeof e.constraint_name === 'string' && CRM_CONSTRAINT_RE.test(e.constraint_name)) {
+      body.constraint = e.constraint_name;
+      const column = nameOrUndef(e.column_name);
+      if (column) body.column = column;
+    }
+    return { status: 403, body };
+  }
+  return { status: 400, body: { message: e.message, code: 'rest_error' } };
+}
+
+/**
+ * §5.3: tek filtre, sütun `id`, operatör eq ya da in, `not` yok, or grubu yok. Başka filtreler
+ * sızıntı kehaneti olurdu (?id=eq.X&guest_name=eq.Y misafir adını doğrulatırdı).
+ */
+export function isPkOnlyFilter(pq: Pick<ParsedQuery, 'filters' | 'orGroups'>): boolean {
+  if ((pq.orGroups ?? []).length !== 0) return false;
+  if (pq.filters.length !== 1) return false;
+  const f = pq.filters[0]!;
+  return f.column === 'id' && (f.op === 'eq' || f.op === 'in') && !f.not;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -476,8 +681,12 @@ export class ShadowTxBroken extends Error {
   constructor() { super('rls shadow: savepoint geri alınamadı, transaction durumu bilinmiyor'); this.name = 'ShadowTxBroken'; }
 }
 
-/** Savepoint beklenmedik biçimde bittikten sonra dış tx kullanılabilir ve rolü crm_rest değil mi? */
-async function assertTxUsable(tx: SavepointTx): Promise<void> {
+/**
+ * Savepoint beklenmedik biçimde bittikten sonra dış tx kullanılabilir ve rolü beklenen mi?
+ * expectRole yoksa: rol crm_rest OLMAMALI (shadow: dış tx constantine_user). expectRole='crm_rest'
+ * (forbidden_row yoklaması: dış tx enforce'ta crm_rest): rol tam olarak o olmalı.
+ */
+async function assertTxUsable(tx: SavepointTx, expectRole?: 'crm_rest'): Promise<void> {
   if (typeof tx !== 'function') throw new ShadowTxBroken();
   let who: unknown;
   try {
@@ -486,7 +695,7 @@ async function assertTxUsable(tx: SavepointTx): Promise<void> {
   } catch {
     throw new ShadowTxBroken();
   }
-  if (who === 'crm_rest') throw new ShadowTxBroken();
+  if (expectRole ? who !== expectRole : who === 'crm_rest') throw new ShadowTxBroken();
 }
 
 export type ShadowOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
@@ -544,6 +753,47 @@ async function runInShadowSavepoint<T>(
     }
   }
   return ok ? { ok: true, value: value as T } : { ok: false, error };
+}
+
+/**
+ * SPEC-P7 §5.3: enforce'ta (crm_rest altında) PATCH/DELETE id filtresiyle 0 satıra dokunduysa,
+ * satır gerçekte var mı (yalnız RLS mi gizledi)? Aynı transaction'da SAVEPOINT içinde:
+ *   statement_timeout → current_user = 'crm_rest' doğrulaması (değilse, ör. DB'de SA: false) →
+ *   RESET ROLE → SELECT EXISTS(aynı WHERE) → her durumda ROLLBACK TO (rol yeniden crm_rest).
+ * Ayrı bağlantı kullanılmaz (havuz max 10). true yalnız satır kesin varsa; zaman aşımı/hata → false.
+ * Savepoint geri alınamaz ve dış tx crm_rest olarak doğrulanamazsa ShadowTxBroken (istek düşer).
+ */
+export async function probeHiddenRow(
+  tx: SavepointTx,
+  cfg: Pick<RlsConfig, 'shadowTimeoutMs'>,
+  table: string,
+  pq: ParsedQuery,
+): Promise<boolean> {
+  let exists = false;
+  try {
+    await tx.savepoint(async (sp: any) => {
+      try {
+        await sp`SELECT set_config('statement_timeout', ${String(cfg.shadowTimeoutMs)}, true)`;
+        const who = await sp`SELECT current_user AS u`;
+        if (who?.[0]?.u === 'crm_rest') {
+          await sp.unsafe('RESET ROLE', [], { simple: false });
+          const params: unknown[] = [];
+          const { sqlText } = buildExistsSQL(table, pq, params);
+          const r = await sp.unsafe(sqlText, params, { simple: false });
+          exists = r?.[0]?.e === true;
+        }
+      } catch {
+        exists = false;
+      }
+      throw SHADOW_ROLLBACK;
+    });
+  } catch (e) {
+    if (e !== SHADOW_ROLLBACK) {
+      exists = false;
+      await assertTxUsable(tx, 'crm_rest');
+    }
+  }
+  return exists;
 }
 
 /**
@@ -613,16 +863,29 @@ export async function shadowWriteProbe(
  * Asıl yazma başarıyla bittikten sonra çağrılır. Asla fırlatmaz.
  * POST'ta id'ler karşılaştırılmaz: gövdede id yoksa iki INSERT ayrı gen_random_uuid() üretir.
  */
-export function reportShadowWrite(meta: ShadowMeta, probe: ShadowOutcome<unknown[]>, realRows: unknown[]): void {
+export function reportShadowWrite(
+  meta: ShadowMeta,
+  probe: ShadowOutcome<unknown[]>,
+  realRows: unknown[],
+  opts: { pkOnly?: boolean } = {},
+): void {
   try {
     const idOnly = (rows: unknown[]) => Array.from(rows).map((r) => ({ id: r && typeof r === 'object' ? (r as Record<string, unknown>).id : undefined }));
     const countOnly = (rows: unknown[]) => Array.from(rows).map(() => ({}));
     const shape = meta.method === 'POST' ? countOnly : idOnly;
     const realIds = shape(realRows);
     if (probe.ok) {
-      reportShadow({ meta, realRows: realIds.length, rlsRows: probe.value.length, diff: compareRows(realIds, shape(probe.value)) });
+      // §5.3 önizleme: enforce'ta bu istek forbidden_row (403) alırdı.
+      const forbiddenRow = opts.pkOnly === true && (meta.method === 'PATCH' || meta.method === 'DELETE')
+        && probe.value.length === 0 && realIds.length > 0;
+      if (forbiddenRow) gateStats.forbidden_rows++;
+      reportShadow({
+        meta, realRows: realIds.length, rlsRows: probe.value.length, diff: compareRows(realIds, shape(probe.value)),
+        ...(forbiddenRow ? { error: { code: '42501', kind: 'forbidden_row', constraint: 'crm_gate_forbidden_row' }, wouldStatus: 403 } : {}),
+      });
     } else {
-      reportShadow({ meta, realRows: realIds.length, rlsRows: null, error: sanitizeError(probe.error) });
+      const error = sanitizeError(probe.error);
+      reportShadow({ meta, realRows: realIds.length, rlsRows: null, error, ...(error.code === '42501' ? { wouldStatus: 403 } : {}) });
     }
   } catch {
     /* yut */
@@ -711,7 +974,8 @@ export interface RpcCheckTx extends SavepointTx {
  * /rest/v1/rpc/:fn — RPC'den ÖNCE, aynı transaction içinde çağrılır.
  *   off      → hiçbir şey (ek sorgu yok; api-vayo ve bugünkü Constantine)
  *   enforce  → set_config('cy.rpc_checks', 'enforce', true) (service_role hariç; SA'yı DB doğrular)
- *   shadow   → shadowRpcCheck (super_admin/service_role ve örneklem dışı atlanır)
+ *   shadow   → shadowRpcCheck (super_admin/service_role ve örneklem dışı atlanır; isSA verilirse
+ *              SA kararı DB kimliğinden: JWT'si bayat ama DB'de SA olan atlanır, tersi atlanmaz)
  * Yalnız ShadowTxBroken fırlatabilir (shadow) ya da set_config hatası (enforce: istek düşer = kapalı başarısızlık).
  */
 export async function applyRpcChecks(
@@ -721,6 +985,7 @@ export async function applyRpcChecks(
   auth: AuthContext | undefined,
   fn: string,
   params: Record<string, unknown>,
+  isSA?: boolean,
   rand: () => number = Math.random,
 ): Promise<'off' | 'shadow' | 'enforce'> {
   if (mode === 'off' || !auth || auth.role === 'service_role') return 'off';
@@ -728,7 +993,9 @@ export async function applyRpcChecks(
     await tx`SELECT set_config('cy.rpc_checks', 'enforce', true)`;
     return 'enforce';
   }
-  if (isUnrestrictedRole(auth.role) || !sampleShadow(cfg, rand) || rpcCheckMissing) return 'off';
+  // SPEC-P7 §3: DB kimliği okunduysa (RLS_MODE ≠ off) SA kararı ondan; değilse bugünkü JWT davranışı.
+  const sa = isSA === undefined ? isUnrestrictedRole(auth.role) : isSA;
+  if (sa || !sampleShadow(cfg, rand) || rpcCheckMissing) return 'off';
   const meta: ShadowMeta = {
     user: auth.userId ?? '',
     role: auth.role ?? '',

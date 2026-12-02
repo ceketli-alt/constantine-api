@@ -172,6 +172,9 @@ export function parseQuery(url: URL): ParsedQuery {
   for (const s of allSelect) {
     if (isEmbedded(s)) {
       // TODO: full embedded resource support (JOIN + nested response shape)
+      // SPEC-P7 §2.4: gömme uygulanırsa REST kapısı (rest.ts → decideTableGate) her gömülü tablo
+      // için AYRICA 'select' kararı vermek zorunda; bugün gömme atıldığı için kapı atlanamıyor
+      // (rls-gate.test.ts gömme regresyonu bunu sabitliyor).
       continue;
     }
     select.push(s);
@@ -427,4 +430,31 @@ function identifier(name: string): string {
     throw new Error(`Geçersiz identifier: ${name}`);
   }
   return `"${name}"`;
+}
+
+/**
+ * SPEC-P7 §5.1: parseQuery'nin yazmada SESSİZCE ATTIĞI filtre anahtarları (gömülü kaynak filtresi,
+ * ör. `leads.name`). Yüklem parseQuery'deki atlama koşuluyla aynı: rezerve değil, `or`/`and` değil,
+ * noktalı ve JSONB oku değil. `on_conflict` ve `columns` açıkça muaf. parseQuery çıktısını değiştirmez.
+ */
+export function droppedFilterKeys(sp: URLSearchParams): string[] {
+  const out: string[] = [];
+  for (const key of sp.keys()) {
+    if (key === 'on_conflict' || key === 'columns') continue;
+    if (RESERVED_KEYS.has(key)) continue;
+    if (isNestedPath(key) && !key.match(/->>?|#>>?/)) out.push(key);
+  }
+  return out;
+}
+
+/**
+ * SPEC-P7 §5.3 (forbidden_row yoklaması): yazmanın WHERE'iyle aynı koşulda satır var mı?
+ *   SELECT EXISTS (SELECT 1 FROM "t" WHERE …) AS e
+ * WHERE yoksa (filtresiz) yazma zaten reddedilir; burada da hata.
+ */
+export function buildExistsSQL(table: string, pq: ParsedQuery, params: unknown[]) {
+  const safeTable = identifier(table);
+  const where = buildWhereClause(pq.filters, pq.orGroups ?? [], params);
+  if (!where) throw new Error('EXISTS without WHERE refused');
+  return { sqlText: `SELECT EXISTS (SELECT 1 FROM ${safeTable}${where}) AS e`, params };
 }

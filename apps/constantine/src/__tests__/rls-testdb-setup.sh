@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# SPEC-P7 §11 — RLS entegrasyon testleri için ATILABİLİR PG16 kümesi (canlı DB'ye yazmaz).
+#
+# Kullanım:
+#   src/__tests__/rls-testdb-setup.sh            kur / başlat / şema + roller + fikstürler (tekrar çalıştırılabilir)
+#   src/__tests__/rls-testdb-setup.sh reset      test DB'sini düşürüp yeniden kur (şema dosyası korunur)
+#   src/__tests__/rls-testdb-setup.sh refresh    canlıdan şemayı yeniden al (pg_dump --schema-only) + reset
+#   src/__tests__/rls-testdb-setup.sh start|stop|status|url
+#
+# Sonra:
+#   RLS_TEST_DATABASE_URL="$(src/__tests__/rls-testdb-setup.sh url)" npx vitest run rls-pg-integration
+#   src/__tests__/rls-testdb-setup.sh stop
+#
+# Ne yapar:
+#   - $RLS_TESTDB_DIR (varsayılan /root/p7-work/pg) altında initdb; yalnız 127.0.0.1:$RLS_TESTDB_PORT
+#     (varsayılan 55440) + kümenin kendi unix soket dizini. Sistem postgres servisine dokunmaz.
+#   - root olarak çalışıyorsa sunucu araçları bir kullanıcı ad alanında (unshare --map-user=nobody)
+#     çalışır: PG root'u reddeder, ayrı bir OS kullanıcısı da açılmaz. Dosyalar diskte root'a ait kalır.
+#   - Canlıdan YALNIZ şema alınır: `sudo -u postgres pg_dump --schema-only -d constantine`
+#     (veri yok, PII yok; salt okuma). Dosya: $RLS_TESTDB_DIR/schema.sql. 0019 ve 0020 canlıda
+#     uygulandığı için dökümde vardır; kurulum sonunda app_guard_version() = 2 ve 0020 nesneleri doğrulanır.
+#   - Roller: constantine_user (LOGIN, BYPASSRLS, DB sahibi, rastgele parola), crm_rest (NOLOGIN,
+#     constantine_user üyesi), authenticated / anon / service_role (NOLOGIN; dökümdeki GRANT'ler için).
+#   - Sentetik fikstürler (rastgele uuid, sahte ad, @example.invalid): SA, partner (2 tekne: CONSTANTINE +
+#     FX-ALPHA), accountant, captain, crew, profili captain + partner ataması (FX-BETA), pasif kişi, member.
+#     CONSTANTINE teknesinin id'si settlement.ts'teki sabittir. Testler kişileri e-postayla bulur.
+set -euo pipefail
+
+PGBIN=${PGBIN:-/usr/lib/postgresql/16/bin}
+BASE=${RLS_TESTDB_DIR:-/root/p7-work/pg}
+PORT=${RLS_TESTDB_PORT:-55440}
+DB=constantine_rlstest
+DATA=$BASE/data
+RUN=$BASE/run
+LOGF=$BASE/pg.log
+SCHEMA=$BASE/schema.sql
+PWFILE=$BASE/constantine_user.pw
+LIVE_SYSID=7642740904576617368          # canlı kümenin system_identifier'ı: buna asla yazılmaz
+CONSTANTINE_BOAT_ID=222a10f8-6d66-41ec-9162-198d26d84cde   # src/settlement.ts:26
+
+# root → kullanıcı ad alanında nobody olarak (PG root'la çalışmaz).
+pgrun() {
+  if [ "$(id -u)" = 0 ]; then
+    unshare --user --map-user=65534 --map-group=65534 -- "$@"
+  else
+    "$@"
+  fi
+}
+
+psql_su() { "$PGBIN/psql" -X -q -v ON_ERROR_STOP=1 -h "$RUN" -p "$PORT" -U postgres "$@"; }
+
+is_running() { pgrun "$PGBIN/pg_ctl" -D "$DATA" status >/dev/null 2>&1; }
+
+do_init() {
+  mkdir -p "$BASE" "$RUN"
+  chmod 700 "$BASE" "$RUN"
+  if [ ! -f "$DATA/PG_VERSION" ]; then
+    echo "[testdb] initdb → $DATA"
+    pgrun "$PGBIN/initdb" -D "$DATA" -U postgres -E UTF8 --locale=C.UTF-8 \
+      --auth-local=trust --auth-host=scram-sha-256 >/dev/null
+    cat >>"$DATA/postgresql.conf" <<EOF
+
+# rls-testdb-setup.sh — atılabilir test kümesi
+listen_addresses = '127.0.0.1'
+port = $PORT
+unix_socket_directories = '$RUN'
+unix_socket_permissions = 0700
+fsync = off
+synchronous_commit = off
+full_page_writes = off
+max_connections = 40
+shared_buffers = 64MB
+timezone = 'Europe/Istanbul'
+log_timezone = 'Europe/Istanbul'
+EOF
+    cat >"$DATA/pg_hba.conf" <<'EOF'
+# yalnız kümenin kendi soketi (0700, root dizininde) + 127.0.0.1 parola ile
+local   all   all                 trust
+host    all   all   127.0.0.1/32  scram-sha-256
+EOF
+  fi
+}
+
+do_start() {
+  if is_running; then return 0; fi
+  echo "[testdb] başlat 127.0.0.1:$PORT"
+  pgrun "$PGBIN/pg_ctl" -D "$DATA" -l "$LOGF" -w -t 30 start >/dev/null
+}
+
+do_stop() {
+  if [ -f "$DATA/PG_VERSION" ] && is_running; then
+    echo "[testdb] durdur"
+    pgrun "$PGBIN/pg_ctl" -D "$DATA" -m fast -w stop >/dev/null
+  else
+    echo "[testdb] zaten durmuş"
+  fi
+}
+
+dump_schema() {
+  echo "[testdb] canlıdan YALNIZ şema (pg_dump --schema-only, salt okuma)"
+  (cd / && sudo -u postgres pg_dump --schema-only -d constantine) >"$SCHEMA.tmp"
+  if grep -qE '^COPY |^INSERT INTO' "$SCHEMA.tmp"; then
+    rm -f "$SCHEMA.tmp"; echo "[testdb] HATA: dökümde veri satırı var" >&2; exit 1
+  fi
+  mv "$SCHEMA.tmp" "$SCHEMA"
+  chmod 600 "$SCHEMA"
+}
+
+ensure_roles() {
+  if [ ! -s "$PWFILE" ]; then
+    (umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$PWFILE")
+  fi
+  local pw; pw=$(cat "$PWFILE")
+  psql_su -d postgres -v pw="$pw" <<'EOF'
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'constantine_user') THEN
+    CREATE ROLE constantine_user LOGIN BYPASSRLS;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'crm_rest') THEN
+    CREATE ROLE crm_rest NOLOGIN NOBYPASSRLS;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
+END $$;
+ALTER ROLE constantine_user LOGIN BYPASSRLS PASSWORD :'pw';
+GRANT crm_rest TO constantine_user;
+EOF
+}
+
+create_db() {
+  [ -s "$SCHEMA" ] || dump_schema
+  echo "[testdb] $DB oluştur + şema yükle"
+  psql_su -d postgres -c "CREATE DATABASE $DB OWNER constantine_user TEMPLATE template0 ENCODING 'UTF8'"
+  psql_su -d "$DB" -c "ALTER SCHEMA public OWNER TO constantine_user"
+  PGOPTIONS="-c client_min_messages=error" psql_su -d "$DB" -f "$SCHEMA" >/dev/null
+}
+
+load_fixtures() {
+  echo "[testdb] sentetik fikstürler"
+  psql_su -d "$DB" -v constantine="$CONSTANTINE_BOAT_ID" <<'EOF'
+BEGIN;
+SET session_replication_role = DEFAULT;
+-- tekneler (CONSTANTINE id'si sabit; diğerleri rastgele)
+INSERT INTO public.boats(id, name) VALUES (:'constantine', 'FX-CONSTANTINE');
+INSERT INTO public.boats(id, name) VALUES (gen_random_uuid(), 'FX-ALPHA'), (gen_random_uuid(), 'FX-BETA');
+-- kişiler: auth.users → on_auth_user_created tetiği profiles satırını açar
+INSERT INTO auth.users(id, email) SELECT gen_random_uuid(), 'fx-' || t || '@example.invalid'
+  FROM unnest(array['sa','partner','accountant','captain','crew','mixed','inactive','member']) t;
+UPDATE public.profiles p SET role = v.role::public.user_role, active = v.active, full_name = v.name,
+       settlement_view_access = v.sva
+  FROM (VALUES
+    ('sa', 'super_admin', true, 'FX Yonetici', false),
+    ('partner', 'partner', true, 'FX Ortak', true),
+    ('accountant', 'accountant', true, 'FX Muhasebe', false),
+    ('captain', 'captain', true, 'FX Kaptan', false),
+    ('crew', 'crew', true, 'FX Tayfa', false),
+    ('mixed', 'captain', true, 'FX Karma', false),
+    ('inactive', 'crew', false, 'FX Pasif', false),
+    ('member', 'member', true, 'FX Uye', false)
+  ) AS v(tag, role, active, name, sva)
+ WHERE p.email = 'fx-' || v.tag || '@example.invalid';
+-- atamalar
+INSERT INTO public.boat_assignments(user_id, boat_id, role)
+SELECT u.id, b.id, a.role::public.boat_role
+  FROM (VALUES
+    ('partner', 'FX-CONSTANTINE', 'partner'), ('partner', 'FX-ALPHA', 'partner'),
+    ('accountant', 'FX-ALPHA', 'accountant'),
+    ('captain', 'FX-ALPHA', 'captain'),
+    ('crew', 'FX-ALPHA', 'crew'),
+    ('mixed', 'FX-BETA', 'partner'),
+    ('inactive', 'FX-ALPHA', 'crew'),
+    ('member', 'FX-ALPHA', 'crew')
+  ) AS a(tag, boat, role)
+  JOIN auth.users u ON u.email = 'fx-' || a.tag || '@example.invalid'
+  JOIN public.boats b ON b.name = a.boat;
+-- rezervasyonlar (her teknede bir tane + ALPHA'da iptal edilmiş bir tane)
+INSERT INTO public.bookings(id, boat_id, date, start_time, duration_hours, guest_name, total_price, status, approval_status)
+SELECT gen_random_uuid(), b.id, current_date + 30, '10:00', 2, 'FX Misafir ' || b.name, 100, x.status::public.booking_status, 'approved'
+  FROM public.boats b
+  CROSS JOIN LATERAL (VALUES ('confirmed')) x(status)
+ WHERE b.name LIKE 'FX-%';
+INSERT INTO public.bookings(id, boat_id, date, start_time, duration_hours, guest_name, total_price, status, approval_status)
+SELECT gen_random_uuid(), b.id, current_date + 31, '12:00', 2, 'FX Iptal', 50, 'cancelled', 'approved'
+  FROM public.boats b WHERE b.name = 'FX-ALPHA';
+COMMIT;
+EOF
+}
+
+verify_schema() {
+  local out
+  out=$(psql_su -d "$DB" -At <<'EOF'
+SELECT 'sysid=' || system_identifier FROM pg_control_system();
+SELECT 'guard_version=' || public.app_guard_version();
+SELECT 'rpc_check_fn=' || count(*) FROM pg_proc WHERE proname = 'app_rpc_check';
+SELECT 'crm_rest_policies=' || count(*) FROM pg_policies WHERE 'crm_rest' = ANY(roles);
+SELECT 'fixture_users=' || count(*) FROM auth.users WHERE email LIKE 'fx-%@example.invalid';
+SELECT 'constantine_boat=' || count(*) FROM public.boats WHERE id = '222a10f8-6d66-41ec-9162-198d26d84cde';
+EOF
+)
+  echo "$out" | sed 's/^/[testdb]   /'
+  if echo "$out" | grep -q "sysid=$LIVE_SYSID"; then echo "[testdb] HATA: canlı küme!" >&2; exit 1; fi
+  echo "$out" | grep -q '^guard_version=2$' || { echo "[testdb] HATA: 0019/0020 guard sürümü 2 değil" >&2; exit 1; }
+  echo "$out" | grep -q '^rpc_check_fn=1$' || { echo "[testdb] HATA: 0020 app_rpc_check yok" >&2; exit 1; }
+}
+
+db_exists() { [ "$(psql_su -d postgres -At -c "SELECT 1 FROM pg_database WHERE datname = '$DB'")" = 1 ]; }
+
+url() { echo "postgres://constantine_user:$(cat "$PWFILE")@127.0.0.1:$PORT/$DB"; }
+
+setup() {
+  do_init; do_start; ensure_roles
+  if ! db_exists; then create_db; load_fixtures; fi
+  verify_schema
+  echo "[testdb] hazır. URL: \$(src/__tests__/rls-testdb-setup.sh url)"
+}
+
+case "${1:-setup}" in
+  setup) setup ;;
+  reset) do_init; do_start; ensure_roles; psql_su -d postgres -c "DROP DATABASE IF EXISTS $DB WITH (FORCE)"; setup ;;
+  refresh) dump_schema; "$0" reset ;;
+  start) do_init; do_start ;;
+  stop) do_stop ;;
+  status) if is_running; then echo running; else echo stopped; fi ;;
+  url) url ;;
+  *) echo "kullanım: $0 [setup|reset|refresh|start|stop|status|url]" >&2; exit 2 ;;
+esac
