@@ -17,8 +17,9 @@ import {
 const f = (n: string) => path.join(MIG, n);
 const CONSTANTINE = '222a10f8-6d66-41ec-9162-198d26d84cde';
 
-/** public tablolarındaki kullanıcı tetikleyicileri (RI iç tetikleyicileri hariç). */
-const publicTriggers = () => suJson<string[]>(`select coalesce(json_agg(c.relname || '.' || t.tgname order by 1), '[]') from pg_trigger t
+/** public tablolarındaki kullanıcı tetikleyicileri (RI iç tetikleyicileri hariç), ada göre sıralı.
+ *  (Toplamada `order by 1` sabite göre sıralar; 0037'nin ALTER TABLE'ı katalog tarama sırasını değiştirir.) */
+const publicTriggers = () => suJson<string[]>(`select coalesce(json_agg(c.relname || '.' || t.tgname order by c.relname, t.tgname), '[]') from pg_trigger t
   join pg_class c on c.oid = t.tgrelid where c.relnamespace = 'public'::regnamespace and not t.tgisinternal`);
 const hasBoatCol = () => suJson<boolean>(`select to_json(exists (select 1 from pg_attribute where attrelid = 'public.partner_transactions'::regclass
   and attname = 'boat_id' and not attisdropped))`);
