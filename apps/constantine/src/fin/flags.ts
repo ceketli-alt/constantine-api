@@ -5,11 +5,13 @@
  * Bağımlılığı kapalı olan dilim kapalı sayılır ve tek satır console.error yazılır; süreç durmaz.
  * Tanınmayan FIN_* anahtarı → console.warn, yok sayılır.
  * Bağımlılık grafiği yalnız burada. F1'de grafikte yalnız FIN_LEDGER var; sonraki dilimler kendi satırını
- * (ve FinFlags alanını) ekler.
+ * (ve FinFlags alanını) ekler. F6: FIN_PARTNERSHIP (bağımlılığı yok; yalnız F0'a dayanır).
  */
 
 export interface FinFlags {
   ledger: boolean;
+  /** F6 (PARCA-F6 §4.1): tekne bazlı ortaklık tablosu, hesaplaşma uçları tekne parametresiyle. */
+  partnership: boolean;
   /** En az bir dilim açık: /functions/v1/fin/* rotaları ve FN_RULES['fin'] yalnız bu durumda kaydedilir. */
   any: boolean;
 }
@@ -26,6 +28,7 @@ export interface FinSliceDef {
 /** SPEC-FIN §2.2 tablosu; sıra bağımlılık sırasıdır (bağımlılık her zaman önce gelir). */
 export const FIN_SLICES: readonly FinSliceDef[] = [
   { env: 'FIN_LEDGER', slice: 'ledger', deps: [] },
+  { env: 'FIN_PARTNERSHIP', slice: 'partnership', deps: [] },
 ];
 
 type Env = Record<string, string | undefined>;
@@ -66,10 +69,16 @@ export function resolveFinSlices(env: Env, graph: readonly FinSliceDef[] = FIN_S
 export function parseFinFlags(env: Env = process.env, log: Log | null = console): FinFlags {
   const s = resolveFinSlices(env, FIN_SLICES, log);
   const ledger = s.FIN_LEDGER === true;
-  return { ledger, any: ledger };
+  const partnership = s.FIN_PARTNERSHIP === true;
+  return { ledger, partnership, any: ledger || partnership };
 }
 
 /** En az bir dilim açık mı (FN_RULES ve rota kaydı için). Log yazmaz; ayrıştırma hatası yine throw eder. */
 export function finAny(env: Env = process.env): boolean {
   return parseFinFlags(env, null).any;
+}
+
+/** FIN_PARTNERSHIP açık mı (fn-authz ve hesaplaşma rota seçimi için). Log yazmaz; ayrıştırma hatası yine throw eder. */
+export function finPartnership(env: Env = process.env): boolean {
+  return parseFinFlags(env, null).partnership;
 }
