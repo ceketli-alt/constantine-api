@@ -54,6 +54,8 @@ export interface DigestBookingRow {
   currency: string;
   payment_status: 'paid' | 'deposit' | 'pending';
   deposit_amount: number;
+  /** Rezervasyon kuru (1 birim = ? TL). Yalnız "geciken ödeme" toplamı kullanır; yoksa 1 (eski davranış). */
+  exchange_rate?: number;
   contact: string | null;
   notes: string | null;
   duration_hours: number | null;
@@ -382,9 +384,19 @@ function buildMaintenanceSection(items: DigestMaintenanceRow[], boats: Record<st
   return { html, text };
 }
 
+/**
+ * "Geciken ödeme" TL toplamı. SPEC-FIN §5 (F2): kapora rezervasyonun para biriminde; TL karşılığından düşmeden önce
+ * rezervasyon kuruyla TL'ye çevrilir (eskiden € kapora ₺ tutardan doğrudan düşülüyordu). TL rezervasyonda kur 1:
+ * sonuç eskisiyle aynı.
+ */
+export function overdueUnpaidTotalTry(items: ReadonlyArray<DigestBookingRow>): number {
+  return items.reduce((s, b) => s + (b.total_price_try || 0)
+    - (b.payment_status === 'deposit' ? b.deposit_amount * (b.exchange_rate ?? 1) : 0), 0);
+}
+
 function buildOverdueUnpaidSection(items: DigestBookingRow[], boats: Record<string, DigestBoat>, dateIso: string): { html: string; text: string } {
   if (items.length === 0) return { html: '', text: '' };
-  const total = items.reduce((s, b) => s + (b.total_price_try || 0) - (b.payment_status === 'deposit' ? b.deposit_amount : 0), 0);
+  const total = overdueUnpaidTotalTry(items);
   let html = sectionHeaderDanger(`💸 GEÇMİŞ ÖDENMEMİŞ (${items.length})`);
   html += `<ul style="margin:0;padding-left:20px;color:#0a2540;font-size:13px;">`;
   let text = `\n--- GECMIS ODENMEMIS (${items.length}) ---\n`;

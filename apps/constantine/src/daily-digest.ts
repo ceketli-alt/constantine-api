@@ -40,6 +40,7 @@ import {
   type MonthlyFinancials,
   type BoatOccupancy,
 } from './digest-render.js';
+import { topCanonicalCategories } from './expense-categories.js';
 
 const OPS_SENDER_EMAIL = process.env.OPS_SENDER_EMAIL ?? 'ops@send.constantineyachts.com';
 const OPS_SENDER_NAME = process.env.OPS_SENDER_NAME ?? 'Constantine Operasyon';
@@ -229,12 +230,13 @@ async function fetchUpcomingMaintenance(boatIds: string[], dateIso: string): Pro
   }));
 }
 
-async function fetchOverdueUnpaid(boatIds: string[], dateIso: string): Promise<DigestBookingRow[]> {
+/** export: yalnız test (SPEC-FIN F2 PG testi). */
+export async function fetchOverdueUnpaid(boatIds: string[], dateIso: string): Promise<DigestBookingRow[]> {
   if (boatIds.length === 0) return [];
   const rows = await sql<Array<any>>`
     SELECT
       id, boat_id, start_time, guest_name, adult, child, infant,
-      total_price, total_price_try, currency, payment_status, deposit_amount,
+      total_price, total_price_try, currency, exchange_rate, payment_status, deposit_amount,
       contact, notes, duration_hours, date
     FROM bookings
     WHERE date < ${dateIso}
@@ -250,6 +252,7 @@ async function fetchOverdueUnpaid(boatIds: string[], dateIso: string): Promise<D
     guest_name: b.guest_name, adult: b.adult, child: b.child, infant: b.infant,
     total_price: Number(b.total_price ?? 0), total_price_try: Number(b.total_price_try ?? 0),
     currency: b.currency, payment_status: b.payment_status, deposit_amount: Number(b.deposit_amount ?? 0),
+    exchange_rate: Number(b.exchange_rate ?? 1),
     contact: b.contact, notes: b.notes, duration_hours: b.duration_hours, date: asIso(b.date),
     channel_name: null, channel_type: null, package_name: null,
   }));
@@ -334,7 +337,8 @@ async function fetchWeekStats(boatIds: string[], dateIso: string): Promise<WeekS
   }
 }
 
-async function fetchMonthlyFinancials(boatIds: string[], dateIso: string): Promise<MonthlyFinancials | undefined> {
+/** export: yalnız test (SPEC-FIN F2 PG testi). */
+export async function fetchMonthlyFinancials(boatIds: string[], dateIso: string): Promise<MonthlyFinancials | undefined> {
   if (boatIds.length === 0) return undefined;
   const monthStart = monthStartIso(dateIso);
   try {
@@ -348,7 +352,9 @@ async function fetchMonthlyFinancials(boatIds: string[], dateIso: string): Promi
     `;
     const revenueTry = Number(rev[0]?.total ?? 0);
 
-    // Expenses — boats filter ile (varsa expenses.boat_id), yoksa total
+    // Expenses — boats filter ile (varsa expenses.boat_id), yoksa total.
+    // SPEC-FIN §5 (F2): yalnız ONAYLI giderler (bekleyen + reddedilen eskiden giriyordu); kategoriler kanonik ada göre
+    // birleşir (salary + Personel → Personel), en çok 3.
     let expenseTry = 0;
     let topCategories: Array<{ category: string; amount_try: number }> = [];
     try {
@@ -356,6 +362,7 @@ async function fetchMonthlyFinancials(boatIds: string[], dateIso: string): Promi
         SELECT COALESCE(SUM(amount_try), 0) AS total
         FROM expenses
         WHERE date >= ${monthStart} AND date <= ${dateIso}
+          AND status = 'approved'
           AND (boat_id IS NULL OR boat_id IN ${sql(boatIds)})
       `;
       expenseTry = Number(exp[0]?.total ?? 0);
@@ -363,12 +370,11 @@ async function fetchMonthlyFinancials(boatIds: string[], dateIso: string): Promi
         SELECT category, COALESCE(SUM(amount_try), 0) AS total
         FROM expenses
         WHERE date >= ${monthStart} AND date <= ${dateIso}
+          AND status = 'approved'
           AND (boat_id IS NULL OR boat_id IN ${sql(boatIds)})
         GROUP BY category
-        ORDER BY total DESC
-        LIMIT 3
       `;
-      topCategories = cats.map((c) => ({ category: c.category ?? 'Diğer', amount_try: Number(c.total ?? 0) }));
+      topCategories = topCanonicalCategories(cats.map((c) => ({ category: c.category, total: Number(c.total ?? 0) })), 3);
     } catch (expErr: any) {
       console.warn('[daily-digest] expenses query skipped:', expErr?.message);
     }
