@@ -1,4 +1,5 @@
--- 0029 GERİ ALMA (2 Ara 2026). 0030 down'dan SONRA çalışır (0030 kuruluysa DURUR).
+-- 0029 GERİ ALMA (2 Ara 2026). 0030 down'dan SONRA çalışır (0030 kuruluysa DURUR). F3 kuruluysa (0032) da DURUR:
+-- önce 0033 down, 0032 down.
 -- fin.movement'ta satır varsa DURUR. Bilerek düşürmek için:
 --   1) dışa aktar:
 --      sudo -u postgres psql -d constantine -c "\copy (select * from fin.movement) to '/root/arsiv/fin-<tarih>/movement.csv' csv header"
@@ -19,6 +20,10 @@ declare v_full boolean := false;
 begin
   if exists (select 1 from pg_trigger t where t.tgrelid = 'public.bookings'::regclass and t.tgname in ('fin_ledger_guard', 'fin_ledger_resync')) then
     raise exception '0029 down: önce 0030 down';
+  end if;
+  -- F3 (0032/0033) aynı fin şemasında: şema cascade ile düşerken F3 tablolarını sessizce silmesin (PARCA-F3 §9 S-17).
+  if to_regclass('fin.conflict_setting') is not null then
+    raise exception '0029 down: önce 0033 / 0032 down';
   end if;
   if to_regclass('fin.movement') is not null then
     execute 'select exists (select 1 from fin.movement)' into v_full;

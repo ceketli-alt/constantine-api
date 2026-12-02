@@ -208,6 +208,13 @@ apply_owner_migrations() {
   # 3 Ara 2026: finans F1 (0029/0030) canlıda → dökümde fin nesneleri var ama yapılandırma satırları yok (tracked_table,
   # guarded_object). Testler fin katmanını KENDİSİ kurar/kaldırır (fin-pg-helpers) ve fin'siz tabana göre yazıldı:
   # döküm fin taşıyorsa önce 0030 down, sonra 0029 down ile fin'siz tabana dönülür (şema dökümünde satır yok → güvenli).
+  # F3 (0032/0033) canlıya çıkınca döküm fin.conflict_* de taşır: önce 0033 down + 0032 down (döküm yalnız şema, satır yok →
+  # fin_drop_ok güvenli), sonra F1 dalı. 0029 down F3 kuruluyken durur (PARCA-F3 §9 S-17).
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.conflict_setting') IS NOT NULL")" = t ]; then
+    echo "[testdb] dökümde F3 çakışma katmanı var → kaldırılıyor (0033 down, 0032 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0033_fin_conflict_on.down.sql" >/dev/null
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0032_fin_conflict.down.sql" >/dev/null
+  fi
   if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.movement') IS NOT NULL")" = t ]; then
     echo "[testdb] dökümde fin katmanı var → fin'siz tabana dönülüyor (0030 down, 0029 down)"
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0030_fin_ledger_on.down.sql" >/dev/null
