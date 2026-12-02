@@ -20,7 +20,10 @@
 #     (veri yok, PII yok; salt okuma). Dosya: $RLS_TESTDB_DIR/schema.sql. 0019 ve 0020 canlıda
 #     uygulandığı için dökümde vardır; kurulum sonunda app_guard_version() = 2 (0023 testleri sonrası 3) ve 0020 nesneleri doğrulanır.
 #   - Roller: constantine_user (LOGIN, BYPASSRLS, DB sahibi, rastgele parola), crm_rest (NOLOGIN,
-#     constantine_user üyesi), authenticated / anon / service_role (NOLOGIN; dökümdeki GRANT'ler için).
+#     constantine_user üyesi), authenticated / anon / service_role (NOLOGIN; dökümdeki GRANT'ler için),
+#     crm_audit (NOLOGIN, NOINHERIT, BYPASSRLS, üyesiz; SPEC-OWNER 0024).
+#   - Sahip katmanı (SPEC-OWNER 0024–0027) dökümde yoksa fikstürlerden sonra uygulanır; crm_owner BOŞ kalır
+#     (testler kendi sahip satırını ekler/siler).
 #   - Sentetik fikstürler (rastgele uuid, sahte ad, @example.invalid): SA, partner (2 tekne: CONSTANTINE +
 #     FX-ALPHA), accountant, captain, crew, profili captain + partner ataması (FX-BETA), pasif kişi, member.
 #     CONSTANTINE teknesinin id'si settlement.ts'teki sabittir. Testler kişileri e-postayla bulur.
@@ -122,6 +125,8 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
+  -- SPEC-OWNER §10 (R11): 0024 canlıya alınınca döküm crm_audit sahipliği içerir; rol yoksa yükleme durur.
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'crm_audit') THEN CREATE ROLE crm_audit NOLOGIN NOINHERIT BYPASSRLS; END IF;
 END $$;
 ALTER ROLE constantine_user LOGIN BYPASSRLS PASSWORD :'pw';
 GRANT crm_rest TO constantine_user;
@@ -187,6 +192,19 @@ COMMIT;
 EOF
 }
 
+# SPEC-OWNER §11: sahip katmanı migration'ları (0024–0027) dökümde yoksa süper kullanıcıyla uygulanır
+# (rol, şema sahipliği ve olay tetikleyicisi süper kullanıcı ister). Fikstürlerden SONRA: fikstür yazmaları geçmişe girmez.
+apply_owner_migrations() {
+  local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('audit.undo_apply(jsonb,text,boolean,boolean,text)') IS NOT NULL")" = t ]; then
+    return 0
+  fi
+  echo "[testdb] sahip katmanı migration'ları (0024–0027)"
+  for f in 0024_owner_identity 0025_audit_core 0026_owner_guards 0027_owner_undo; do
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/$f.sql" >/dev/null
+  done
+}
+
 verify_schema() {
   local out
   out=$(psql_su -d "$DB" -At <<'EOF'
@@ -196,6 +214,8 @@ SELECT 'rpc_check_fn=' || count(*) FROM pg_proc WHERE proname = 'app_rpc_check';
 SELECT 'crm_rest_policies=' || count(*) FROM pg_policies WHERE 'crm_rest' = ANY(roles);
 SELECT 'fixture_users=' || count(*) FROM auth.users WHERE email LIKE 'fx-%@example.invalid';
 SELECT 'constantine_boat=' || count(*) FROM public.boats WHERE id = '222a10f8-6d66-41ec-9162-198d26d84cde';
+SELECT 'audit_triggers=' || count(*) FROM pg_trigger WHERE tgname = 'zz_audit_change';
+SELECT 'owner_rows=' || count(*) FROM public.crm_owner;
 EOF
 )
   echo "$out" | sed 's/^/[testdb]   /'
@@ -212,6 +232,7 @@ url() { echo "postgres://constantine_user:$(cat "$PWFILE")@127.0.0.1:$PORT/$DB";
 setup() {
   do_init; do_start; ensure_roles
   if ! db_exists; then create_db; load_fixtures; fi
+  apply_owner_migrations
   verify_schema
   echo "[testdb] hazır. URL: \$(src/__tests__/rls-testdb-setup.sh url)"
 }

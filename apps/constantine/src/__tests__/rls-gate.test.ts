@@ -15,13 +15,13 @@ import {
 import { parseQuery, buildSelectSQL } from '../pgrst-parser.js';
 
 // Katalog (1 Ara 2026, pg_class relkind r/v, şema public): 58 tablo + 14 view; 0023 ile 59 tablo
-// (activity_event_transfers, 2 Ara inceleme SEC-1).
+// (activity_event_transfers, 2 Ara inceleme SEC-1); 0024 ile 60 tablo (crm_owner, SPEC-OWNER §10).
 const CATALOG_TABLES = [
   'activity_event_transfers', 'activity_events', 'activity_weights', 'agencies', 'agency_requests', 'agency_tokens', 'app_config',
   'badge_definitions', 'boat_assignments', 'boat_busy_slots', 'boat_google_credentials',
   'boat_onboarding_invites', 'boat_owners', 'boat_photos', 'boat_pricing_rows', 'boats', 'booking_extras',
   'bookings', 'breakdowns', 'campaign_targets', 'campaign_warmup_state', 'campaigns', 'channel_settlements',
-  'channels', 'deal_stages', 'deals', 'deleted_records', 'digest_send_log', 'email_events', 'email_messages',
+  'channels', 'crm_owner', 'deal_stages', 'deals', 'deleted_records', 'digest_send_log', 'email_events', 'email_messages',
   'email_templates', 'email_threads', 'expenses', 'extras', 'free_email_domains', 'google_oauth_states',
   'inbound_unmatched', 'iys_checks', 'lead_scores', 'leads', 'maintenance_records', 'notifications',
   'packages', 'partner_transactions', 'products', 'profiles', 'recurring_expense_templates',
@@ -66,8 +66,8 @@ const OTHER = who('member');
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('GATE_TABLE kapsamı ve biçimi', () => {
-  it('katalogdaki 59 tablo (0023 sonrası) ve 14 view\'ın hepsi tabloda, fazlası yok', () => {
-    expect(CATALOG_TABLES).toHaveLength(59);
+  it('katalogdaki 60 tablo (0023 + 0024 sonrası) ve 14 view\'ın hepsi tabloda, fazlası yok', () => {
+    expect(CATALOG_TABLES).toHaveLength(60);
     expect(CATALOG_VIEWS).toHaveLength(14);
     expect(Object.keys(GATE_TABLE).sort()).toEqual([...CATALOG_TABLES, ...CATALOG_VIEWS].sort());
     expect([...GATE_VIEWS].sort()).toEqual([...CATALOG_VIEWS].sort());

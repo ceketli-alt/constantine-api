@@ -24,7 +24,9 @@ const ROLLBACK = Symbol('rb');
 type Tag = 'sa' | 'partner' | 'accountant' | 'captain' | 'crew' | 'mixed' | 'inactive' | 'member';
 
 function dumpSchema(): string {
-  const r = spawnSync('pg_dump', ['-s', '-d', PG_URL], { encoding: 'utf8', timeout: 60_000, maxBuffer: 64 << 20 });
+  // SPEC-OWNER 0024/0025: crm_owner ve audit.* tablolarında constantine_user'ın yetkisi yok (pg_dump LOCK alamaz);
+  // ikisi de 0023'ün dokunmadığı nesneler → karşılaştırma dışı.
+  const r = spawnSync('pg_dump', ['-s', '--exclude-schema=audit', '--exclude-table=public.crm_owner', '-d', PG_URL], { encoding: 'utf8', timeout: 60_000, maxBuffer: 64 << 20 });
   if (r.status !== 0) throw new Error(`pg_dump: ${r.stderr}`);
   return r.stdout.split('\n').filter((l) => !/^\\(un)?restrict /.test(l)).join('\n');
 }
