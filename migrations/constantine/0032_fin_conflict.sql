@@ -12,7 +12,9 @@
 --      yükleme) ve izinle kaydedilenler (source = 'override', çözülmüş doğar).
 --   4  fin.find_conflicts / fin.nearest_free: public.app_busy_source(boat, D−1, D+1) üstünde (aynı aralık formülü;
 --      süre boşsa teknenin varsayılanı). Çakışma ⇔ s < E + B ve S < e + B (boşluk tam B ise geçer; B = 0 → uç uca
---      geçer); B = iki turun tamponunun büyüğü, tam günlük satırda 0.
+--      geçer); B = iki turun tamponunun büyüğü, tam günlük satırda 0. Google'daki kendi kopyası (fin._cf_is_copy):
+--      aynı başlangıç + kapsama (app_busy_source kuralı) ya da gece yarısı devam parçası; adayın kopyası yalnız
+--      p_own_google ile (0033: içe aktarma / eşitleme), kullanıcı düzenlemesinde kopya kayıtlı satırdan atlanır.
 --   5  Uç fonksiyonları: fin.conflict_check, fin.conflict_grant_override, fin.conflict_settings,
 --      fin.conflict_set_setting, fin.conflicts_list, fin.conflict_resolve (yetki DB'de, istek claim'inden).
 --   6  Denetim: audit.tracked_table (3 tablo; conflict_setting undoable) + zz_audit_change / zz_audit_truncate;
@@ -149,9 +151,29 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
          p_start is null
 $$;
 
--- Teknenin dolu satırları (D−1 … D+1). Hariç: aday rezervasyonun kendisi, onaylanan acente talebi, adayın kendi
--- Google kopyası (aynı gün, aynı başlangıç; saatsiz kayıt 12:00 — app_busy_source kuralının aday için aynası).
-create or replace function fin._cf_busy(p_boat uuid, p_date date, p_exclude_booking uuid, p_exclude_request uuid, p_own_google timestamp)
+-- Google satırı (slot) şu aralığın KENDİ kopyası mı? Push etkinliği [S, E] yazar (saatsiz kayıt 12:00); eşitleme freeBusy
+-- dönemini İstanbul günlerine böler: D [s, 23:59] / [00:00, 23:59] / D+k [00:00, e] (partner-calendar-sync.ts
+-- busyPeriodToDayRows). Kopya = (a) aynı başlangıçlı ve E'yi aşmayan satır (public.app_busy_source kuralı: KAPSAMA şart,
+-- freeBusy'nin birleştirdiği "kendi tur + ortağın turu" bloğu kopya değildir) ya da (b) gece yarısı devamı: sonraki
+-- günde 00:00'da başlayan, E'yi aşmayan ve ilk günde S'de başlayıp 23:59'da biten satırı (aynı dönemin ilk parçası)
+-- bulunan satır. app_busy_source (b)'yi bilmez (yalnız eb.date = s.date).
+create or replace function fin._cf_is_copy(p_boat uuid, p_slot_date date, p_slot_s timestamp, p_slot_e timestamp,
+    p_own_s timestamp, p_own_e timestamp) returns boolean
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select p_own_s is not null and p_own_e is not null and p_slot_e <= p_own_e
+     and (p_slot_s = p_own_s
+          or (p_slot_s = p_slot_date::timestamp and p_slot_date > p_own_s::date and p_slot_s < p_own_e
+              and exists (select 1 from public.boat_busy_slots f
+                           where f.boat_id = p_boat and f.source = 'google' and f.date = p_own_s::date
+                             and f.start_time = p_own_s::time and f.end_time = time '23:59')))
+$$;
+
+-- Teknenin dolu satırları (D−1 … D+1). Hariç: aday rezervasyonun kendisi, onaylanan acente talebi, kayıtlı Google'a
+-- bağlı rezervasyonların gece yarısı devam kopyaları (app_busy_source aynı gün parçasını zaten atlar; aday düzenlenirken
+-- kopya ESKİ satırın push'udur) ve p_own_s/p_own_e verildiyse adayın kendi kopyası (yalnız Google'dan gelen yazar:
+-- içe aktarma / eşitleme; satır henüz kayıtlı değil ya da Google'ı izliyor).
+create or replace function fin._cf_busy(p_boat uuid, p_date date, p_exclude_booking uuid, p_exclude_request uuid,
+    p_own_s timestamp, p_own_e timestamp)
 returns table(source text, source_id uuid, starts_at timestamp, ends_at timestamp, tentative boolean, all_day boolean, product_id uuid)
 language sql stable security definer set search_path = pg_catalog, pg_temp as $$
   select x.source, x.source_id, x.starts_at,
@@ -162,7 +184,14 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
    where p_boat is not null and p_date is not null
      and not (x.source = 'booking' and x.source_id is not distinct from p_exclude_booking)
      and not (x.source = 'agency_request' and x.source_id is not distinct from p_exclude_request)
-     and not (p_own_google is not null and x.source = 'google' and x.starts_at = p_own_google)
+     and not (x.source = 'google' and fin._cf_is_copy(p_boat, x.date, x.starts_at, x.ends_at, p_own_s, p_own_e))
+     and not (x.source = 'google' and x.starts_at = x.date::timestamp and exists (
+           select 1 from public.bookings eb, fin._cf_interval(eb.boat_id, eb.date, eb.start_time, eb.duration_hours) i
+            where eb.boat_id = p_boat and eb.date < x.date and eb.date >= x.date - 7
+              and eb.google_event_id is not null
+              and eb.status::text <> 'cancelled' and eb.approval_status is distinct from 'rejected'
+              and fin._cf_is_copy(p_boat, x.date, x.starts_at, x.ends_at,
+                                  eb.date + coalesce(eb.start_time, time '12:00'), i.ends_at)))
 $$;
 
 -- Çakışan dolu satırlar (spec §6.2 imzası + 3 isteğe bağlı parametre; PARCA-F3 §9 S-4).
@@ -176,7 +205,8 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
                      when x.source = 'booking' then greatest(fin.conflict_buffer(p_boat, p_product), fin.conflict_buffer(p_boat, x.product_id))
                      else fin.conflict_buffer(p_boat, p_product) end as buf
       from c, fin._cf_busy(p_boat, p_date, p_exclude, p_exclude_request,
-                           case when coalesce(p_own_google, false) then p_date + coalesce(p_start, time '12:00') end) x
+                           case when coalesce(p_own_google, false) then p_date + coalesce(p_start, time '12:00') end,
+                           case when coalesce(p_own_google, false) then c.ends_at end) x
   )
   select b.source, b.source_id, b.starts_at, b.ends_at, b.tentative, b.all_day, b.buf
     from b, c
@@ -197,7 +227,8 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
                      when x.source = 'booking' then greatest(fin.conflict_buffer(p_boat, p_product), fin.conflict_buffer(p_boat, x.product_id))
                      else fin.conflict_buffer(p_boat, p_product) end as buf
       from c, fin._cf_busy(p_boat, p_date, p_exclude, p_exclude_request,
-                           case when coalesce(p_own_google, false) then p_date + coalesce(p_start, time '12:00') end) x
+                           case when coalesce(p_own_google, false) then p_date + coalesce(p_start, time '12:00') end,
+                           case when coalesce(p_own_google, false) then c.ends_at end) x
   ),
   cand as (
     select c.starts_at as t from c
@@ -353,7 +384,7 @@ declare
   v_excl uuid := fin._cf_uuid(p, 'exclude_booking_id');
   v_req uuid := fin._cf_uuid(p, 'exclude_request_id');
   v_as_req boolean := coalesce((p ->> 'as_request')::boolean, false);
-  v_own boolean := false;
+  v_own constant boolean := false;   -- kullanıcı yolu: 0033'teki gibi adayın kendi kopyası aranmaz (kopya kayıtlı satırın)
   v_access boolean;
   v_hits jsonb;
   v_out jsonb := '[]'::jsonb;
@@ -365,10 +396,6 @@ begin
   v_date := (p ->> 'date')::date;
   if not exists (select 1 from public.boats bo where bo.id = v_boat) then
     raise exception 'not_found' using errcode = 'P0002';
-  end if;
-  if v_excl is not null then
-    select b.google_event_id is not null into v_own from public.bookings b where b.id = v_excl;
-    v_own := coalesce(v_own, false);
   end if;
   v_access := public.app_can_access_boat(v_boat);
   v_hits := fin._cf_hits(v_boat, v_date, v_start, v_dur, v_excl, v_product, v_req, v_own);

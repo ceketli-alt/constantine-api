@@ -44,6 +44,7 @@ declare
   v_ov fin.conflict_override;
   v_near timestamp;
   v_prev text;
+  v_own boolean;
 begin
   if new.boat_id is null or new.date is null then return new; end if;
   if new.date < fin._cf_today() then return new; end if;
@@ -67,8 +68,11 @@ begin
   if coalesce(current_setting('cy.fin_conflict_request', true), '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
     v_req := current_setting('cy.fin_conflict_request', true)::uuid;
   end if;
-  v_hits := fin._cf_hits(new.boat_id, new.date, new.start_time, new.duration_hours, new.id, new.product_id, v_req,
-                         new.google_event_id is not null);
+  -- Adayın kendi Google kopyası yalnız Google'dan gelen yazarda aranır (içe aktarma / eşitleme). Kullanıcı düzenlemesinde
+  -- kopya kayıtlı (eski) satırın push'udur; app_busy_source + fin._cf_busy onu eski satırla atlar. Yeni başlangıçta
+  -- aranırsa ortağın aynı dakikada başlayan turu "kendi kopyası" sayılıp gizlenirdi.
+  v_own := new.google_event_id is not null and v_sys in ('import', 'sync');
+  v_hits := fin._cf_hits(new.boat_id, new.date, new.start_time, new.duration_hours, new.id, new.product_id, v_req, v_own);
   if jsonb_array_length(v_hits) = 0 then return new; end if;
 
   if v_sys is not null then
@@ -98,8 +102,7 @@ begin
     if v_ov.id is not null then return new; end if;
   end if;
 
-  v_near := fin.nearest_free(new.boat_id, new.date, new.start_time, new.duration_hours, new.id, new.product_id, v_req,
-                             new.google_event_id is not null);
+  v_near := fin.nearest_free(new.boat_id, new.date, new.start_time, new.duration_hours, new.id, new.product_id, v_req, v_own);
   raise exception '%', fin._cf_message(v_hits, v_near)
     using errcode = '23P01', constraint = 'crm_guard_fin_conflict',
           detail = jsonb_build_object('hits', v_hits, 'buffer_min', (v_hits -> 0 ->> 'buffer_min')::int,
