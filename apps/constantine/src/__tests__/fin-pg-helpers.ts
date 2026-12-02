@@ -98,8 +98,12 @@ export function logFetch(o: { at: string; ok: boolean; bulletin_date?: string | 
             ${o.bulletin_date ? `'${o.bulletin_date}'::date` : 'null'})`]);
 }
 
-/** Koşu başına rastgele uzak gelecek yılı (F3 farDay deseni): bülten/çekim kayıtları başka testlerle karışmasın. */
-const FAR_YEAR = 2200 + Math.floor(Math.random() * 500);
+/**
+ * Koşu başına rastgele uzak yıl (F3 farDay deseni): bülten/çekim kayıtları başka testlerle karışmasın. Plan "uzak gelecek"
+ * diyordu; fin.fx_ingest bugünden ileri bülteni reddettiği için (savunma) uzak GEÇMİŞ (1990–2014) kullanılır — fx_bulletin_for
+ * "tarihi D'den önce olan en yeni bülten" olduğundan o haftanın sonuçları bugünkü bültenlerden etkilenmez.
+ */
+const FAR_YEAR = 1990 + Math.floor(Math.random() * 25);
 export function farYear(): number { return FAR_YEAR; }
 
 /**
