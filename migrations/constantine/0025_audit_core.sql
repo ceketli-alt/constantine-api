@@ -32,6 +32,9 @@
 --      _kvkk_attr / _kvkk_plan); dönemi belirlenemeyen değer silinmez, "belirsiz" sayılır. Arşiv kopyası aynı silmenin
 --      D satırına göre. (S7-2) metadata.lead_id'li e-posta gönderim olayları kapsanır; canlı arama constantine_user'a ait,
 --      yalnız id / sütun adı döndüren audit._kvkk_live_events / _kvkk_live ile (crm_audit'e metadata grant'i yok).
+--      Sürüm 8: birleştirilmiş lead'in (lead_merged) döneminde yazılmış değer belirsiz sayılır + birlesen_kayitlar /
+--      diger_kokler; canlı satır id'leri (canli_ids); rezervasyon kökünde acente talebinin yalnız guest_name / notes'u;
+--      0025 öncesi yazılmış iç içe değer belirsiz; arşiv belirsizinin deleted_records id'leri.
 --      (S7-3) kök ya da ona ait bağlı kayıt canlıda kişisel veriyle duruyorsa çıktı canli_kayit_var + uyari + WARNING.
 --
 -- NE ZAMAN DEVREYE GİRER: uygulandığı anda kayıt başlar (sahip satırından bağımsız, K4). Hiçbir kullanıcının
@@ -599,7 +602,8 @@ language sql immutable set search_path = pg_catalog, pg_temp as $$
     ('public', 'campaign_targets', array['subject_override', 'body_text_override', 'error'], 'kampanya hedefi: kişiye özel metin'),
     ('public', 'bookings', array['guest_name', 'contact', 'notes', 'rejection_reason', 'collection_skip_note'], 'rezervasyon: misafir adı, iletişim, notlar'),
     ('public', 'booking_extras', array['note'], 'rezervasyon ekstrası: not'),
-    ('public', 'agency_requests', array['guest_name', 'contact_name', 'contact_info', 'notes'], 'acente talebi: misafir ve iletişim'),
+    ('public', 'agency_requests', array['guest_name', 'contact_name', 'contact_info', 'notes'],
+       'acente talebi: misafir adı, not, acente personeli ve iletişimi (rezervasyon kökünde yalnız guest_name ve notes: Sürüm 8)'),
     ('public', 'boat_owners', array['name', 'phone', 'email', 'notes'], 'tekne sahibi: ad ve iletişim'),
     ('public', 'activity_events', array['metadata'], 'kaydın olayları: metadata (misafir adı, açıklama)')
 $$;
@@ -642,6 +646,15 @@ end $$;
 create or replace function audit._kvkk_live_events(p_lead uuid) returns setof uuid
 language sql stable security definer set search_path = pg_catalog, pg_temp as $$
   select e.id from public.activity_events e where e.metadata ->> 'lead_id' = p_lead::text
+$$;
+
+-- Sürüm 8 (S8-1): lead'e birleştirilmiş lead'ler (FE mergeLeads'in lead_merged olayı: target_id = birincil,
+-- metadata {from, into}). Yalnız "from" id'lerini döndürür (değer yok).
+create or replace function audit._kvkk_live_merged(p_lead uuid) returns setof uuid
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select distinct (e.metadata ->> 'from')::uuid from public.activity_events e
+   where e.event_type = 'lead_merged' and (e.target_id = p_lead or e.metadata ->> 'into' = p_lead::text)
+     and e.metadata ->> 'from' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 $$;
 
 -- Kaydın ve bağlı kayıtlarının ADAY anahtarları: {<tablo>: [row_key, ...]}. Aday = geçmişte, silinen kayıt arşivinde ya
@@ -711,7 +724,8 @@ end $$;
 -- Gözlemler: I (sonrası), D (öncesi), bağ sütununu değiştiren U (öncesi + sonrası), canlı satır (son dönem; p_live->'l').
 -- Gözlemsiz dönem en yakın gözlemden taşınır (bağı değiştiren her yazma U satırı bırakır); iki yandaki gözlemler
 -- farklıysa (ör. izlenmeyen yazma) dönem "?" (belirsiz). "-" = satır yok. obs = gözlenen boş olmayan bağ değerleri.
--- cat = kaydın created_at'i (epoch; eklemesi izlenmeyen olaylarda yazılış zamanı).
+-- cat = kaydın created_at'i (epoch; eklemesi izlenmeyen olaylarda yazılış zamanı). i0 = ilk kayıtlı değişiklik I mi
+-- (Sürüm 8: değilse dönem 0 sağdaki gözlemden taşınmıştır; 0025 öncesine uzatılamaz, bkz. _kvkk_at).
 create or replace function audit._kvkk_tl(p_table text, p_key text, p_link text, p_live jsonb) returns jsonb
 language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
 declare
@@ -726,6 +740,7 @@ declare
   v_obs text[];
   v_ll jsonb := case when p_live is not null then coalesce(p_live -> 'l', 'null'::jsonb) end;
   v_cat text;
+  v_i0 boolean;
   v jsonb;
   n int;
   j int;
@@ -734,6 +749,7 @@ begin
             where c.table_schema = 'public' and c.table_name = p_table and c.row_key = p_key order by c.id loop
     v_ids := array_append(v_ids, r.id);
     v_ts := array_append(v_ts, extract(epoch from r.tx_time));
+    v_i0 := coalesce(v_i0, r.op = 'I');
     if r.op = 'I' then
       v_bef := array_append(v_bef, '"-"'::jsonb);
       v_aft := array_append(v_aft, coalesce(r.nw -> p_link, 'null'::jsonb));
@@ -775,11 +791,14 @@ begin
   v_cat := coalesce(p_live ->> 'created_at', v_cat);
   return jsonb_build_object('ids', to_jsonb(v_ids), 'ts', to_jsonb(v_ts), 'seg', v_seg, 'obs', to_jsonb(v_obs),
                             'cat', case when v_cat is not null then extract(epoch from v_cat::timestamptz) end,
-                            'live', p_live is not null, 'll', v_ll);
+                            'live', p_live is not null, 'll', v_ll, 'i0', coalesce(v_i0, false));
 end $$;
 
 -- Sürüm 7 (S7-1): zaman çizelgesinde bir ANDAKİ bağ. p_clock = audit.change.id (o değişiklik anı) ya da p_ts = epoch
 -- (o değişiklikten önceki / sonraki ayrımı belirsizse — aynı işlem zamanı ya da sırasız zamanlar — "?").
+-- Sürüm 8 (S8-4): p_ts dönem 0'a düşüyor, satırın I satırı yok (dönem 0 sağdaki gözlemden taşınmış) ve p_ts o tablonun
+-- izlenmeye başladığı andan (a0: tablonun ilk kayıtlı değişikliği; _kvkk_plan ekler) önce ya da aynıysa "?": izleme
+-- öncesindeki taşıma iz bırakmadı.
 create or replace function audit._kvkk_at(p_tl jsonb, p_clock bigint, p_ts numeric) returns jsonb
 language plpgsql stable set search_path = pg_catalog, pg_temp as $$
 declare
@@ -799,6 +818,10 @@ begin
     end if;
     i := i + 1;
   end loop;
+  if v_lo = 0 and not coalesce((p_tl ->> 'i0')::boolean, false)
+     and (jsonb_typeof(p_tl -> 'a0') is distinct from 'number' or p_ts <= (p_tl ->> 'a0')::numeric) then
+    return '"?"'::jsonb;
+  end if;
   return p_tl -> 'seg' -> v_lo;
 end $$;
 
@@ -848,6 +871,10 @@ end $$;
 --   Bağlı kayıt: değer başına _kvkk_attr. Olay (leads): tarafın metadata.lead_id'si varsa karar onunla (kendini anlatan veri).
 --   Arşiv kopyası: aynı silmenin D satırının (deleted_at = tx_time) eski taraf kararları; D satırı yoksa row_data bağı.
 --   Canlı (S7-3): kök ya da hedef köke ait bağlı kayıt canlıda dolu kişisel sütunla duruyorsa sayılır.
+-- Sürüm 8: + canli_ids {tablo: [id, … en çok 100]} (S8-2); merged = hedef lead'e birleştirilmiş lead'ler (lead_merged,
+-- zincirleme) — onların döneminde yazılmış değer 'K' değil 'A' (S8-1); other = bağlı kayıtların zaman çizelgelerinde
+-- görülen başka kök id'leri (en çok 100); rezervasyon kökünde acente talebinin yalnız guest_name / notes'u (S8-3:
+-- contact_name / contact_info acentenin personeli ve iletişimi); üst tablo çizelgelerine a0 (izleme başlangıcı, S8-4).
 create or replace function audit._kvkk_plan(p_table text, p_id uuid) returns jsonb
 language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
 declare
@@ -878,6 +905,13 @@ declare
   v_ids uuid[];
   v_n_live int;
   v_order text[];
+  v_a0 numeric;
+  v_merged text[] := '{}';
+  v_front text[];
+  v_new text[];
+  v_other text[];
+  v_live_ids uuid[];
+  v_canli_ids jsonb := '{}';
 begin
   v_link := case p_table
     when 'leads' then '{"deals":"lead_id","email_threads":"lead_id","campaign_targets":"lead_id","email_messages":"thread_id","activity_events":"target_id"}'
@@ -888,12 +922,40 @@ begin
     when 'bookings' then '{"activity_events":"booking_extras"}'
     else '{}' end::jsonb;
 
+  -- birleştirilmiş lead'ler (S8-1): canlı lead_merged olayları (yalnız id döndüren yardımcı) + geçmişteki D satırları
+  if p_table = 'leads' then
+    v_front := array[k];
+    loop
+      v_new := array(
+        select distinct x from (
+          select m::text as x from unnest(v_front) f cross join lateral audit._kvkk_live_merged(f::uuid) m
+          union
+          select c.old_values -> 'metadata' ->> 'from' from audit.change c
+           where c.table_schema = 'public' and c.table_name = 'activity_events' and c.op = 'D'
+             and c.old_values ->> 'event_type' = 'lead_merged'
+             and (c.old_values ->> 'target_id' = any(v_front) or c.old_values -> 'metadata' ->> 'into' = any(v_front))) s
+         where x ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' and lower(x) <> k
+           and not (lower(x) = any(v_merged)));
+      exit when cardinality(v_new) = 0 or cardinality(v_merged) >= 100;
+      v_new := array(select lower(x) from unnest(v_new) x);
+      v_merged := v_merged || v_new;
+      v_front := v_new;
+    end loop;
+  end if;
+
   -- kök + bağlı tablolar (üst tablolar önce)
   v_order := array[p_table] || array(select x from unnest(array['deals', 'email_threads', 'campaign_targets', 'booking_extras',
                'agency_requests', 'email_messages', 'activity_events']) with ordinality u(x, o) where v_link ? x order by o);
   foreach v_t in array v_order loop
     select p.cols into v_cols from audit.kvkk_pii_cols() p where p.table_schema = 'public' and p.table_name = v_t;
+    if p_table = 'bookings' and v_t = 'agency_requests' then v_cols := array['guest_name', 'notes']; end if;   -- S8-3
     v_par := case when v_parent ? v_t then coalesce(v_tls -> (v_parent ->> v_t), '{}') end;
+    -- üst tablo (olayın fırsatı / ekstrası, e-postanın yazışması): izleme başlangıcı = tablonun ilk kayıtlı değişikliği
+    v_a0 := null;
+    if v_t <> p_table and exists (select 1 from jsonb_each_text(v_parent) x where x.value = v_t) then
+      select extract(epoch from ch.tx_time) into v_a0 from audit.change ch
+       where ch.table_schema = 'public' and ch.table_name = v_t order by ch.id limit 1;
+    end if;
     for v_key in select jsonb_array_elements_text(coalesce(v_keys -> v_t, '[]')) loop
       v_tl := null;
       if v_t <> p_table then
@@ -901,6 +963,7 @@ begin
                        case when v_t = 'activity_events' then ', ''created_at'', x.created_at' else '' end, v_t)
           into v_live using v_key::uuid;
         v_tl := audit._kvkk_tl(v_t, v_key, v_link ->> v_t, v_live);
+        if v_a0 is not null then v_tl := v_tl || jsonb_build_object('a0', v_a0); end if;
         v_tls := v_tls || jsonb_build_object(v_t, coalesce(v_tls -> v_t, '{}') || jsonb_build_object(v_key, v_tl));
       end if;
       i := 0;
@@ -916,6 +979,14 @@ begin
             when v_t = 'activity_events' and p_table = 'leads' and (r.old_values -> 'metadata' ->> 'lead_id') is not null
               then case when r.old_values -> 'metadata' ->> 'lead_id' = k then 'R' else 'K' end
             else audit._kvkk_attr(k, v_tl, coalesce((v_wr ->> c)::int, 0), v_par) end;
+          if d = 'K' and v_t <> p_table and cardinality(v_merged) > 0 then   -- S8-1: birleşen lead'in değeri → belirsiz
+            d := case
+              when v_t = 'activity_events' and (r.old_values -> 'metadata' ->> 'lead_id') is not null
+                then case when r.old_values -> 'metadata' ->> 'lead_id' = any(v_merged) then 'A' else 'K' end
+              when exists (select 1 from unnest(v_merged) m
+                            where audit._kvkk_attr(m, v_tl, coalesce((v_wr ->> c)::int, 0), v_par) = 'R') then 'A'
+              else 'K' end;
+          end if;
           v_o := v_o || jsonb_build_object(c, d);
         end loop;
         foreach c in array audit._kvkk_hits(r.new_values, v_cols) loop
@@ -924,6 +995,13 @@ begin
             when v_t = 'activity_events' and p_table = 'leads' and (r.new_values -> 'metadata' ->> 'lead_id') is not null
               then case when r.new_values -> 'metadata' ->> 'lead_id' = k then 'R' else 'K' end
             else audit._kvkk_attr(k, v_tl, i, v_par) end;
+          if d = 'K' and v_t <> p_table and cardinality(v_merged) > 0 then
+            d := case
+              when v_t = 'activity_events' and (r.new_values -> 'metadata' ->> 'lead_id') is not null
+                then case when r.new_values -> 'metadata' ->> 'lead_id' = any(v_merged) then 'A' else 'K' end
+              when exists (select 1 from unnest(v_merged) m where audit._kvkk_attr(m, v_tl, i, v_par) = 'R') then 'A'
+              else 'K' end;
+          end if;
           v_n := v_n || jsonb_build_object(c, d);
         end loop;
         if r.op = 'D' then
@@ -940,6 +1018,15 @@ begin
       end loop;
     end loop;
   end loop;
+
+  -- başka kökler (S8-1): doğrudan bağlı kayıtların zaman çizelgelerinde görülen, hedef kök olmayan bağ değerleri
+  v_other := array(
+    select distinct o from jsonb_each(v_tls) t cross join lateral jsonb_each(t.value) e
+                      cross join lateral jsonb_array_elements_text(coalesce(e.value -> 'obs', '[]')) o
+     where t.key = any(case p_table when 'leads' then array['deals', 'email_threads', 'campaign_targets']
+                                    when 'bookings' then array['booking_extras', 'agency_requests'] else '{}'::text[] end)
+       and o <> k
+     order by 1 limit 100);
 
   -- silinen kayıt arşivi (rezervasyon ve ekstraları)
   if p_table = 'bookings' then
@@ -990,11 +1077,18 @@ begin
     end if;
     continue when cardinality(v_ids) = 0;
     select p.cols into v_cols from audit.kvkk_pii_cols() p where p.table_schema = 'public' and p.table_name = v_t;
-    select count(*)::int into v_n_live from audit._kvkk_live(v_t, v_ids, v_cols) l where cardinality(l.cols) > 0;
-    if v_n_live > 0 then v_canli := v_canli || jsonb_build_object(v_t, v_n_live); end if;
+    if p_table = 'bookings' and v_t = 'agency_requests' then v_cols := array['guest_name', 'notes']; end if;   -- S8-3
+    select coalesce(array_agg(l.id order by l.id), '{}') into v_live_ids
+      from audit._kvkk_live(v_t, v_ids, v_cols) l where cardinality(l.cols) > 0;
+    v_n_live := cardinality(v_live_ids);
+    if v_n_live > 0 then
+      v_canli := v_canli || jsonb_build_object(v_t, v_n_live);
+      v_canli_ids := v_canli_ids || jsonb_build_object(v_t, to_jsonb(v_live_ids[1:100]));
+    end if;
   end loop;
 
-  return jsonb_build_object('keys', v_keys, 'dec', v_dec, 'arch', v_arch, 'canli', v_canli);
+  return jsonb_build_object('keys', v_keys, 'dec', v_dec, 'arch', v_arch, 'canli', v_canli, 'canli_ids', v_canli_ids,
+                            'merged', to_jsonb(v_merged), 'other', to_jsonb(v_other));
 end $$;
 
 -- KVKK silme talebi: kaydın geçmişteki kişisel değerlerini "[silindi]" yapar (satırlar kalır).
@@ -1005,6 +1099,10 @@ end $$;
 -- Yalnız session_user = postgres (sunucu). EXECUTE kimseye verilmez (constantine_user, crm_rest, API çağıramaz).
 -- Sürüm 7: yalnız hedef köke ait değerler (audit._kvkk_plan 'R'); belirsizler dokunulmadan sayılır (belirsiz.change_ids);
 -- kök ya da ona ait bağlı kayıt canlıda kişisel veriyle duruyorsa canli_kayit_var + uyari + WARNING.
+-- Sürüm 8: + canli_ids (canlı satırların id'leri), birlesen_kayitlar (lead_merged ile bu lead'e birleşmiş lead'ler: aynı
+-- kişi olabilir, her biri için ayrıca çalıştırılır; onların döneminde yazılmış değerler burada belirsiz sayılır),
+-- diger_kokler {kök tablo: [id]} (bağlı kayıtlarda görülen başka kökler; değerleri dokunulmadan kaldı),
+-- archive.belirsiz.ids (deleted_records id'leri, en çok 100).
 create or replace function audit.kvkk_redact(p_table text, p_id uuid, p_apply boolean, p_archive boolean, p_ref text)
 returns jsonb
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
@@ -1020,6 +1118,7 @@ declare
   v_bel_ids jsonb := '{}';
   v_ar_rows int := 0; v_ar_vals int := 0;
   v_arb_rows int := 0; v_arb_vals int := 0;
+  v_arb_ids bigint[] := '{}';
   v_did bigint;
   v_detail jsonb := '{}';
   v_canli jsonb;
@@ -1085,15 +1184,27 @@ begin
           update public.deleted_records d set row_data = audit._kvkk_scrub(d.row_data, v_or) where d.id = v_did;
         end if;
       end if;
-      if cardinality(v_oa) > 0 then v_arb_rows := v_arb_rows + 1; v_arb_vals := v_arb_vals + cardinality(v_oa); end if;
+      if cardinality(v_oa) > 0 then
+        v_arb_rows := v_arb_rows + 1; v_arb_vals := v_arb_vals + cardinality(v_oa);
+        if cardinality(v_arb_ids) < 100 then v_arb_ids := v_arb_ids || v_did; end if;
+      end if;
     end loop;
   end if;
 
   v_canli := nullif(v_plan -> 'canli', '{}'::jsonb);
   if v_canli is not null then
-    v_uyari := 'Kayıt canlıda kişisel veriyle duruyor (canli_kayit_var). ÖNCE uygulamadan silin ya da boşaltın, SONRA bu '
+    v_uyari := 'Kayıt canlıda kişisel veriyle duruyor (canli_kayit_var; satırlar canli_ids). ÖNCE silin ya da boşaltın: '
+            || 'kök, fırsat, ekstra uygulamadan; olaylar (activity_events) uygulamayla silinmez, postgres ile: '
+            || 'delete from public.activity_events where id in (<canli_ids.activity_events>); rezervasyon kökünde acente '
+            || 'talebinin (agency_requests) yalnız guest_name ve notes alanı boşaltılır (acentenin iletişimi kalır). SONRA bu '
             || 'komutu yeniden çalıştırın: sonraki silme geçmişe tam kişisel veriyle yeni D satırı yazar.';
-    raise warning 'KVKK: kayıt canlıda kişisel veriyle duruyor: % — önce uygulamadan silin/boşaltın, sonra komutu yeniden çalıştırın', v_canli;
+    raise warning 'KVKK: kayıt canlıda kişisel veriyle duruyor: % — önce silin/boşaltın (id''ler canli_ids), sonra komutu yeniden çalıştırın', v_canli;
+  end if;
+  if jsonb_array_length(v_plan -> 'merged') > 0 then
+    v_uyari := concat_ws(' ', v_uyari, 'Bu lead''e birleştirilmiş kayıt var (birlesen_kayitlar): aynı kişi olabilir. Onların '
+            || 'döneminde yazılmış değerler burada silinmedi, belirsiz sayıldı. Her biri için komutu ayrıca çalıştırın '
+            || '(-v id=<birlesen id>).');
+    raise warning 'KVKK: birleştirilmiş kayıt var: % — her biri için komutu ayrıca çalıştırın', v_plan -> 'merged';
   end if;
 
   if coalesce(p_apply, false) then
@@ -1103,7 +1214,8 @@ begin
             jsonb_strip_nulls(jsonb_build_object('tables', v_detail,
               'archive', jsonb_build_object('rows', v_ar_rows, 'values', v_ar_vals),
               'belirsiz', jsonb_build_object('rows', v_tb_rows + v_arb_rows, 'values', v_tb_vals + v_arb_vals),
-              'canli_kayit_var', v_canli)))
+              'canli_kayit_var', v_canli,
+              'birlesen_kayitlar', case when jsonb_array_length(v_plan -> 'merged') > 0 then v_plan -> 'merged' end)))
     returning id into v_log;
   end if;
 
@@ -1113,8 +1225,11 @@ begin
     'change_rows', v_tot_rows, 'change_values', v_tot_vals,
     'belirsiz', jsonb_build_object('rows', v_tb_rows, 'values', v_tb_vals, 'change_ids', v_bel_ids),
     'archive', jsonb_build_object('included', coalesce(p_archive, false), 'rows', v_ar_rows, 'values', v_ar_vals)
-               || case when v_arb_rows > 0 then jsonb_build_object('belirsiz', jsonb_build_object('rows', v_arb_rows, 'values', v_arb_vals)) else '{}' end,
-    'canli_kayit_var', v_canli, 'uyari', v_uyari,
+               || case when v_arb_rows > 0 then jsonb_build_object('belirsiz', jsonb_build_object('rows', v_arb_rows, 'values', v_arb_vals,
+                                                                                                     'ids', to_jsonb(v_arb_ids))) else '{}' end,
+    'canli_kayit_var', v_canli, 'canli_ids', nullif(v_plan -> 'canli_ids', '{}'::jsonb), 'uyari', v_uyari,
+    'birlesen_kayitlar', case when jsonb_array_length(v_plan -> 'merged') > 0 then v_plan -> 'merged' end,
+    'diger_kokler', case when jsonb_array_length(v_plan -> 'other') > 0 then jsonb_build_object(p_table, v_plan -> 'other') end,
     'log_id', v_log));
 end $$;
 
@@ -1133,10 +1248,13 @@ grant select (id, target_id) on public.activity_events to crm_audit;
 grant select (created_at) on public.activity_events to crm_audit;
 alter function audit._kvkk_live(text, uuid[], text[]) owner to constantine_user;
 alter function audit._kvkk_live_events(uuid) owner to constantine_user;
+alter function audit._kvkk_live_merged(uuid) owner to constantine_user;
 revoke all on function audit._kvkk_live(text, uuid[], text[]) from public;
 revoke all on function audit._kvkk_live_events(uuid) from public;
+revoke all on function audit._kvkk_live_merged(uuid) from public;
 grant execute on function audit._kvkk_live(text, uuid[], text[]) to crm_audit;
 grant execute on function audit._kvkk_live_events(uuid) to crm_audit;
+grant execute on function audit._kvkk_live_merged(uuid) to crm_audit;
 
 -- Silinen kayıt arşivi koruması (0016) + Sürüm 5 (S5) tek delik: yalnız audit.kvkk_redact (current_user = crm_audit,
 -- session_user = postgres, audit.kvkk_redacting = '1') ve yalnız row_data değerlerinin "[silindi]" yapılması.
@@ -1358,6 +1476,7 @@ begin
   -- Sürüm 7 (S7-2, S7-3): constantine_user'a ait canlı tablo yardımcıları (yalnız id / sütun adı döndürür) sabitlenir.
   perform audit._guard_put('function', 'audit', 'audit._kvkk_live(text,uuid[],text[])', '0025');
   perform audit._guard_put('function', 'audit', 'audit._kvkk_live_events(uuid)', '0025');
+  perform audit._guard_put('function', 'audit', 'audit._kvkk_live_merged(uuid)', '0025');   -- Sürüm 8 (S8-1)
   -- Sürüm 5 (S5): silinen kayıt arşivi koruması (KVKK deliği olan gövde) sabitlenir.
   perform audit._guard_put('function', 'public', 'public.trg_deleted_records_guard()', '0025');
   perform audit._guard_put('trigger', 'public', 'deleted_records.deleted_records_guard', '0025');

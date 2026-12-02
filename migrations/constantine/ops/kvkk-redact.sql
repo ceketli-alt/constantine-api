@@ -1,14 +1,18 @@
--- KVKK silme talebi: bir kaydın DEĞİŞİKLİK GEÇMİŞİNDEKİ kişisel değerlerini "[silindi]" yapar (SPEC-OWNER §19 S5, §21 Sürüm 7).
+-- KVKK silme talebi: bir kaydın DEĞİŞİKLİK GEÇMİŞİNDEKİ kişisel değerlerini "[silindi]" yapar (SPEC-OWNER §19 S5, §21, §22).
 -- Satırlar kalır, değerler gider; işlem audit.kvkk_redaction'a yazılır (kişi değil: "server", zaman, kayıt, satır sayısı).
 -- Yalnız sunucuda, postgres olarak (API, crm_rest ve constantine_user çağıramaz).
 --
 -- SIRA (Sürüm 7, S7-3): ÖNCE canlı kaydı uygulamadan silin ya da kişisel alanlarını boşaltın, SONRA bu komutu çalıştırın.
 --   Ters sırada (önce komut, sonra silme) silme, geçmişe kişisel verinin tamamıyla yeni bir D satırı yazar; o zaman komutu
 --   yeniden çalıştırın. Kök ya da ona ait bağlı kayıt canlıda kişisel veriyle duruyorsa çıktıda "canli_kayit_var"
---   (tablo → satır sayısı) ve "uyari" görünür, psql ayrıca WARNING basar. Kuru çalıştırmada canli_kayit_var yoksa sıra doğrudur.
---   Not: e-posta gönderim olayları (email_sent / email_send_failed) lead silinince silinmez; canli_kayit_var'da
---   activity_events görünürse önce onları silin (postgres: delete from activity_events where metadata->>'lead_id' = '<id>';
---   silme geçmişe D satırı yazar) ve komutu yeniden çalıştırın.
+--   (tablo → satır sayısı), "canli_ids" (tablo → canlı satır id'leri; Sürüm 8) ve "uyari" görünür, psql ayrıca WARNING
+--   basar. Kuru çalıştırmada canli_kayit_var yoksa sıra doğrudur.
+--   Olaylar (activity_events) lead ya da rezervasyon silinince SİLİNMEZ (FK yok): lead/fırsat notları, e-posta gönderim
+--   olayları, rezervasyonun booking_created / payment_collected olayları ve silme tetikleyicisinin kendi yazdığı
+--   booking_deleted (metadata.guest_name). Kök silindikten sonra kuru çalıştırma onları canli_ids.activity_events'te listeler;
+--   postgres ile silinir: delete from public.activity_events where id in ('<id>', ...);  (silme geçmişe D satırı yazar,
+--   komut onu da kapsar). Rezervasyon kökünde acente talebi (agency_requests) silinmez: yalnız guest_name ve notes boşaltılır;
+--   contact_name / contact_info acentenin personeli ve iletişimidir, komut onlara dokunmaz (Sürüm 8).
 --
 --   1) Kuru çalıştırma (varsayılan; hiçbir şey yazmaz, yalnız sayar):
 --      sudo -u postgres psql -d constantine -v ON_ERROR_STOP=1 -v tablo=leads -v id=<kayıt uuid> \
@@ -28,7 +32,11 @@
 --         kaydın tüm değerleri o köke aittir. Dönemi belirlenemeyen değer (ör. 0025 öncesi yazılmış ve kayıt sonra taşınmış)
 --         SİLİNMEZ: çıktıda "belirsiz" sayılır (tablo başına + belirsiz.change_ids). Operatör bu satırlara bakar
 --         (select id, table_name, op, old_values, new_values from audit.change where id in (...)) ve kişiye aitse elle
---         redakte eder (CANLIYA-ALMA-SAHIP §6).
+--         redakte eder (CANLIYA-ALMA-SAHIP §6). Arşivdeki belirsiz kopyalar: archive.belirsiz.ids (deleted_records id);
+--         elle yol aynı transaction'da "set local role crm_audit" ister (arşiv bekçisi yalnız crm_audit'e açık).
+-- Birleştirilmiş lead (Sürüm 8): lead_merged ile bu lead'e birleşmiş lead'ler "birlesen_kayitlar"da listelenir; onların
+--         döneminde yazılmış değerler burada silinmez, belirsiz sayılır. Aynı kişiyse her biri için komut ayrıca çalıştırılır
+--         (o kaydın kendi geçmişi de onunla gider). "diger_kokler": bağlı kayıtlarda görülen başka kökler (bilgi).
 -- arsiv : 1 (varsayılan) → silinen kayıt arşivindeki kopya da (deleted_records.row_data; bookings / booking_extras),
 --         yalnız hedef köke ait değerler (aynı silmenin geçmiş satırına göre). 0 → yalnız geçmiş. Gerekçe: arşiv
 --         restore_deleted_record'un kaynağıdır; kayıt "geri yüklenebilir" kalsın isteniyorsa 0 verilir. Arşiv redakte

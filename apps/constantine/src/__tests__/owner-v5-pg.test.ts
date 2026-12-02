@@ -369,7 +369,8 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 5: sahip kararları S2 / 
     const ag = randomUUID(); const ar = randomUUID();
     await db`insert into agencies(id, name) values (${ag}::uuid, ${TAG})`;
     expect((await SA2('POST', 'agency_requests', { id: ar, agency_id: ag, boat_id: alpha, date: '2030-01-05', start_time: '10:00',
-      duration_hours: 2, guest_count: 2, guest_name: g1, contact_info: `${g1}@example.invalid`, notes: `${TAG} talep`, converted_booking_id: b1.id })).status).toBe(201);
+      // Sürüm 8 (S8-3): contact_info acentenin iletişimidir (FE "Acente İletişim"); rezervasyon kökü onu silmez
+      duration_hours: 2, guest_count: 2, guest_name: g1, contact_info: `acente-${TAG}@example.invalid`, notes: `${TAG} talep`, converted_booking_id: b1.id })).status).toBe(201);
     for (const b of [b1, b2]) expect((await SA2('DELETE', `bookings?id=eq.${b.id}`)).status).toBe(204);
     const arch = (id: string) => suJson<any[]>(`select coalesce(json_agg(d order by id), '[]') from public.deleted_records d
        where (table_name = 'bookings' and record_id = '${id}') or (table_name = 'booking_extras' and row_data->>'booking_id' = '${id}')`);
@@ -383,6 +384,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 5: sahip kararları S2 / 
     expect(r0.tables.agency_requests).toMatchObject({ keys: 1, rows: 1 });
     expect(JSON.stringify(arch(b1.id))).toContain(g1);
     expect(JSON.stringify([...changesOf('bookings', b1.id), ...changesOf('booking_extras', b1.be), ...changesOf('agency_requests', ar)])).not.toContain(g1);
+    expect(JSON.stringify(changesOf('agency_requests', ar))).toContain(`acente-${TAG}@example.invalid`);   // S8-3
     // varsayılan (arşiv dahil): kuru çalıştırma yalnız arşivi sayar; uygulama arşivi de redakte eder
     const fp = fingerprint();
     const dry = kvkkJson('bookings', b1.id);
@@ -534,7 +536,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 5: sahip kararları S2 / 
     const upd = su(['-c', `begin;
       update public.deals set notes = 'Fake Person phone +90 555 000 0000 ${P}' where id = '${dl}';
       update public.booking_extras set note = 'ekstra 2 ${P}' where id = '${be}';
-      update public.agency_requests set contact_info = '${P}-2@example.invalid' where id = '${ar}';
+      update public.agency_requests set guest_name = 'Misafir 2 ${P}' where id = '${ar}';  -- Sürüm 8 (S8-3): misafir alanı
       update public.activity_events set metadata = '{"note":"olay 2 ${P}"}' where id in ('${evL}', '${evB}');
       commit;`], true);
     expect(upd.status, upd.stderr).toBe(0);

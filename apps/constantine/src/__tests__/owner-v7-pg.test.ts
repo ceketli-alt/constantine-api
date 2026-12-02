@@ -169,7 +169,9 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 7: KVKK inceleme bulgular
     const dry = kvkkJson('bookings', BA);
     expect(dry.tables.booking_extras).toMatchObject({ keys: 1, rows: 2, values: 2 });   // I + not düzeltmesinin eski tarafı
     expect(dry.archive).toMatchObject({ included: true, rows: 0, values: 0 });
-    expect(dry.tables.agency_requests).toMatchObject({ keys: 1, rows: 0, belirsiz: { rows: 2 } });
+    // Sürüm 8 (S8-3): rezervasyon kökünde acente talebinin yalnız guest_name / notes'u; contact_info (acentenin) sayılmaz →
+    // belirsiz yalnız I satırının guest_name'i (Sürüm 7'de contact_info güncellemesiyle 2 satırdı)
+    expect(dry.tables.agency_requests).toMatchObject({ keys: 1, rows: 0, belirsiz: { rows: 1, values: 1 } });
     kvkkJson('bookings', BA, ['-v', 'uygula=1']);
     const exH = changesOf('booking_extras', be);
     expect(JSON.stringify(exH)).not.toContain('ekstra GA');
