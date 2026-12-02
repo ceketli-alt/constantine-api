@@ -47,7 +47,9 @@ import { handleDailyDigest } from './daily-digest.js';
 import { handleWpSend } from './wp-send.js';
 import { handleWpWebhook } from './wp-webhook.js';
 import { handleMailMetrics, handleMailHealth, handleMailEvents } from './mail-metrics.js';
-import { handleSettlementSnapshot, handleSettlementTransfer, handleSettlementTransferDelete } from './settlement.js';
+import {
+  handleSettlementSnapshot, handleSettlementTransfer, handleSettlementTransferDelete, handlePartnershipSnapshot, handlePartnershipTransfer,
+} from './settlement.js';
 import { handleGoogleOAuthCallback } from './google-oauth.js';
 import { handleCalendarPull, handleCalendarPush, handleCalendarImport, handleCalendarBackfill } from './google-calendar.js';
 import { handlePartnerCalendarSync } from './partner-calendar-sync.js';
@@ -710,8 +712,14 @@ app.post('/functions/v1/constantine-sync-provision', (c) => handleConstantineSyn
 app.post('/functions/v1/constantine-sync-run', (c) => handleConstantineSyncRun(c));
 
 // Settlement (Hesaplaşma) — CONSTANTINE teknesi için ortak hesap kitap
-app.post('/functions/v1/settlement-snapshot', (c) => handleSettlementSnapshot(c));
-app.post('/functions/v1/settlement-transfer', (c) => handleSettlementTransfer(c));
+// SPEC-FIN §9 / PARCA-F6 §4.8: FIN_PARTNERSHIP açıkken aynı yollar tekne parametreli işleyicilere bağlanır (rota listesi aynı).
+if (FIN.partnership) {
+  app.post('/functions/v1/settlement-snapshot', (c) => handlePartnershipSnapshot(c));
+  app.post('/functions/v1/settlement-transfer', (c) => handlePartnershipTransfer(c));
+} else {
+  app.post('/functions/v1/settlement-snapshot', (c) => handleSettlementSnapshot(c));
+  app.post('/functions/v1/settlement-transfer', (c) => handleSettlementTransfer(c));
+}
 app.delete('/functions/v1/settlement-transfer/:id', (c) => handleSettlementTransferDelete(c));
 
 // Test mail at — auth'la korumalı, sadece super_admin
@@ -738,6 +746,13 @@ if (FIN.ledger) {
       else console.log('[fin] drift=0');
     },
     () => console.error('[fin] 0029 uygulanmamış; fin uçları 503 döner'),
+  );
+}
+// PARCA-F6 §4.8: açılışta bir kez 0037 kontrolü (beklemeden; kapalıyken sorgu yok).
+if (FIN.partnership) {
+  void Promise.resolve(sql`SELECT to_regclass('fin.partnership') IS NOT NULL AS ok`).then(
+    (r) => (r[0]?.ok === true ? console.log('[fin] partnership=on') : console.error('[fin] FIN_PARTNERSHIP=on ama 0037 uygulanmamış → sabit kod yolu')),
+    () => console.error('[fin] partnership kontrolü başarısız'),
   );
 }
 
