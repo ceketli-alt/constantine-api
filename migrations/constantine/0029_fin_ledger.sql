@@ -1,5 +1,5 @@
 -- 0029 — Finans F1 tabanı: tahsilat hareket kaydı (2 Ara 2026)
--- Dayanak: /root/crystall-erp-uyarlama/finans/SPEC-FIN.md Sürüm 2 §2, §4; PARCA-1-UYGULAMA.md §3.2.
+-- Dayanak: /root/crystall-erp-uyarlama/finans/SPEC-FIN.md Sürüm 3 §2, §4 (Sürüm 3: §4.3 fiyata sayılan kısım + acente yuvası); PARCA-1-UYGULAMA.md §3.2.
 -- Önkoşul: 0019/0020 + 0023 (app_guard_version() >= 3), sahip katmanı 0024–0027 (audit.undo_apply).
 --
 -- NE YAPAR (davranış DEĞİŞMEZ: mevcut hiçbir tabloya tetikleyici bağlamaz; bayrak kapalıyken hiçbir kod bunu çağırmaz)
@@ -150,6 +150,20 @@ begin
   raise exception '%', p_code using errcode = 'P0001', detail = p_detail::text;
 end $$;
 
+-- Satırın fiyata sayılan kısmı (spec §4.3 Sürüm 3): bahşiş / ekstra / iade edilecek fazlası (overpay_minor) fiyata
+-- sayılmaz; "fiyat güncellemesi" fazlası fiyatı yükselttiği için sayılır. Tutar rezervasyon para biriminde.
+create or replace function fin._price_part(m fin.movement) returns bigint
+language sql immutable security definer set search_path = pg_catalog, pg_temp as $$
+  select m.amount_bc_minor - case when m.overpay_class in ('tip','extra','to_refund') then m.overpay_minor else 0 end
+$$;
+
+-- Yuva satırı mı (Ly): indirim değil, fiyata sayılan kısmı >= 0 ve yalnız fazladan (bahşiş/ekstra/iade) oluşmuyor.
+create or replace function fin._is_slot(m fin.movement) returns boolean
+language sql immutable security definer set search_path = pg_catalog, pg_temp as $$
+  select m.kind <> 'discount' and fin._price_part(m) >= 0
+     and not (m.overpay_class in ('tip','extra','to_refund') and fin._price_part(m) = 0)
+$$;
+
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Özet hesabı (spec §4.3) — TEK hesap
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -158,9 +172,9 @@ language plpgsql stable security definer set search_path = pg_catalog, pg_temp a
 declare
   k constant text[] := fin._counted_kinds();
   v_cur text; v_price numeric;
-  v_p bigint; v_s bigint; v_tol int; v_agency boolean; v_live int; v_ly int;
+  v_p bigint; v_s bigint; v_tol int; v_agency boolean; v_live int; v_ly int; v_n int; v_nsum bigint;
   v_status text;
-  f fin.movement; l fin.movement;
+  f fin.movement; l fin.movement; a fin.movement;
   v_dep numeric := 0;
   d_m text; d_c uuid; d_d date; p_m text; p_c uuid; p_d date; r_m text; r_c uuid;
 begin
@@ -169,31 +183,31 @@ begin
   if not exists (select 1 from fin.movement m where m.booking_id = p_booking) then return null; end if;
   v_p := round(coalesce(v_price, 0) * 100)::bigint;
 
-  select coalesce(sum(m.amount_bc_minor), 0)::bigint into v_s
-    from fin.movement m left join fin.movement o on o.id = m.reverses_id
-   where m.booking_id = p_booking
-     and (m.kind = any(k) or (m.kind = 'reversal' and o.kind = any(k)));
-
-  -- Canlı satırlar L: sayılan tür, kendisi ters kayıt değil, ters kaydı yok
-  select count(*) filter (where m.currency <> v_cur), coalesce(bool_or(m.kind = 'agency'), false), count(*)
-    into v_tol, v_agency, v_live
+  -- Canlı satırlar L: sayılan tür, kendisi ters kayıt değil, ters kaydı yok. Ters kayıt aslını birebir sıfırladığı
+  -- için S = Σ_L fiyata sayılan kısım (Sürüm 3: bahşiş/ekstra/iade edilecek fazlası S'ye girmez).
+  select coalesce(sum(fin._price_part(m)), 0)::bigint, count(*) filter (where m.currency <> v_cur),
+         coalesce(bool_or(m.kind = 'agency'), false), count(*)
+    into v_s, v_tol, v_agency, v_live
     from fin.movement m
    where m.booking_id = p_booking and m.kind = any(k)
      and not exists (select 1 from fin.movement r where r.reverses_id = m.id);
 
-  -- Yuva satırları Ly: L'nin discount dışı ve amount_bc >= 0 olanları; sıra (business_date, created_at, id)
-  select count(*) into v_ly
+  -- Yuva satırları Ly (fin._is_slot); sıra (business_date, created_at, id). Acente canlıysa acente satırları
+  -- kapora yuvasına seçilmez (N = Ly − acente).
+  select count(*), count(*) filter (where m.kind <> 'agency'),
+         coalesce(sum(fin._price_part(m)) filter (where m.kind <> 'agency'), 0)::bigint
+    into v_ly, v_n, v_nsum
     from fin.movement m
-   where m.booking_id = p_booking and m.kind = any(k) and m.kind <> 'discount' and m.amount_bc_minor >= 0
+   where m.booking_id = p_booking and m.kind = any(k) and fin._is_slot(m)
      and not exists (select 1 from fin.movement r where r.reverses_id = m.id);
   select m.* into f
     from fin.movement m
-   where m.booking_id = p_booking and m.kind = any(k) and m.kind <> 'discount' and m.amount_bc_minor >= 0
+   where m.booking_id = p_booking and m.kind = any(k) and fin._is_slot(m) and (not v_agency or m.kind <> 'agency')
      and not exists (select 1 from fin.movement r where r.reverses_id = m.id)
    order by m.business_date, m.created_at, m.id limit 1;
   select m.* into l
     from fin.movement m
-   where m.booking_id = p_booking and m.kind = any(k) and m.kind <> 'discount' and m.amount_bc_minor >= 0
+   where m.booking_id = p_booking and m.kind = any(k) and fin._is_slot(m)
      and not exists (select 1 from fin.movement r where r.reverses_id = m.id)
    order by m.business_date desc, m.created_at desc, m.id desc limit 1;
 
@@ -204,18 +218,32 @@ begin
   else v_status := 'deposit';
   end if;
 
-  if v_status = 'deposit' then
+  if v_agency then
+    -- Acente tahsil etti (Sürüm 3): ödeme yuvası her zaman acente (payment_method = 'agency_collected', tahsil eden
+    -- boş), sonradan girilen bahşiş ya da tahsilat bunu ezmez. Kapora yuvası yalnız acente dışı yuva satırları:
+    -- tutar Σ fiyata sayılan kısım (fiyat > 0 ise en çok fiyat), yöntem/tahsil eden ilk acente dışı satır.
+    select m.* into a from fin.movement m
+     where m.booking_id = p_booking and m.kind = 'agency' and not exists (select 1 from fin.movement r where r.reverses_id = m.id)
+     order by m.business_date desc, m.created_at desc, m.id desc limit 1;
+    p_m := 'agency_collected'; p_c := null; p_d := a.business_date;
+    if v_n > 0 then
+      v_dep := round((case when v_p > 0 then least(v_nsum, v_p) else v_nsum end)::numeric / 100, 2);
+      d_m := fin._col_method(f.method); d_c := f.holder_profile_id; d_d := f.business_date;
+      r_m := 'agency_collected'; r_c := null;
+    end if;
+  elsif v_status = 'deposit' then
     v_dep := round(v_s::numeric / 100, 2);
     if v_ly > 0 then
-      d_m := fin._col_method(f.method); d_c := case when f.method = 'agency' then null else f.holder_profile_id end; d_d := f.business_date;
+      d_m := fin._col_method(f.method); d_c := f.holder_profile_id; d_d := f.business_date;
     end if;
   elsif v_status = 'paid' then
     if v_ly = 1 then
-      p_m := fin._col_method(l.method); p_c := case when l.method = 'agency' then null else l.holder_profile_id end; p_d := l.business_date;
+      p_m := fin._col_method(l.method); p_c := l.holder_profile_id; p_d := l.business_date;
     elsif v_ly >= 2 then
-      v_dep := round(greatest(v_s - l.amount_bc_minor, 0)::numeric / 100, 2);
-      d_m := fin._col_method(f.method); d_c := case when f.method = 'agency' then null else f.holder_profile_id end; d_d := f.business_date;
-      p_m := fin._col_method(l.method); p_c := case when l.method = 'agency' then null else l.holder_profile_id end; p_d := l.business_date;
+      -- Sürüm 3: kapora yuvası en çok fiyat (fiyat sonradan düştüyse iki parça toplamı yine payımız)
+      v_dep := round(least(greatest(v_s - fin._price_part(l), 0), v_p)::numeric / 100, 2);
+      d_m := fin._col_method(f.method); d_c := f.holder_profile_id; d_d := f.business_date;
+      p_m := fin._col_method(l.method); p_c := l.holder_profile_id; p_d := l.business_date;
       r_m := p_m; r_c := p_c;
     end if;
   end if;
@@ -916,13 +944,13 @@ begin
       select jsonb_agg(jsonb_build_object('booking_id', t.booking_id, 'holders', t.n))
         from (select m.booking_id, count(distinct m.holder_profile_id) n
                 from fin.movement m
-               where m.kind = any(fin._counted_kinds()) and m.kind <> 'discount' and m.amount_bc_minor >= 0
+               where m.kind = any(fin._counted_kinds()) and fin._is_slot(m)
                  and not exists (select 1 from fin.movement r where r.reverses_id = m.id)
                group by 1 having count(distinct m.holder_profile_id) >= 3) t), '[]'::jsonb),
     'overpay_totals', coalesce((
       select jsonb_agg(jsonb_build_object('class', t.c, 'currency', t.cur, 'count', t.n, 'amount_minor', t.a) order by t.c, t.cur)
-        from (select m.overpay_class c, m.currency cur, count(*) n, sum(m.overpay_minor) a
-                from fin.movement m
+        from (select m.overpay_class c, coalesce(bk.currency, m.currency) cur, count(*) n, sum(m.overpay_minor) a
+                from fin.movement m left join public.bookings bk on bk.id = m.booking_id
                where m.overpay_class is not null and m.kind <> 'reversal'
                  and not exists (select 1 from fin.movement r where r.reverses_id = m.id)
                group by 1, 2) t), '[]'::jsonb),

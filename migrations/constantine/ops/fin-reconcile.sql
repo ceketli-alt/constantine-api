@@ -31,15 +31,15 @@ select 'untracked_row=' || x.row_key from (
 select 'three_plus_row=' || t.booking_id || ' holders=' || t.n
   from (select m.booking_id, count(distinct m.holder_profile_id) n
           from fin.movement m
-         where m.kind = any(fin._counted_kinds()) and m.kind <> 'discount' and m.amount_bc_minor >= 0
+         where m.kind = any(fin._counted_kinds()) and fin._is_slot(m)
            and not exists (select 1 from fin.movement r where r.reverses_id = m.id)
          group by 1 having count(distinct m.holder_profile_id) >= 3 order by 1) t;
--- (4) sınıflandırılmış fazla tahsilat ve indirim toplamları (canlı satırlar)
-select 'overpay ' || m.overpay_class || ' ' || m.currency || ' n=' || count(*) || ' minor=' || sum(m.overpay_minor)
-  from fin.movement m
+-- (4) sınıflandırılmış fazla tahsilat (rezervasyon para biriminde: overpay_minor o birimde) ve indirim toplamları (canlı satırlar)
+select 'overpay ' || m.overpay_class || ' ' || coalesce(bk.currency, m.currency) || ' n=' || count(*) || ' minor=' || sum(m.overpay_minor)
+  from fin.movement m left join public.bookings bk on bk.id = m.booking_id
  where m.overpay_class is not null and m.kind <> 'reversal'
    and not exists (select 1 from fin.movement r where r.reverses_id = m.id)
- group by m.overpay_class, m.currency order by 1;
+ group by m.overpay_class, coalesce(bk.currency, m.currency) order by 1;
 select 'discount ' || m.currency || ' n=' || count(*) || ' minor=' || sum(m.amount_minor)
   from fin.movement m
  where m.kind = 'discount' and not exists (select 1 from fin.movement r where r.reverses_id = m.id)

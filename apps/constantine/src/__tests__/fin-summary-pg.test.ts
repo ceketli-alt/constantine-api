@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type postgres from 'postgres';
 import { openPg } from './docs-pg-helpers.js';
-import { suJson } from './owner-pg-helpers.js';
+import { suJson, commitAs } from './owner-pg-helpers.js';
 import {
   FIN_PG_ENABLED, installFin, uninstallFin, loadFinFx, newBooking, finCall, collect, cols, ledgerCols, movements,
   istDay, driftOf, expectErr, key, type FinFx,
@@ -215,6 +215,107 @@ describe.skipIf(!FIN_PG_ENABLED)('F1 yansıtma kuralı §4.3 (gerçek PG)', () =
     expect(mv.ok).toBe(true);
     const classes = new Set(((mv as any).r.totals.overpay as any[]).map((x) => x.class));
     for (const cls of ['tip', 'extra', 'to_refund', 'price_update']) expect(classes.has(cls), cls).toBe(true);
+  });
+
+  // Sürüm 3 (F1 inceleme bulguları): acente işareti ve sınıflandırılmış fazla tahsilat yuvaları bozmaz.
+  const asSys = (q: string, params: unknown[] = []) => commitAs(sql, null, (tx) => tx.unsafe(q, params) as Promise<any[]>);
+
+  it('S3-1 acente satırından sonra bahşiş: payment_method agency_collected kalır, acente tutarı kapora yuvasına girmez', async () => {
+    const b = await newBooking(sql, { boat: fx.alpha, price: 500, our_share: 400 });
+    expect((await collect(sql, fx.u.crew, b, 100)).ok).toBe(true);
+    expect((await finCall(sql, fx.u.crew, 'mark_agency', { booking_id: b, client_key: key() })).ok).toBe(true);
+    const before = ledgerCols(await cols(sql, b));
+    const t = await collect(sql, fx.u.captain, b, 20, { overpay_class: 'tip' });
+    expect(t.ok, String((t as any).error?.message)).toBe(true);
+    const c = await cols(sql, b);
+    expect(ledgerCols(c)).toEqual(before);
+    expect(ledgerCols(c)).toEqual({ payment_status: 'paid', deposit_amount: 100,
+      deposit_method: 'cash', deposit_collector_id: fx.u.crew, deposit_date: today,
+      payment_method: 'agency_collected', payment_collector_id: null, payment_date: today,
+      remaining_method: 'agency_collected', remaining_collector: null });
+    expect(c.collection_skip_reason).toBe('agency');
+    expect(await driftOf(sql, b)).toBeNull();
+  });
+
+  it('S3-1 önce acente, sonra fiyat artışı ve nakit: acente işareti kalır; kapora yuvası yalnız nakit satır', async () => {
+    const b = await newBooking(sql, { boat: fx.alpha, price: 500, our_share: 500 });
+    expect((await finCall(sql, fx.u.captain, 'mark_agency', { booking_id: b, client_key: key() })).ok).toBe(true);
+    expect((await collect(sql, fx.u.captain, b, 30, { overpay_class: 'tip' })).ok).toBe(true);
+    expect(ledgerCols(await cols(sql, b))).toEqual({ ...nulls, payment_status: 'paid', deposit_amount: 0,
+      payment_method: 'agency_collected', payment_date: today });
+    await asSys(`update bookings set total_price = 600 where id = $1::uuid`, [b]);
+    expect((await collect(sql, fx.u.crew, b, 100)).ok).toBe(true);
+    expect(ledgerCols(await cols(sql, b))).toEqual({ payment_status: 'paid', deposit_amount: 100,
+      deposit_method: 'cash', deposit_collector_id: fx.u.crew, deposit_date: today,
+      payment_method: 'agency_collected', payment_collector_id: null, payment_date: today,
+      remaining_method: 'agency_collected', remaining_collector: null });
+  });
+
+  it('S3-2 fazla tahsilat fiyata sayılmaz: 600 (100 bahşiş) + 50 bahşiş → tek yuva, deposit_amount 0, S = P', async () => {
+    const b = await newBooking(sql, { boat: fx.alpha, price: 500, our_share: 500 });
+    expect((await collect(sql, fx.u.captain, b, 600, { overpay_class: 'tip' })).ok).toBe(true);
+    const t = await collect(sql, fx.u.partner, b, 50, { overpay_class: 'tip' });
+    expect(t.ok, String((t as any).error?.message)).toBe(true);
+    expect((t as any).r.movement).toMatchObject({ overpay_class: 'tip', overpay_minor: 5000 });
+    expect(ledgerCols(await cols(sql, b))).toEqual({ ...nulls, payment_status: 'paid', deposit_amount: 0,
+      payment_method: 'cash', payment_collector_id: fx.u.captain, payment_date: today });
+    const l = await finCall(sql, fx.u.sa, 'ledger', b);
+    expect((l as any).r.summary).toMatchObject({ S: 50000, P: 50000, remaining: 0, slot_count: 1 });
+  });
+
+  it('S3-2 iki kişi ödedikten sonra bahşiş: kalan yuvası ikinci kişide kalır (bahşiş yuvaya seçilmez)', async () => {
+    const b = await newBooking(sql, { boat: fx.alpha, price: 500, our_share: 500 });
+    expect((await collect(sql, fx.u.crew, b, 100)).ok).toBe(true);
+    expect((await collect(sql, fx.u.partner, b, 400)).ok).toBe(true);
+    const before = ledgerCols(await cols(sql, b));
+    expect((await collect(sql, fx.u.captain, b, 20, { overpay_class: 'tip' })).ok).toBe(true);
+    const c = ledgerCols(await cols(sql, b));
+    expect(c).toEqual(before);
+    expect(c).toMatchObject({ payment_status: 'paid', deposit_amount: 100, deposit_collector_id: fx.u.crew,
+      payment_collector_id: fx.u.partner, remaining_collector: fx.u.partner });
+  });
+
+  it('S3-2 fiyat artışında eski bahşiş fiyata sayılmaz: 500 + 20 bahşiş, fiyat 600 → kalan 100', async () => {
+    const b = await newBooking(sql, { boat: fx.alpha, price: 500, our_share: 500 });
+    expect((await collect(sql, fx.u.captain, b, 500)).ok).toBe(true);
+    expect((await collect(sql, fx.u.captain, b, 20, { overpay_class: 'tip' })).ok).toBe(true);
+    await asSys(`update bookings set total_price = 600 where id = $1::uuid`, [b]);
+    const c = await cols(sql, b);
+    expect(c).toMatchObject({ payment_status: 'deposit', deposit_amount: 500 });
+    const l = await finCall(sql, fx.u.sa, 'ledger', b);
+    expect((l as any).r.summary).toMatchObject({ S: 50000, remaining: 10000 });
+    // 100 artık fiyatın üstünde değil: sınıf istenmez
+    const o = await collect(sql, fx.u.crew, b, 100);
+    expect(o.ok, String((o as any).error?.message)).toBe(true);
+    expect((o as any).r.movement).toMatchObject({ overpay_class: null, overpay_minor: 0 });
+  });
+
+  it('S3-2 fiyat düşünce deposit_amount fiyatı aşmaz (300 + 200 ödendi, fiyat 250)', async () => {
+    const b = await newBooking(sql, { boat: fx.alpha, price: 500, our_share: 500 });
+    expect((await collect(sql, fx.u.crew, b, 300)).ok).toBe(true);
+    expect((await collect(sql, fx.u.captain, b, 200)).ok).toBe(true);
+    await asSys(`update bookings set total_price = 250 where id = $1::uuid`, [b]);
+    const c = await cols(sql, b);
+    expect(c.payment_status).toBe('paid');
+    expect(c.deposit_amount).toBeLessThanOrEqual(250);
+    expect(c.deposit_amount).toBe(250);
+  });
+
+  it('S3-3 reconcile overpay_totals rezervasyon para biriminde: TL ile ödenen EUR bahşişi EUR kovasında', async () => {
+    const b = await newBooking(sql, { boat: fx.alpha, price: 100, currency: 'EUR', rate: 35 });
+    const o = await collect(sql, fx.u.captain, b, '3850', { currency: 'TRY', overpay_class: 'tip' });
+    expect(o.ok, String((o as any).error?.message)).toBe(true);
+    expect((o as any).r.movement).toMatchObject({ currency: 'TRY', overpay_minor: 1000 });
+    const rec = await finCall(sql, fx.u.sa, 'reconcile', null);
+    expect(rec.ok).toBe(true);
+    const want = suJson<any[]>(`select coalesce(jsonb_agg(jsonb_build_object('class', t.c, 'currency', t.cur, 'count', t.n, 'amount_minor', t.a)
+        order by t.c, t.cur), '[]'::jsonb)
+      from (select m.overpay_class c, bk.currency cur, count(*) n, sum(m.overpay_minor) a
+              from fin.movement m join public.bookings bk on bk.id = m.booking_id
+             where m.overpay_class is not null and m.kind <> 'reversal'
+               and not exists (select 1 from fin.movement r where r.reverses_id = m.id) group by 1, 2) t`);
+    expect((rec as any).r.overpay_totals).toEqual(want);
+    expect(want.some((x) => x.class === 'tip' && x.currency === 'EUR' && x.amount_minor >= 1000)).toBe(true);
   });
 
   it('expected_summary tek hesap: apply sonrası drift yok; satırlar ledger çıktısında sıralı', async () => {

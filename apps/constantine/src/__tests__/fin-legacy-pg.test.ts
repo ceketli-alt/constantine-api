@@ -29,7 +29,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F1 tembel taşıma §4.4 (gerçek PG)', () => 
     expect(await cols(sql, b)).toMatchObject({ payment_status: 'deposit', deposit_amount: 250, deposit_collector_id: fx.u.captain, deposit_method: 'transfer' });
   });
 
-  it('eski paid kaporasız → legacy_paid = P; yeni tahsilat fazla sınıflandırma ister; durum paid kalır, eski kişi kapora yuvasında', async () => {
+  it('eski paid kaporasız → legacy_paid = P; yeni tahsilat fazla sınıflandırma ister; durum paid kalır; bahşiş yuvaları değiştirmez (Sürüm 3)', async () => {
     const b = await newBooking(sql, { boat: fx.alpha, price: 500, payment_status: 'paid', payment_method: 'cash',
       payment_collector_id: fx.u.captain, payment_date: '2026-11-25' });
     expectErr(await collect(sql, fx.u.partner, b, 50), 'P0001', 'overpay_class_required', expect);
@@ -38,8 +38,18 @@ describe.skipIf(!FIN_PG_ENABLED)('F1 tembel taşıma §4.4 (gerçek PG)', () => 
     const o = await collect(sql, fx.u.partner, b, 50, { overpay_class: 'tip' });
     expect(o.ok).toBe(true);
     expect(await kinds(b)).toEqual([['legacy_paid', 50000, 'cash', fx.u.captain, true], ['collection', 5000, 'cash', fx.u.partner, false]]);
+    // Sürüm 3: yalnız bahşişten oluşan satır fiyata sayılmaz ve yuvaya seçilmez; eski kişi ödeme yuvasında kalır.
+    expect(await cols(sql, b)).toMatchObject({ payment_status: 'paid', deposit_amount: 0, deposit_collector_id: null,
+      payment_collector_id: fx.u.captain, remaining_collector: null, total_price: 500 });
+  });
+
+  it('eski paid kaporasız + fiyat güncellemesi: kalan yuvası yeni satıra geçer, eski kişi kapora yuvasında', async () => {
+    const b = await newBooking(sql, { boat: fx.alpha, price: 500, payment_status: 'paid', payment_method: 'cash',
+      payment_collector_id: fx.u.captain, payment_date: '2026-11-25' });
+    const o = await collect(sql, fx.u.partner, b, 50, { overpay_class: 'price_update' });
+    expect(o.ok, String((o as any).error?.message)).toBe(true);
     expect(await cols(sql, b)).toMatchObject({ payment_status: 'paid', deposit_amount: 500, deposit_collector_id: fx.u.captain,
-      payment_collector_id: fx.u.partner, remaining_collector: fx.u.partner, total_price: 500 });
+      payment_collector_id: fx.u.partner, remaining_collector: fx.u.partner, total_price: 550 });
   });
 
   it('eski paid kaporalı → legacy_deposit + legacy_paid (max(0, P − kapora), kalan tahsil eden/yöntem önce)', async () => {
