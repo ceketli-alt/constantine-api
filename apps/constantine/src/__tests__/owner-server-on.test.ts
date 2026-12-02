@@ -3,7 +3,7 @@
  *   - owner rotaları /functions/v1/:fn yakalayıcılarından ÖNCE (app.routes sırası); FN_RULES owner → admin
  *   - sahip değil → 403 owner_only + ret kaydı; crm_owner boş → 403 owner_not_configured; /me biçimi
  *   - admin-set-password: pasif çağıran, SA/partner/muhasebeci/sahip hedefi, kaptan hedefi (istek bağlamlı yazma + köken)
- *   - admin-unlock-login: pasif çağıran 403, sahip hedefi sahip dışı SA'ya açık
+ *   - admin-unlock-login: pasif çağıran 403; Sürüm 3 (OWN-R7): sahip / yetkili kişi hedefi yalnız sahibe
  *   - sır okuma kapısı; X-Client-Batch; REST 42501 crm_guard_owner_* ret kaydı; undo hata eşlemesi; RLS_FN_CHECKS=enforce'ta
  *     %6Fwner yolu admin kuralına düşer.
  */
@@ -17,7 +17,7 @@ const H = vi.hoisted(() => {
     globalSql: [] as Rec[],
     wrc: [] as Array<{ ctx: any; trace: Rec[] }>,
     denied: [] as unknown[][],
-    users: {} as Record<string, { role: string; active: boolean; email?: string }>,
+    users: {} as Record<string, { role: string; active: boolean; email?: string; boatPriv?: boolean }>,
     owner: null as string | null,
     applyResult: { ok: true, batch_id: 7, applied: [{ change_id: 1, new_change_ids: [2] }], skipped_rows: [], side_effects: {} } as Rec,
     applyThrow: null as null | Rec,
@@ -36,8 +36,11 @@ const H = vi.hoisted(() => {
         return Promise.resolve([{ is_owner: isOwner(ctx.userId), owner_id: state.owner, caller_sa: u ? u.role === 'super_admin' && u.active : null }]);
       }
       if (/AS caller_active/.test(text)) {
+        // Sürüm 3: ownerTargetGate (audit.is_privileged_person + uuid eşitliği); values = [çağıran, hedef, hedef]
         const c = state.users[String(values[0])], t = state.users[String(values[1])];
-        return Promise.resolve([{ caller_active: c?.active ?? null, target_role: t?.role ?? null, owner_id: state.owner, is_owner: isOwner(ctx.userId) }]);
+        const priv = !!t && (['super_admin', 'partner', 'accountant'].includes(t.role) || t.boatPriv === true);
+        return Promise.resolve([{ caller_active: c?.active ?? null, target_privileged: priv, configured: !!state.owner,
+          target_is_owner: state.owner ? state.owner === String(values[2]).toLowerCase() : null, is_owner: isOwner(ctx.userId) }]);
       }
       if (/audit\.list_changes/.test(text)) return Promise.resolve([{ r: { items: [{ id: 1 }], next_cursor: null, filter: JSON.parse(String(values[0])) } }]);
       if (/audit\.undo_preview/.test(text)) return Promise.resolve([{ r: { ok: true, plan: [], preview_token: 'a'.repeat(64) } }]);
@@ -303,10 +306,41 @@ describe('admin-set-password / admin-unlock-login (§4.2 madde 7–8)', () => {
     expect((await req('POST', '/functions/v1/admin-set-password', U.sa2, 'super_admin', body(U.partner))).status).toBe(200);
   });
 
-  it('kilit açma: sahip dışı aktif SA sahibin kilidini açabilir; pasif SA açamaz', async () => {
-    expect((await req('POST', '/functions/v1/admin-unlock-login', U.sa2, 'super_admin', { user_id: U.owner })).status).toBe(200);
-    const r = await req('POST', '/functions/v1/admin-unlock-login', U.pasifSA, 'super_admin', { user_id: U.crew });
+  it('Sürüm 3 OWN-R7 kilit açma: sahip / SA / ortak / muhasebeci / tekne ortağı hedefi sahip dışı SA\'ya 403 owner_only; kaptan ve tayfa açık; pasif SA açamaz', async () => {
+    H.state.users[U.crew] = { role: 'crew', active: true, boatPriv: true };
+    for (const t of [U.owner, U.sa2, U.partner, U.accountant, U.crew]) {
+      const r = await req('POST', '/functions/v1/admin-unlock-login', U.sa2, 'super_admin', { user_id: t });
+      expect(r.status, t).toBe(403);
+      expect(await r.json() as any).toEqual({ error: 'forbidden', code: 'owner_only', detail: 'Bu hesabın giriş kilidini yalnız sahip açabilir.' });
+    }
+    expect(H.state.denied.at(-1)).toEqual([U.sa2, 'super_admin', 'fn', 'fn:admin-unlock-login', 'owner_only', 1]);
+    expect((await req('POST', '/functions/v1/admin-unlock-login', U.sa2, 'super_admin', { user_id: U.captain })).status).toBe(200);
+    for (const t of [U.owner, U.sa2, U.partner]) {
+      expect((await req('POST', '/functions/v1/admin-unlock-login', U.owner, 'super_admin', { user_id: t })).status, `sahip → ${t}`).toBe(200);
+    }
+    const r = await req('POST', '/functions/v1/admin-unlock-login', U.pasifSA, 'super_admin', { user_id: U.captain });
     expect(r.status).toBe(403);
+    H.state.owner = null; // sahip satırı yok: bugünkü davranış (yalnız aktiflik)
+    expect((await req('POST', '/functions/v1/admin-unlock-login', U.sa2, 'super_admin', { user_id: U.sa2 })).status).toBe(200);
+  });
+
+  it('Sürüm 3 OWN-R1/R2: tekne ortağı (profil rolü tayfa) hedefi korunur; büyük harf / süslü / tiresiz id 400 ya da kanonik id ile kapıdan geçer', async () => {
+    H.state.users[U.crew] = { role: 'crew', active: true, boatPriv: true };
+    const r = await req('POST', '/functions/v1/admin-set-password', U.sa2, 'super_admin', body(U.crew));
+    expect(r.status).toBe(403);
+    for (const bad of [`{${U.owner}}`, U.owner.replace(/-/g, ''), `${U.owner} `, 'x']) {
+      const b = await req('POST', '/functions/v1/admin-set-password', U.sa2, 'super_admin', body(bad));
+      expect(b.status, bad).toBe(400);
+      expect(((await b.json()) as any).error).toBe('invalid_request');
+      const u = await req('POST', '/functions/v1/admin-unlock-login', U.sa2, 'super_admin', { user_id: bad });
+      expect(u.status, `unlock ${bad}`).toBe(400);
+    }
+    const up = await req('POST', '/functions/v1/admin-set-password', U.sa2, 'super_admin', body(U.owner.toUpperCase()));
+    expect(up.status).toBe(403);
+    expect(((await up.json()) as any).code).toBe('owner_only');
+    // kapıya giden hedef id küçük harf (DB'den okunan kanonik id)
+    const gate = H.state.wrc.flatMap((w) => w.trace).filter((x) => /AS caller_active/.test(String(x.text))).at(-1)!;
+    expect((gate.values as unknown[])[1]).toBe(U.owner);
   });
 });
 

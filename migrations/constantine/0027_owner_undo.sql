@@ -41,6 +41,16 @@ begin
   end if;
 end $$;
 
+-- Arşiv satırını bu D değişikliğinin kendi geri alması mı açtı? (geri alma I'sı aynı satırda, undo_of = D,
+-- tx_time = restored_at: undo_apply arşivi now() ile işaretler, log_change tx_time = now()). F5.
+create or replace function audit._restored_by_own_undo(p_id bigint, p_schema text, p_table text, p_key text, p_at timestamptz)
+returns boolean
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select exists (select 1 from audit.change u
+                  where u.undo_of = p_id and u.op = 'I' and u.table_schema = p_schema and u.table_name = p_table
+                    and u.row_key = p_key and u.tx_time = p_at)
+$$;
+
 -- 'undone' | 'restored_elsewhere' | 'active' (§6.1). X geri alınmış: undo_of = X olan ve kendisi geri alınmamış bir değişiklik var.
 create or replace function audit._status_raw(p_id bigint, p_depth int default 0) returns text
 language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
@@ -53,10 +63,12 @@ begin
   if p_depth = 0 then
     select ch.op, ch.table_schema, ch.table_name, ch.row_key, ch.tx_time, t.archive_table into c
       from audit.change ch left join audit.tracked_table t using (table_schema, table_name) where ch.id = p_id;
+    -- F5: arşivi bu değişikliğin KENDİ geri alması açtıysa (geri al → yeniden yap zinciri) "başka yoldan" sayılmaz.
     if c.op = 'D' and c.archive_table and exists (
          select 1 from public.deleted_records dr
           where dr.table_name = c.table_name and dr.record_id::text = c.row_key
-            and dr.deleted_at = c.tx_time and dr.restored_at is not null) then
+            and dr.deleted_at = c.tx_time and dr.restored_at is not null
+            and not audit._restored_by_own_undo(p_id, c.table_schema, c.table_name, c.row_key, dr.restored_at)) then
       return 'restored_elsewhere';
     end if;
   end if;
@@ -80,7 +92,7 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
     'changed_cols', to_jsonb(c.changed_cols), 'redacted_cols', to_jsonb(c.redacted_cols), 'truncated_cols', to_jsonb(c.truncated_cols),
     'undo_of', c.undo_of, 'undo_batch_id', c.undo_batch_id, 'config_missing', c.config_missing,
     'status', audit._status_raw(c.id),
-    'tx_size', (select count(*) from audit.change x where x.txid = c.txid)))
+    'tx_size', (select count(*) from audit.change x where x.txid = c.txid and x.tx_time = c.tx_time)))
   || case when p_full then jsonb_build_object('pk', c.pk, 'old_values', c.old_values, 'new_values', c.new_values) else '{}'::jsonb end
 $$;
 
@@ -88,13 +100,18 @@ create or replace function audit.list_changes(p jsonb) returns jsonb
 language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
 declare
   v_limit int := least(greatest(coalesce((p->>'limit')::int, 50), 1), 200);
+  -- F13: durum süzgeci türetilmiş (satır başına özyineleme); tarama 2 000 adayla sınırlı. Sayfa eksik dolsa da
+  -- taranacak aday kaldıysa next_cursor döner (istemci "daha fazla" ile sürdürür).
+  v_scan int := case when p->>'status' is null then least(greatest(coalesce((p->>'limit')::int, 50), 1), 200) else 2000 end;
   v_items jsonb;
   v_n int;
   v_last bigint;
+  v_scanned int;
+  v_scan_last bigint;
 begin
   perform audit._require_owner();
-  with page as (
-    select c.* from audit.change c
+  with cand as (
+    select c.id from audit.change c
      where (p->>'cursor' is null or c.id < (p->>'cursor')::bigint)
        and (p->>'table' is null or c.table_name = p->>'table')
        and (p->>'actor' is null or c.actor_id = (p->>'actor')::uuid or c.origin_actor = (p->>'actor')::uuid)
@@ -106,12 +123,18 @@ begin
        and (p->>'client_batch' is null or c.client_batch = (p->>'client_batch')::uuid)
        and (p->>'kind' is null or c.actor_kind = p->>'kind')
        and (p->>'origin' is null or starts_with(coalesce(c.origin, ''), p->>'origin'))
-       and (p->>'status' is null or audit._status_raw(c.id) = p->>'status')
      order by c.id desc
+     limit v_scan),
+  page as (
+    select cand.id from cand
+     where p->>'status' is null or audit._status_raw(cand.id) = p->>'status'
+     order by cand.id desc
      limit v_limit)
-  select coalesce(jsonb_agg(audit._item(c, false) order by c.id desc), '[]'), count(*), min(c.id)
-    into v_items, v_n, v_last from audit.change c where c.id in (select page.id from page);
-  return jsonb_build_object('items', v_items, 'next_cursor', case when v_n = v_limit then v_last end);
+  select coalesce(jsonb_agg(audit._item(c, false) order by c.id desc), '[]'), count(*), min(c.id),
+         (select count(*) from cand), (select min(cand.id) from cand)
+    into v_items, v_n, v_last, v_scanned, v_scan_last from audit.change c where c.id in (select page.id from page);
+  return jsonb_build_object('items', v_items, 'next_cursor',
+    case when v_n = v_limit then v_last when v_scanned = v_scan then v_scan_last end);
 end $$;
 
 create or replace function audit._later_changes(p_schema text, p_table text, p_row_key text, p_after bigint) returns jsonb
@@ -251,6 +274,11 @@ begin
     select array_agg(id order by id) into v_base from audit.change where client_batch = (p_target->>'client_batch')::uuid;
   end if;
   if v_base is null then return jsonb_build_object('ok', false, 'code', 'change_not_found'); end if;
+  -- F12: xid8 yalnız aynı küme içinde tekil; mantıksal geri yüklemeden sonra aynı txid iki işlemde görülebilir.
+  if v_kind in ('tx', 'txs') and exists (
+       select 1 from audit.change x where x.id = any(v_base) group by x.txid having count(distinct x.tx_time) > 1) then
+    return jsonb_build_object('ok', false, 'code', 'ambiguous_tx');
+  end if;
   if cardinality(v_base) > 25000 then return jsonb_build_object('ok', false, 'code', 'too_large'); end if;
   v_ids := v_base;
   select array_agg(distinct txid) into v_txids from audit.change where id = any(v_ids);
@@ -268,7 +296,7 @@ begin
       join pg_namespace cn on cn.oid = cc.relnamespace
       join pg_attribute ca on ca.attrelid = k.conrelid and ca.attnum = k.conkey[1]
       join pg_attribute pa on pa.attrelid = k.confrelid and pa.attnum = k.confkey[1]
-      join audit.change ch on ch.txid = p.txid and ch.op = 'D' and ch.table_schema = cn.nspname and ch.table_name = cc.relname
+      join audit.change ch on ch.txid = p.txid and ch.tx_time = p.tx_time and ch.op = 'D' and ch.table_schema = cn.nspname and ch.table_name = cc.relname
                           and (ch.old_values ->> ca.attname) = (p.old_values ->> pa.attname)
      where p.id = any(v_ids) and p.op = 'D' and not (ch.id = any(v_ids));
     exit when v_added is null;
@@ -277,7 +305,7 @@ begin
   end loop;
   select array_agg(distinct s.id) into v_added
     from audit.change b
-    join audit.change s on s.txid = b.txid and s.table_schema = 'public' and s.table_name = 'extras' and s.op = 'U'
+    join audit.change s on s.txid = b.txid and s.tx_time = b.tx_time and s.table_schema = 'public' and s.table_name = 'extras' and s.op = 'U'
                         and 'stock_qty' = any(s.changed_cols)
                         and s.row_key = coalesce(b.new_values ->> 'extra_id', b.old_values ->> 'extra_id')
    where b.id = any(v_ids) and b.table_schema = 'public' and b.table_name = 'booking_extras' and b.op in ('I', 'D')
@@ -342,6 +370,15 @@ begin
   if c->>'op' = 'U' and v_changed && v_trunc then return 'value_truncated'; end if;
   if c->>'op' = 'D' and cardinality(v_trunc) > 0 and (c->'cfg'->>'archive_table')::boolean is not true then
     return 'value_truncated';
+  end if;
+  -- F11: silmeden sonra varsayılansız NOT NULL sütun eklendiyse eski satır geri konamaz.
+  if c->>'op' = 'D' and exists (
+       select 1 from pg_attribute a
+        where a.attrelid = v_rel and a.attnum > 0 and not a.attisdropped and a.attnotnull and not a.atthasdef
+          and a.attidentity = '' and a.attgenerated = ''
+          and not (coalesce(nullif(c->'old_values', 'null'::jsonb), '{}') ? a.attname::text)
+          and not (a.attname::text = any(v_red))) then
+    return 'schema_changed';
   end if;
   -- Gizli değer gerektiren
   if c->>'op' = 'U' and cardinality(v_changed) = 0 then return 'secret_required'; end if;
@@ -429,6 +466,7 @@ declare
   v_cur jsonb; v_row jsonb; v_set jsonb; v_delta jsonb; v_conf jsonb; v_casc jsonb; v_skcols jsonb; v_tokstate jsonb;
   v_x jsonb; v_action text; v_arch bigint; v_ar record; v_col text; v_d numeric; v_noise text[]; v_ign text[];
   v_group boolean;
+  v_found boolean;
   r record; i int; v_iter int;
   v_cfg jsonb;
   v_tops jsonb;
@@ -508,8 +546,10 @@ begin
           'fixup', case v_table when 'boat_google_credentials' then 'google_calendar_disconnected'
                                 when 'agency_tokens' then 'regenerate_agency_link' else null end);
         if v_table = 'boat_google_credentials' and v_op = 'D' then
-          v_items := v_items || jsonb_build_object('change_id', (c->>'id')::bigint, 'table', 'boats', 'row_key', v_key,
+          -- F1: plan satırı biçimi diğerleriyle aynı (conflicts / cascades / skipped_cols her zaman dizi).
+          v_items := v_items || jsonb_build_object('change_id', (c->>'id')::bigint, 'table', 'boats', 'schema', 'public', 'row_key', v_key,
             'action', 'fixup', 'set', jsonb_build_object('google_calendar_connected', jsonb_build_object('to', false)),
+            'conflicts', '[]'::jsonb, 'cascades', '[]'::jsonb, 'skipped_cols', '[]'::jsonb, 'expansion', true,
             '_x', jsonb_build_object('schema', 'public', 'table', 'boats', 'pkcol', 'id',
                                      'values', jsonb_build_object('google_calendar_connected', false)));
         end if;
@@ -570,11 +610,22 @@ begin
           from public.deleted_records dr
          where dr.table_name = v_table and dr.record_id::text = v_key and dr.deleted_at = (c->>'tx_time')::timestamptz
          order by dr.id desc limit 1;
-        if found then
-          if v_ar.restored_at is not null then
+        v_found := found;
+        if v_found and v_ar.restored_at is not null then
+          if not audit._restored_by_own_undo((c->>'id')::bigint, v_schema, v_table, v_key, v_ar.restored_at) then
             v_block := v_block || jsonb_build_object('code', 'restored_elsewhere', 'change_id', (c->>'id')::bigint, 'table', v_table, 'row_key', v_key);
             continue;
           end if;
+          -- F5: arşivi bu değişikliğin kendi geri alması açmıştı; satır sonra yeniden silindiyse (yeniden yapma)
+          -- o silmenin açık arşivi işaretlenir (restore_deleted_record ikinci kez getiremesin).
+          select dr.id, dr.row_data, dr.restored_at into v_ar
+            from public.deleted_records dr
+           where dr.table_name = v_table and dr.record_id::text = v_key and dr.restored_at is null
+             and dr.deleted_at > (c->>'tx_time')::timestamptz
+           order by dr.id desc limit 1;
+          v_found := found;
+        end if;
+        if v_found then
           v_arch := v_ar.id;
           for v_col in select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]')) loop
             v_row := v_row || jsonb_build_object(v_col, v_ar.row_data->v_col);
@@ -781,7 +832,8 @@ begin
 
   for it in select x from jsonb_array_elements(v_plan->'plan') x loop
     v_x := it->'_x';
-    perform set_config('audit.undo_of', (it->>'change_id'), true);
+    -- F7: düzeltme satırı (fixup) sır satırının geri alınması DEĞİL; undo_of boş (sır değişikliği "active" kalır).
+    perform set_config('audit.undo_of', case when it->>'action' = 'fixup' then '' else it->>'change_id' end, true);
     v_before := audit._max_change_id();
     select format_type(a.atttypid, a.atttypmod) into v_type from pg_attribute a
      where a.attrelid = (quote_ident(v_x->>'schema') || '.' || quote_ident(v_x->>'table'))::regclass and a.attname = v_x->>'pkcol';
@@ -815,7 +867,7 @@ begin
     v_applied := v_applied || jsonb_build_object('change_id', (it->>'change_id')::bigint,
                                                  'new_change_ids', to_jsonb(audit._change_ids_after(v_before)));
     if not ((it->>'table') = any(v_tables)) then v_tables := v_tables || (it->>'table'); end if;
-    v_ids := v_ids || (it->>'change_id')::bigint;
+    if it->>'action' <> 'fixup' then v_ids := v_ids || (it->>'change_id')::bigint; end if;
   end loop;
 
   -- döngülü FK yamaları (ebeveyn geri geldikten sonra)
@@ -840,7 +892,7 @@ begin
   perform set_config('cy.undoing', '', true);
   perform set_config('cy.restoring', '', true);
 
-  return jsonb_build_object('ok', true, 'batch_id', v_batch, 'applied', v_applied,
+  return jsonb_build_object('ok', true, 'batch_id', v_batch, 'applied', v_applied, 'tables', to_jsonb(v_tables),
                             'skipped_rows', v_plan->'skipped_rows', 'side_effects', v_plan->'side_effects');
 end $$;
 
@@ -882,7 +934,7 @@ do $$
 declare f text;
 begin
   foreach f in array array[
-    'audit._require_owner()', 'audit._status_raw(bigint,integer)', 'audit._status(bigint)', 'audit._item(audit.change,boolean)',
+    'audit._require_owner()', 'audit._restored_by_own_undo(bigint,text,text,text,timestamptz)', 'audit._status_raw(bigint,integer)', 'audit._status(bigint)', 'audit._item(audit.change,boolean)',
     'audit.list_changes(jsonb)', 'audit._later_changes(text,text,text,bigint)', 'audit._change_json(bigint)',
     'audit.get_tx(bigint)', 'audit.list_denied(jsonb)', 'audit.list_alerts(jsonb)', 'audit.tables()',
     'audit.get_batch(bigint)', 'audit.log_calendar(bigint,jsonb)', 'audit._changes_for_undo(jsonb)',

@@ -312,8 +312,12 @@ describe.skipIf(!OWNER_PG_ENABLED)('DOGRULA v1: OWNER_LAYER=on + shadow, HTTP u�
       expect(r, String(t)).toMatchObject({ status: 403, body: { code: 'owner_only' } });
     }
     expect((await req('POST', '/functions/v1/admin-set-password', u.sa2!, 'super_admin', { user_id: u.captain, new_password: 'yeni-sifre-12345' })).status).toBe(200);
-    // kilit açma: sahip dışı SA sahibin kilidini açabilir (madde 8)
-    expect((await req('POST', '/functions/v1/admin-unlock-login', u.sa2!, 'super_admin', { user_id: u.sa })).status).toBe(200);
+    // kilit açma (Sürüm 3, OWN-R7): sahip / SA / ortak hedefi sahip dışı SA'ya 403; kaptan açık; sahip her hedefi açar
+    for (const t of [u.sa, u.sa3, u.partner]) {
+      expect(await req('POST', '/functions/v1/admin-unlock-login', u.sa2!, 'super_admin', { user_id: t }), `unlock ${t}`).toMatchObject({ status: 403, body: { code: 'owner_only' } });
+    }
+    expect((await req('POST', '/functions/v1/admin-unlock-login', u.sa2!, 'super_admin', { user_id: u.captain })).status).toBe(200);
+    expect((await req('POST', '/functions/v1/admin-unlock-login', u.sa!, 'super_admin', { user_id: u.sa3 })).status).toBe(200);
     // /owner/* sahip dışına kapalı (oku + geri al)
     for (const [m, p, b] of [['GET', 'changes'], ['GET', 'tables'], ['GET', 'denied'], ['POST', 'undo/preview', { change_id: 1 }],
       ['POST', 'undo', { change_id: 1, preview_token: '0'.repeat(64), force: true }]] as Array<[string, string, unknown?]>) {
@@ -343,19 +347,27 @@ describe.skipIf(!OWNER_PG_ENABLED)('DOGRULA v1: OWNER_LAYER=on + shadow, HTTP u�
     expect(suJson<number>(`select count(*) from audit.change where (coalesce(old_values::text,'') || coalesce(new_values::text,'')) like '%argon2%'`)).toBe(0);
   });
 
-  it('V-8 admin-set-password: hedef id BÜYÜK harfle → API kapısı rolü bulamıyor; DB tetikleyicisi yine reddediyor (şifre değişmez)', async () => {
+  it('V-8 admin-set-password: hedef id BÜYÜK harfle → (Sürüm 3) kanonik id ile kapıda 403 owner_only; şifre değişmez', async () => {
     const before = (await db`select password_hash from auth.users where id = ${u.sa3}::uuid`)[0].password_hash;
-    for (const t of [u.sa3!, u.partner!]) {
+    for (const t of [u.sa3!, u.partner!, u.sa!]) {
       const r = await req('POST', '/functions/v1/admin-set-password', u.sa2!, 'super_admin', { user_id: t.toUpperCase(), new_password: 'yeni-sifre-12345' });
-      // Gözlenen (DOGRULA-RAPOR-v1 B-2): 500 internal_error + DB mesajı; ret kaydı yok.
-      expect(r.status).not.toBe(200);
+      expect(r.status, t).toBe(403);
     }
     expect((await db`select password_hash from auth.users where id = ${u.sa3}::uuid`)[0].password_hash).toBe(before);
   });
 
-  it.fails('B-2: büyük harfli hedef id için de 403 owner_only beklenir (şartname §4.4)', async () => {
+  it('B-2 / OWN-R2: büyük harf 403 owner_only + ret kaydı; süslü / tiresiz biçim 400 (sahip hedefi dahil)', async () => {
+    (await import('../owner/denied.js'))._resetDenied(); // süreç içi 60 sn tekilleştirmesi: önceki testlerin aynı (aktör|hedef) retleri sayılmasın
+    const n0 = suJson<number>(`select count(*) from audit.denied_attempt where actor_id = '${u.sa2}' and target = 'fn:admin-set-password'`);
     const r = await req('POST', '/functions/v1/admin-set-password', u.sa2!, 'super_admin', { user_id: u.partner!.toUpperCase(), new_password: 'yeni-sifre-12345' });
     expect(r).toMatchObject({ status: 403, body: { code: 'owner_only' } });
+    expect(suJson<number>(`select count(*) from audit.denied_attempt where actor_id = '${u.sa2}' and target = 'fn:admin-set-password'`)).toBe(n0 + 1);
+    const ownerHash = (await db`select password_hash from auth.users where id = ${u.sa}::uuid`)[0].password_hash;
+    for (const bad of [`{${u.sa}}`, u.sa!.replace(/-/g, ''), `{${u.sa!.toUpperCase()}}`]) {
+      const x = await req('POST', '/functions/v1/admin-set-password', u.sa2!, 'super_admin', { user_id: bad, new_password: 'yeni-sifre-12345' });
+      expect(x.status, bad).toBe(400);
+    }
+    expect((await db`select password_hash from auth.users where id = ${u.sa}::uuid`)[0].password_hash).toBe(ownerHash);
   });
 
   it('V-7 sahip olumlu yolu HTTP: tayfayı ortak yapar ve geri alır (geçmişten)', async () => {

@@ -5,19 +5,27 @@
 -- NE YAPAR (bütün tetikleyiciler claim tabanlı; DB rolünden bağımsız → RLS_MODE off/shadow/enforce hepsinde aynı)
 --   Ortak giriş: crm_owner boş → hiçbir şey (K2a); claim yok → sistem (cron, işçi, psql bakımı) geçer;
 --   claim var → app_is_owner() ise sahip, değilse (geçersiz claim dahil) sahip değil.
+--   0  audit.is_privileged_person(uuid) (Sürüm 3, OWN-R1): "yetkili kişi" tek tanım = profil rolü super_admin/partner/
+--      accountant YA DA boat_assignments'ta partner/accountant satırı. crm_audit'e boat_assignments SELECT'i verilir.
+--      Madde 17 (active/email), auth.users kapısı ve API şifre kapısı bunu kullanır.
 --   1  crm_owner_guard_profiles (profiles, BEFORE I/U/D): yetkili rol (super_admin/partner/accountant) vermek/almak,
 --      bu rollerle profil açmak, SA profiline dokunmak (yönetici kendi satırında yalnız full_name /
 --      daily_digest_enabled), sahibin profiline sahip dışında dokunmak, profil silmek, hesaplaşma alanları
 --      (settlement_share_pct / settlement_view_access), partner/muhasebecinin active/email'i, profil id'si → yalnız sahip.
 --      Sahip de kendini pasif / rolsüz / silinmiş yapamaz (crm_guard_owner_self_lock).
 --   2  crm_owner_guard_boat_assignments: partner/muhasebeci tekne rolü ve sahibin atamaları yalnız sahip.
---   3  crm_owner_guard_auth_users (auth.users, BEFORE U/D): hedef sahip ya da SA/partner/muhasebeci ise şifre,
+--   3  crm_owner_guard_auth_users (auth.users, BEFORE U/D): hedef sahip ya da yetkili kişi ise şifre,
 --      e-posta, ban, silme yalnız sahip; sahip kendi auth satırını silemez / banlayamaz.
+--      Sürüm 3 (F3): claim'siz (sistem) yazmada hedef sahip ya da SA ise şifre değişikliği yalnız session_user =
+--      postgres (psql bakımı); OWNER_LAYER kapalıyken admin-set-password'ün claim'siz yazması sahibi açmaz.
 --   4  crm_owner_guard_settings: app_config, system_email_credentials, activity_weights, badge_definitions yazması yalnız sahip.
 --   5  crm_owner_guard_purge: boats DELETE yalnız sahip (basamaklı silme sır tablosuna gidiyor).
---   6  crm_owner_guard_events: activity_events INSERT'te 'owner_undo' yalnız geri alma içinde sahip; 'admin_%' yalnız sistem.
+--   6  crm_owner_guard_events (activity_events BEFORE I/U/D; Sürüm 3 OWN-R3/R4): 'owner_undo' ve 'admin_%' olayını
+--      yazmak (INSERT) ya da böyle bir satırı değiştirmek / bu türe çevirmek (UPDATE) yalnız geri alma içinde sahip;
+--      'admin_%' INSERT'i ayrıca sistem (sunucu). Bu satırları silmek yalnız sahip.
 --   7  restore_deleted_record: sahip satırı varken claim'li çağrı yalnız sahip (crm_guard_owner_restore); satır yokken bugünkü SA kuralı.
 --   8  fn_log_activity, notify_unique: cy.undoing = '1' iken hiçbir şey yazmaz (geri almada puan/bildirim yok). GUC boşken birebir aynı.
+--      Sürüm 3 (OWN-R6): üçünde search_path = public, pg_temp (pg_temp açıkça en sonda).
 --   9  Yeni nesneler ve gövdesi değişen üç fonksiyon audit.guarded_object'e parmak iziyle yazılır (DDL bekçisi).
 -- Hata: 42501 + constraint crm_guard_owner_* (mapRestError'ün ^crm_(guard|rpc|gate)_ süzgecine uyar).
 --
@@ -37,6 +45,23 @@ do $$ begin
     raise exception '0026: önkoşul yok (0024/0025)';
   end if;
 end $$;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- 0 yetkili kişi (OWN-R1)
+-- ─────────────────────────────────────────────────────────────────────────────
+grant select on public.boat_assignments to crm_audit;
+
+create or replace function audit.is_privileged_person(p_uid uuid) returns boolean
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select p_uid is not null and (
+    exists (select 1 from public.profiles p
+             where p.id = p_uid and p.role in ('super_admin'::public.user_role, 'partner'::public.user_role, 'accountant'::public.user_role))
+    or exists (select 1 from public.boat_assignments a
+                where a.user_id = p_uid and a.role in ('partner'::public.boat_role, 'accountant'::public.boat_role)))
+$$;
+alter function audit.is_privileged_person(uuid) owner to crm_audit;
+revoke all on function audit.is_privileged_person(uuid) from public;
+grant execute on function audit.is_privileged_person(uuid) to constantine_user;
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- 1 profiles
@@ -106,7 +131,8 @@ begin
     raise exception 'Hesaplaşma yetkisini ve payını yalnız sahip değiştirebilir.'
       using errcode = '42501', constraint = 'crm_guard_owner_settlement';
   end if;
-  if old.role::text = any(priv) and (new.active is distinct from old.active or new.email is distinct from old.email) then
+  if (new.active is distinct from old.active or new.email is distinct from old.email)
+     and (old.role::text = any(priv) or audit.is_privileged_person(old.id)) then
     raise exception 'Ortak ve muhasebeci hesabını yalnız sahip açıp kapatabilir.'
       using errcode = '42501', constraint = 'crm_guard_owner_priv_profile';
   end if;
@@ -142,9 +168,19 @@ create or replace function public.crm_owner_guard_auth_users() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
   v_owner uuid := public.app_owner_id();
-  v_role  text;
 begin
-  if v_owner is null or public.app_claim_state() = 'none' then return coalesce(new, old); end if;
+  if v_owner is null then return coalesce(new, old); end if;
+  if public.app_claim_state() = 'none' then
+    -- Sistem yazması (F3): sahip / SA şifresini yalnız psql bakımı (postgres) değiştirir. Uygulamanın claim'siz
+    -- yolu (OWNER_LAYER kapalıyken admin-set-password, 2FA commit'i) sahip satırı varken bu hedeflerde düşer.
+    if tg_op = 'UPDATE' and session_user <> 'postgres'
+       and (new.password_hash is distinct from old.password_hash or new.encrypted_password is distinct from old.encrypted_password)
+       and (old.id = v_owner or exists (select 1 from public.profiles p where p.id = old.id and p.role = 'super_admin'::public.user_role)) then
+      raise exception 'Sahip ve yönetici şifresi yalnız sahibin isteğiyle değişir.'
+        using errcode = '42501', constraint = 'crm_guard_owner_auth';
+    end if;
+    return coalesce(new, old);
+  end if;
   if public.app_is_owner() then
     if old.id = v_owner and (tg_op = 'DELETE'
          or (new.banned_until is distinct from old.banned_until and new.banned_until is not null)
@@ -154,8 +190,7 @@ begin
     end if;
     return coalesce(new, old);
   end if;
-  select p.role::text into v_role from public.profiles p where p.id = old.id;
-  if old.id = v_owner or v_role in ('super_admin', 'partner', 'accountant') then
+  if old.id = v_owner or audit.is_privileged_person(old.id) then
     if tg_op = 'DELETE'
        or new.password_hash is distinct from old.password_hash
        or new.encrypted_password is distinct from old.encrypted_password
@@ -197,14 +232,30 @@ end $$;
 
 create or replace function public.crm_owner_guard_events() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+declare
+  v_prot_new boolean := false;
+  v_prot_old boolean := false;
+  v_undo_owner boolean;
 begin
-  if public.app_owner_id() is null or public.app_claim_state() = 'none' then return new; end if;
-  if new.event_type = 'owner_undo'
-     and not (coalesce(current_setting('cy.undoing', true), '') = '1' and public.app_is_owner()) then
-    raise exception 'Bu olay türünü yalnız sahibin geri alması yazar.'
-      using errcode = '42501', constraint = 'crm_guard_owner_event';
+  if public.app_owner_id() is null or public.app_claim_state() = 'none' then return coalesce(new, old); end if;
+  if tg_op <> 'DELETE' then v_prot_new := new.event_type = 'owner_undo' or new.event_type like 'admin\_%'; end if;
+  if tg_op <> 'INSERT' then v_prot_old := old.event_type = 'owner_undo' or old.event_type like 'admin\_%'; end if;
+  if not (v_prot_new or v_prot_old) then return coalesce(new, old); end if;
+  if tg_op = 'DELETE' then
+    -- Kanıt satırı: yalnız sahip siler (profil silmesinin basamağı dahil; profil silmesi zaten sahibe özel).
+    if not public.app_is_owner() then
+      raise exception 'Yönetim ve geri alma olaylarını yalnız sahip silebilir.'
+        using errcode = '42501', constraint = 'crm_guard_owner_event';
+    end if;
+    return old;
   end if;
-  if new.event_type like 'admin\_%' then
+  -- INSERT / UPDATE: yalnız sahibin geri alması (silinmiş olayı geri koyma, geri almanın kendi olayı).
+  v_undo_owner := coalesce(current_setting('cy.undoing', true), '') = '1' and public.app_is_owner();
+  if not v_undo_owner then
+    if (tg_op = 'INSERT' and new.event_type = 'owner_undo') or (tg_op = 'UPDATE' and 'owner_undo' in (new.event_type, old.event_type)) then
+      raise exception 'Bu olay türünü yalnız sahibin geri alması yazar.'
+        using errcode = '42501', constraint = 'crm_guard_owner_event';
+    end if;
     raise exception 'Yönetim olaylarını yalnız sunucu yazar.'
       using errcode = '42501', constraint = 'crm_guard_owner_event';
   end if;
@@ -247,7 +298,7 @@ drop trigger if exists crm_owner_guard_purge on public.boats;
 create trigger crm_owner_guard_purge before delete on public.boats
   for each row execute function public.crm_owner_guard_purge();
 drop trigger if exists crm_owner_guard_events on public.activity_events;
-create trigger crm_owner_guard_events before insert on public.activity_events
+create trigger crm_owner_guard_events before insert or update or delete on public.activity_events
   for each row execute function public.crm_owner_guard_events();
 
 -- ─────────────────────────────────────────────────────────────────────────────
@@ -255,7 +306,7 @@ create trigger crm_owner_guard_events before insert on public.activity_events
 -- ─────────────────────────────────────────────────────────────────────────────
 create or replace function public.restore_deleted_record(p_id bigint)
  returns text
- language plpgsql security definer set search_path = public
+ language plpgsql security definer set search_path = public, pg_temp
 as $fbody$
 declare
   v_uid  uuid := auth.uid();
@@ -316,7 +367,7 @@ $fbody$;
 
 create or replace function public.fn_log_activity(p_user_id uuid, p_event_type text, p_target_type text DEFAULT NULL::text, p_target_id uuid DEFAULT NULL::uuid, p_boat_id uuid DEFAULT NULL::uuid, p_metadata jsonb DEFAULT '{}'::jsonb)
  returns void
- language plpgsql security definer set search_path = public
+ language plpgsql security definer set search_path = public, pg_temp
 as $fbody$
 DECLARE
   v_points   int;
@@ -335,7 +386,7 @@ $fbody$;
 
 create or replace function public.notify_unique(p_user_id uuid, p_boat_id uuid, p_type text, p_title text, p_body text, p_link text, p_dedupe_key text)
  returns void
- language plpgsql security definer set search_path = public
+ language plpgsql security definer set search_path = public, pg_temp
 as $fbody$
 begin
   if current_setting('cy.undoing', true) = '1' then return; end if;  -- 0026: sahip geri alması bildirim yazmaz
@@ -365,6 +416,7 @@ begin
                            'public.notify_unique(uuid,uuid,text,text,text,text,text)'] loop
     perform audit._guard_put('function', 'public', v, '0026');
   end loop;
+  perform audit._guard_put('function', 'audit', 'audit.is_privileged_person(uuid)', '0026');
   foreach v in array array['profiles.crm_owner_guard', 'boat_assignments.crm_owner_guard', 'app_config.crm_owner_guard',
                            'system_email_credentials.crm_owner_guard', 'activity_weights.crm_owner_guard',
                            'badge_definitions.crm_owner_guard', 'boats.crm_owner_guard_purge',

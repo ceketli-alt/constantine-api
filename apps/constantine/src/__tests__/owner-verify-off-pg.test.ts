@@ -136,14 +136,25 @@ describe.skipIf(!OWNER_PG_ENABLED)('DOGRULA v1: OWNER_LAYER kapalı + shadow', (
     expect(r.body?.code).not.toBe('secret_table');
   });
 
-  it('F-2 sahip satırı var + bayrak kapalı: REST kısıtları DB\'de; admin-set-password SA hedefi açık (bilinen geçiş durumu)', async () => {
+  it('F-2 sahip satırı var + bayrak kapalı: REST kısıtları DB\'de; Sürüm 3 (F3) admin-set-password SA ve sahip hedefi DB\'de kapalı', async () => {
     setOwner(u.sa!);
     try {
       const p = await req('PATCH', `/rest/v1/profiles?id=eq.${u.crew}`, u.sa2!, 'super_admin', { role: 'super_admin' });
       expect(p).toMatchObject({ status: 400, body: { code: 'rest_error' } });
       expect(p.body.message).toMatch(/yalnız sahip/);
-      const pw = await req('POST', '/functions/v1/admin-set-password', u.sa2!, 'super_admin', { user_id: u.sa3, new_password: 'yeni-sifre-12345' });
-      expect(pw.status).toBe(200);
+      const hash = async (id: string) => (await db`select password_hash from auth.users where id = ${id}::uuid`)[0].password_hash;
+      const before = { sa3: await hash(u.sa3!), owner: await hash(u.sa!) };
+      // Bayrak kapalı: API kapısı yok, yazma claim'siz (sistem). Sahip satırı varken DB claim'siz şifre yazmasını
+      // sahip / SA hedefinde yalnız postgres oturumuna bırakır → yanıt bugünkü hata yolu (500), şifre değişmez.
+      for (const t of [u.sa3!, u.sa!]) {
+        const pw = await req('POST', '/functions/v1/admin-set-password', u.sa2!, 'super_admin', { user_id: t, new_password: 'yeni-sifre-12345' });
+        expect(pw.status, t).toBe(500);
+      }
+      expect(await hash(u.sa3!)).toBe(before.sa3);
+      expect(await hash(u.sa!)).toBe(before.owner);
+      // kaptan hedefi bugünkü gibi açık
+      const cap = await req('POST', '/functions/v1/admin-set-password', u.sa2!, 'super_admin', { user_id: u.captain, new_password: 'yeni-sifre-12345' });
+      expect(cap.status).toBe(200);
       // bayrak kapalıyken ret kaydı da yok
       expect(suJson<number>(`select count(*) from audit.denied_attempt where actor_id = '${u.sa2}'`)).toBe(0);
     } finally {

@@ -31,6 +31,7 @@ drop function if exists audit.list_changes(jsonb);
 drop function if exists audit._item(audit.change, boolean);
 drop function if exists audit._status(bigint);
 drop function if exists audit._status_raw(bigint, integer);
+drop function if exists audit._restored_by_own_undo(bigint, text, text, text, timestamptz);
 drop function if exists audit._require_owner();
 
 do $$ begin

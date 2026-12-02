@@ -28,6 +28,12 @@ drop function if exists public.crm_owner_guard_auth_users();
 drop function if exists public.crm_owner_guard_settings();
 drop function if exists public.crm_owner_guard_purge();
 drop function if exists public.crm_owner_guard_events();
+drop function if exists audit.is_privileged_person(uuid);
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'crm_audit') then
+    revoke select on public.boat_assignments from crm_audit;
+  end if;
+end $$;
 
 create or replace function public.restore_deleted_record(p_id bigint)
  returns text

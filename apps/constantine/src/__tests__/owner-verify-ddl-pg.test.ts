@@ -1,11 +1,10 @@
 /**
  * SPEC-OWNER bağımsız doğrulama (DOGRULA-RAPOR-v1, bulgu B-1) — DDL bekçisi (§5.6), constantine_user bağlantısı.
  *
- * Bekçi korunan tetikleyicide yalnız ADI ve tgenabled'ı kontrol ediyor; tetikleyicinin çağırdığı fonksiyonu (tgfoid),
- * zamanlamasını ve olaylarını (tgtype) kontrol etmiyor. PG14+ `CREATE OR REPLACE TRIGGER` ile constantine_user aynı adlı
- * tetikleyiciyi kendi fonksiyonuna bağlayabiliyor: değişiklik geçmişi (zz_audit_change) ve sahip tetikleyicileri
- * (crm_owner_guard) sessizce devre dışı kalıyor. Aşağıdaki iki test bugünkü davranışı `it.fails` ile belgeler:
- * bekçi düzeltilince "fails" kaldırılmalı (test o zaman normal geçer).
+ * v1'de bekçi korunan tetikleyicide yalnız ADI ve tgenabled'ı kontrol ediyordu; PG14+ `CREATE OR REPLACE TRIGGER` ile
+ * constantine_user aynı adlı tetikleyiciyi kendi fonksiyonuna bağlayabiliyordu. Sürüm 3 (F10): guarded_object'teki
+ * tetikleyici satırı parmak izi taşır (pg_get_triggerdef + tgfoid + tgtype); bekçi bunu karşılaştırır. İki test artık
+ * normal testtir (eskiden it.fails).
  * Her deneme kendi transaction'ında yapılıp geri alınır (küme kirlenmez).
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -46,7 +45,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('DOGRULA v1: DDL bekçisi (constantine_user)'
     }
   });
 
-  it.fails('B-1: CREATE OR REPLACE TRIGGER zz_audit_change başka fonksiyonla → reddedilmeli', async () => {
+  it('B-1: CREATE OR REPLACE TRIGGER zz_audit_change başka fonksiyonla → reddedilmeli', async () => {
     const r = await attempt([
       `create or replace function public.v_ddl_noop() returns trigger language plpgsql as 'begin return null; end'`,
       'create or replace trigger zz_audit_change after insert or update or delete on public.tasks for each row execute function public.v_ddl_noop()',
@@ -54,7 +53,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('DOGRULA v1: DDL bekçisi (constantine_user)'
     expect(r).toMatch(/DDL bekçisi/);
   });
 
-  it.fails('B-1: CREATE OR REPLACE TRIGGER crm_owner_guard (profiles) geçirgen fonksiyonla → reddedilmeli', async () => {
+  it('B-1: CREATE OR REPLACE TRIGGER crm_owner_guard (profiles) geçirgen fonksiyonla → reddedilmeli', async () => {
     const r = await attempt([
       `create or replace function public.v_ddl_pass() returns trigger language plpgsql as 'begin return coalesce(new, old); end'`,
       'create or replace trigger crm_owner_guard before insert or update or delete on public.profiles for each row execute function public.v_ddl_pass()',

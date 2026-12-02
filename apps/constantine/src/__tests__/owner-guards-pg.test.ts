@@ -326,7 +326,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER §4 sahip kısıtları (gerçek P
       await deny(`create or replace function public.crm_owner_guard_profiles() returns trigger language plpgsql as $$ begin return new; end $$`, 'must be owner');
       const src = suJson<string>(`select to_json(prosrc) from pg_proc where oid = 'public.restore_deleted_record(bigint)'::regprocedure`);
       await deny(`create or replace function public.restore_deleted_record(p_id bigint) returns text language plpgsql security definer set search_path = public as $fb$${src.replace('begin', 'begin\n  -- kurcalama')}$fb$`, 'DDL bekçisi');
-      await deny(`alter function public.fn_log_activity(uuid,text,text,uuid,uuid,jsonb) set search_path = public, pg_temp`, 'DDL bekçisi');
+      await deny(`alter function public.fn_log_activity(uuid,text,text,uuid,uuid,jsonb) set search_path = public`, 'DDL bekçisi'); // Sürüm 3: değer artık public, pg_temp
       await inTx(sql, async (tx) => {
         expect((await asClaim(tx, null, `create temp table r (like public.bookings)`)).ok).toBe(true);
         expect((await asClaim(tx, null, `create or replace function public.zz_owner_test_fn() returns int language sql as $$ select 1 $$`)).ok).toBe(true);
@@ -341,6 +341,16 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER §4 sahip kısıtları (gerçek P
       expect(bad).toEqual([]);
       expect(suJson(`select count(*) from audit.guarded_object g where g.kind = 'function'
                       and audit._fp(to_regprocedure(g.name)) is distinct from g.fingerprint`)).toBe(0);
+      // Sürüm 3 (F10): tetikleyici satırları da parmak izli ve katalogla eşit
+      expect(suJson(`select count(*) from audit.guarded_object g where g.kind = 'trigger' and (g.fingerprint is null or not exists (
+                      select 1 from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace s on s.oid = c.relnamespace
+                       where s.nspname = g.schema_name and c.relname = split_part(g.name, '.', 1) and t.tgname = split_part(g.name, '.', 2)
+                         and audit._tfp(t.oid) = g.fingerprint))`)).toBe(0);
+      // Sürüm 3 (OWN-R6): 0026'nın yeniden yazdığı SECURITY DEFINER fonksiyonlarda pg_temp açıkça en sonda
+      expect(suJson<string[]>(`select coalesce(json_agg(p.oid::regprocedure::text order by 1), '[]') from pg_proc p
+         where p.oid in ('public.restore_deleted_record(bigint)'::regprocedure, 'public.fn_log_activity(uuid,text,text,uuid,uuid,jsonb)'::regprocedure,
+                         'public.notify_unique(uuid,uuid,text,text,text,text,text)'::regprocedure)
+           and p.proconfig = '{"search_path=public, pg_temp"}'`)).toHaveLength(3);
       // SECURITY DEFINER olup korunan tabloları yazan fonksiyonlar beklenen kümede
       const writers = suJson<string[]>(`select coalesce(json_agg(distinct p.proname order by p.proname), '[]') from pg_proc p
          where p.prosecdef and p.pronamespace in ('public'::regnamespace, 'audit'::regnamespace)

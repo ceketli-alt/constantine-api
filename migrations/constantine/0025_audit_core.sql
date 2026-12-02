@@ -124,6 +124,7 @@ create index if not exists change_tx    on audit.change (txid);
 create index if not exists change_actor on audit.change (actor_id, id desc) where actor_id is not null;
 create index if not exists change_undo  on audit.change (undo_of) where undo_of is not null;
 create index if not exists change_cb    on audit.change (client_batch) where client_batch is not null;
+create index if not exists change_origin_actor on audit.change (origin_actor, id desc) where origin_actor is not null;  -- F13
 create index if not exists change_time  on audit.change using brin (tx_time);
 
 create table if not exists audit.denied_attempt (
@@ -199,6 +200,15 @@ language sql stable set search_path = pg_catalog, pg_temp as $$
     from pg_proc p where p.oid = p_oid
 $$;
 
+-- Tetikleyici parmak izi (Sürüm 3, F10/B-1): tanımın tamamı (olaylar, zamanlama, WHEN, sütunlar) + çağrılan
+-- fonksiyon + tgtype. `CREATE OR REPLACE TRIGGER` aynı adla başka fonksiyona bağlarsa iz değişir.
+-- search_path = pg_catalog → pg_get_triggerdef adları hep şemalı üretir (_guard_put ve _guard_broken aynı biçim).
+create or replace function audit._tfp(p_tg oid) returns text
+language sql stable set search_path = pg_catalog, pg_temp as $$
+  select md5(pg_get_triggerdef(t.oid) || '|' || t.tgfoid::regprocedure::text || '|' || t.tgtype::text)
+    from pg_trigger t where t.oid = p_tg
+$$;
+
 -- guarded_object'e ekle / parmak izini güncelle (yalnız migration'lar; postgres oturumu).
 create or replace function audit._guard_put(p_kind text, p_schema text, p_name text, p_added_by text) returns void
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
@@ -208,6 +218,13 @@ begin
     v_name := to_regprocedure(p_name)::text;
     if v_name is null then raise exception 'guard_put: fonksiyon yok: %', p_name; end if;
     v_fp := audit._fp(to_regprocedure(p_name));
+  elsif p_kind = 'trigger' then
+    select audit._tfp(t.oid) into v_fp
+      from pg_trigger t
+      join pg_class c on c.oid = t.tgrelid
+      join pg_namespace s on s.oid = c.relnamespace
+     where s.nspname = p_schema and c.relname = split_part(p_name, '.', 1) and t.tgname = split_part(p_name, '.', 2);
+    if v_fp is null then raise exception 'guard_put: tetikleyici yok: %.%', p_schema, p_name; end if;
   end if;
   insert into audit.guarded_object(kind, schema_name, name, fingerprint, added_by)
   values (p_kind, p_schema, v_name, v_fp, p_added_by)
@@ -230,7 +247,8 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
          join pg_class c on c.oid = t.tgrelid
          join pg_namespace s on s.oid = c.relnamespace
         where s.nspname = g.schema_name and c.relname = split_part(g.name, '.', 1)
-          and t.tgname = split_part(g.name, '.', 2) and t.tgenabled in ('O', 'A'))
+          and t.tgname = split_part(g.name, '.', 2) and t.tgenabled in ('O', 'A')
+          and audit._tfp(t.oid) = g.fingerprint)
    end
    order by 1 limit 1
 $$;
@@ -426,7 +444,8 @@ begin
 
   -- Geri alma bağlamı (adım 8): batch bu txid'de açılmış olmalı
   v_batch := audit._guc_bigint('audit.undo_batch');
-  if v_batch is not null and not exists (select 1 from audit.undo_batch b where b.id = v_batch and b.txid = v_txid) then
+  -- txid + başlangıç zamanı (F12): mantıksal geri yüklemeden sonra xid sayacı yeniden başlasa da eski batch tutmaz.
+  if v_batch is not null and not exists (select 1 from audit.undo_batch b where b.id = v_batch and b.txid = v_txid and b.created_at = now()) then
     v_batch := null;
   end if;
   if v_batch is not null then v_undo_of := audit._guc_bigint('audit.undo_of'); end if;
@@ -481,7 +500,7 @@ declare f text;
 begin
   foreach f in array array[
     'audit._guc_bigint(text)', 'audit._guc_uuid(text)', 'audit._guc_label(text)',
-    'audit._changed_cols(jsonb,jsonb,text[])', 'audit._trunc_marker(jsonb)', 'audit._fp(oid)',
+    'audit._changed_cols(jsonb,jsonb,text[])', 'audit._trunc_marker(jsonb)', 'audit._fp(oid)', 'audit._tfp(oid)',
     'audit._guard_put(text,text,text,text)', 'audit._guard_broken()', 'audit.forbid_mutation()',
     'audit.forbid_truncate()', 'audit.log_change()', 'audit.log_denied(uuid,text,text,text,text,integer)',
     'audit.ddl_guard()'] loop
@@ -598,7 +617,7 @@ begin
   end loop;
   foreach v_ev in array array[
     'audit._guc_bigint(text)', 'audit._guc_uuid(text)', 'audit._guc_label(text)',
-    'audit._changed_cols(jsonb,jsonb,text[])', 'audit._trunc_marker(jsonb)', 'audit._fp(oid)',
+    'audit._changed_cols(jsonb,jsonb,text[])', 'audit._trunc_marker(jsonb)', 'audit._fp(oid)', 'audit._tfp(oid)',
     'audit._guard_put(text,text,text,text)', 'audit._guard_broken()', 'audit.forbid_mutation()',
     'audit.forbid_truncate()', 'audit.log_change()', 'audit.log_denied(uuid,text,text,text,text,integer)',
     'audit.ddl_guard()'] loop

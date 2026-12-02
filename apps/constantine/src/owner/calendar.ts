@@ -7,11 +7,28 @@ import { sql } from '../db.js';
 import { getAccessTokenForBoat, deleteCalendarEvent, createCalendarEvent, updateCalendarEvent } from '../google.js';
 import { buildBookingCalendarEvent } from '../google-calendar.js';
 
-export interface CalendarResult { booking_id: string; action: 'delete' | 'upsert'; ok: boolean; error_code?: string; skipped?: string }
+export interface CalendarResult { booking_id: string; action: 'delete' | 'upsert'; ok: boolean; error_code?: string; skipped?: string; event_removed?: boolean }
 
 export interface CalendarOps {
   deleteEvent(boatId: string, calendarId: string | null, eventId: string): Promise<void>;
-  upsertBooking(bookingId: string): Promise<{ skipped?: string }>;
+  upsertBooking(bookingId: string): Promise<{ skipped?: string; event_removed?: boolean }>;
+}
+
+/**
+ * Sürüm 3 (F2): geri almadan sonra rezervasyonun takvim durumu. Yalnız onaylı ve iptal edilmemiş rezervasyon
+ * takvimde durur (FE: create'te yalnız approved push; iptal akışı etkinliği siler). Geri alma rezervasyonu
+ * iptale / onay bekliyora / redde döndürdüyse etkinlik silinir ve damgalar boşaltılır. Saf.
+ */
+export function calendarUndoDecision(bk: { status?: string | null; approval_status?: string | null; google_event_id?: string | null; boat_connected?: boolean | null }):
+  { kind: 'remove' } | { kind: 'skip'; reason: string } | { kind: 'push' } {
+  const pushable = bk.status !== 'cancelled' && bk.approval_status === 'approved';
+  if (!pushable) {
+    if (!bk.google_event_id) return { kind: 'skip', reason: bk.status === 'cancelled' || bk.approval_status === 'rejected' ? 'booking_cancelled' : 'booking_not_approved' };
+    if (!bk.boat_connected) return { kind: 'skip', reason: 'boat_not_connected' };
+    return { kind: 'remove' };
+  }
+  if (!bk.boat_connected) return { kind: 'skip', reason: 'boat_not_connected' };
+  return { kind: 'push' };
 }
 
 function errCode(e: unknown): string {
@@ -41,8 +58,14 @@ export const defaultCalendarOps: CalendarOps = {
       WHERE b.id = ${bookingId}`;
     const bk = rows[0];
     if (!bk) return { skipped: 'booking_not_found' };
-    if (bk.status === 'cancelled' || bk.approval_status === 'rejected') return { skipped: 'booking_cancelled' };
-    if (!bk.boat_connected) return { skipped: 'boat_not_connected' };
+    const d = calendarUndoDecision(bk);
+    if (d.kind === 'skip') return { skipped: d.reason };
+    if (d.kind === 'remove') {
+      const accessToken = await getAccessTokenForBoat(bk.boat_id);
+      await deleteCalendarEvent({ accessToken, calendarId: bk.google_calendar_id || bk.boat_cal_id || 'primary', eventId: bk.google_event_id });
+      await sql`UPDATE bookings SET google_event_id = NULL, google_calendar_id = NULL, google_synced_at = NULL WHERE id = ${bookingId}`;
+      return { event_removed: true };
+    }
     const event = buildBookingCalendarEvent(bk);
     if (!event) return { skipped: 'invalid_date' };
     const calId = bk.boat_cal_id || 'primary';
@@ -89,7 +112,7 @@ export async function runUndoCalendar(batch: BatchSide): Promise<CalendarResult[
     if (done.has(`upsert|${bookingId}`)) { out.push({ booking_id: bookingId, action: 'upsert', ok: true, skipped: 'already_done' }); continue; }
     try {
       const r = await ops.upsertBooking(bookingId);
-      out.push({ booking_id: bookingId, action: 'upsert', ok: true, ...(r.skipped ? { skipped: r.skipped } : {}) });
+      out.push({ booking_id: bookingId, action: 'upsert', ok: true, ...(r.skipped ? { skipped: r.skipped } : {}), ...(r.event_removed ? { event_removed: true } : {}) });
     } catch (e) {
       out.push({ booking_id: bookingId, action: 'upsert', ok: false, error_code: errCode(e) });
     }

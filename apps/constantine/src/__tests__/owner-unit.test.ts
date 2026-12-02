@@ -5,11 +5,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ownerFlagOn, APP_CONFIG_OPEN_KEY_RE } from '../owner/flag.js';
 import { buildFnRules, resolveFnRule, fnKeyFromPath } from '../fn-authz.js';
-import { parseListFilter, parseUndoTarget, mapOwnerDbError, UNDO_CODE_STATUS } from '../owner/routes.js';
+import { parseListFilter, parseUndoTarget, mapOwnerDbError, UNDO_CODE_STATUS, undoTouchesIdentity } from '../owner/routes.js';
 import { secretGateDenies } from '../owner/secret-gate.js';
 import { clientBatchHeader } from '../rest.js';
 import { logDenied, _setDeniedWriter, _resetDenied, ownerGuardConstraint } from '../owner/denied.js';
-import { runUndoCalendar, _setCalendarOps } from '../owner/calendar.js';
+import { runUndoCalendar, _setCalendarOps, calendarUndoDecision } from '../owner/calendar.js';
 import { safeOrigin, asUser, asOrigin, tagTx } from '../owner/origin.js';
 import { parseQuery } from '../pgrst-parser.js';
 
@@ -77,6 +77,13 @@ describe('hata eşlemesi (PG iç adları sızmaz)', () => {
     [{ code: '57014' }, 503, 'owner_unavailable'], [{ code: 'ECONNREFUSED' }, 503, 'owner_unavailable'], [{ code: '22P02' }, 400, 'bad_target'],
     [{ code: '42501', constraint_name: 'crm_guard_owner_only' }, 403, 'owner_only'],
     [{ code: '42501', constraint_name: 'crm_guard_owner_self_lock', routine: 'exec_stmt_raise', message: 'Sahip kendi hesabını pasif, rolsüz ya da silinmiş yapamaz.' }, 409, 'guard_rejected'],
+    // Sürüm 3 (F11): geri almada kısıt / tetikleyici hataları 503 değil 409 + güvenli mesaj
+    [{ code: '42501', message: 'permission denied for table x' }, 409, 'guard_rejected'],
+    [{ code: '23502', message: 'null value in column "x" of relation "bookings" violates not-null constraint' }, 409, 'not_null_violation'],
+    [{ code: '23514', message: 'new row for relation "bookings" violates check constraint' }, 409, 'check_violation'],
+    [{ code: '23P01' }, 409, 'exclusion_conflict'],
+    [{ code: 'P0001', routine: 'exec_stmt_raise', message: 'Bu tekne o saatte dolu.' }, 409, 'trigger_rejected'],
+    [{ code: 'P0001', routine: 'exec_stmt_raise', message: 'relation "public.x" yok' }, 409, 'trigger_rejected'],
   ])('%j → %i %s', (e, status, code) => {
     const m = mapOwnerDbError(e);
     expect(m.status).toBe(status);
@@ -85,7 +92,19 @@ describe('hata eşlemesi (PG iç adları sızmaz)', () => {
   });
   it('plan kodları → HTTP', () => {
     expect(UNDO_CODE_STATUS).toMatchObject({ bad_target: 400, change_not_found: 404, already_undone: 409, state_changed: 409, conflict: 409,
-      loss_not_accepted: 409, not_undoable: 422, too_large: 422, row_exists: 409, restored_elsewhere: 409, fk_missing: 409, has_dependents: 409 });
+      loss_not_accepted: 409, not_undoable: 422, too_large: 422, row_exists: 409, restored_elsewhere: 409, fk_missing: 409, has_dependents: 409,
+      ambiguous_tx: 409 });
+  });
+  it('P0001 mesajı kullanıcı metniyse aynen, iç ad içeriyorsa genel', () => {
+    expect(mapOwnerDbError({ code: 'P0001', routine: 'exec_stmt_raise', message: 'Bu tekne o saatte dolu.' }).body.message).toBe('Bu tekne o saatte dolu.');
+    expect(mapOwnerDbError({ code: 'P0001', routine: 'exec_stmt_raise', message: 'relation "public.x" yok' }).body.message).toBe('Bir veri kuralı işlemi durdurdu.');
+    expect(mapOwnerDbError({ code: 'P0001', message: 'x' }).body.message).toBe('Bir veri kuralı işlemi durdurdu.');
+  });
+  it('F8: undo sonucu profiles / boat_assignments içeriyorsa kimlik önbelleği temizlenir', () => {
+    expect(undoTouchesIdentity(['bookings', 'profiles'])).toBe(true);
+    expect(undoTouchesIdentity(['boat_assignments'])).toBe(true);
+    expect(undoTouchesIdentity(['bookings', 'expenses'])).toBe(false);
+    expect(undoTouchesIdentity(undefined)).toBe(false);
   });
   it('ownerGuardConstraint yalnız 42501 + crm_guard_owner_*', () => {
     expect(ownerGuardConstraint({ code: '42501', constraint_name: 'crm_guard_owner_role' })).toBe('crm_guard_owner_role');
@@ -113,7 +132,13 @@ describe('sır okuma kapısı (§4.4)', () => {
     expect(secretGateDenies('app_config', 'GET', pq('key=not.eq.sales.cron_enabled'), false)).toBe(true);
     expect(secretGateDenies('app_config', 'GET', pq('key=eq.sales.cron_enabled&or=(key.eq.onesignal_api_key)'), false)).toBe(true);
     expect(secretGateDenies('app_config', 'GET', pq('key=eq.sales.cron_enabled&value=neq.x'), false)).toBe(true);
-    expect(secretGateDenies('app_config', 'PATCH', pq('key=eq.onesignal_api_key'), false)).toBe(false); // yazma: DB tetikleyicisi
+  });
+  it('OWN-R5: SA olmayana app_config yazması her yöntemde kapalı (return=representation sırrı döndürmesin; crm_owner boşken de)', () => {
+    for (const m of ['POST', 'PATCH', 'DELETE', 'PUT']) {
+      expect(secretGateDenies('app_config', m, pq('key=eq.onesignal_api_key'), false), m).toBe(true);
+      expect(secretGateDenies('app_config', m, pq('key=eq.sales.cron_enabled'), false), m).toBe(true);
+      expect(secretGateDenies('app_config', m, pq('key=eq.onesignal_api_key'), true), `${m} SA`).toBe(false);
+    }
   });
   it('SA ve diğer tablolar etkilenmez', () => {
     expect(secretGateDenies('boat_google_credentials', 'GET', pq(''), true)).toBe(false);
@@ -219,5 +244,28 @@ describe('köken etiketi (§4.4): kapalıyken fn(sql) doğrudan', () => {
       `SELECT set_config('audit.origin_actor', ?, true) ["00000000-0000-4000-8000-000000000003"]`,
       `SELECT set_config('audit.origin', ?, true) ["ext:x"]`,
     ]);
+  });
+});
+
+describe('Sürüm 3 F2: geri alma sonrası takvim kararı', () => {
+  it('iptal / red / onay bekleyen rezervasyonun etkinliği silinir; etkinlik yoksa atlanır', () => {
+    expect(calendarUndoDecision({ status: 'cancelled', approval_status: 'approved', google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'remove' });
+    expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'rejected', google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'remove' });
+    expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'pending', google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'remove' });
+    expect(calendarUndoDecision({ status: 'cancelled', approval_status: 'approved', google_event_id: null, boat_connected: true })).toEqual({ kind: 'skip', reason: 'booking_cancelled' });
+    expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'pending', google_event_id: null, boat_connected: true })).toEqual({ kind: 'skip', reason: 'booking_not_approved' });
+    expect(calendarUndoDecision({ status: 'cancelled', approval_status: 'approved', google_event_id: 'e1', boat_connected: false })).toEqual({ kind: 'skip', reason: 'boat_not_connected' });
+  });
+  it('onaylı ve iptal edilmemiş rezervasyon takvime basılır (bağlıysa)', () => {
+    expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'approved', google_event_id: null, boat_connected: true })).toEqual({ kind: 'push' });
+    expect(calendarUndoDecision({ status: 'completed', approval_status: 'approved', google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'push' });
+    expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'approved', google_event_id: 'e1', boat_connected: false })).toEqual({ kind: 'skip', reason: 'boat_not_connected' });
+  });
+  it('runUndoCalendar event_removed bilgisini taşır', async () => {
+    _setCalendarOps({ deleteEvent: async () => {}, upsertBooking: async () => ({ event_removed: true }) });
+    try {
+      const r = await runUndoCalendar({ side_effects: { calendar: { delete: [], upsert: ['b1'] } } });
+      expect(r).toEqual([{ booking_id: 'b1', action: 'upsert', ok: true, event_removed: true }]);
+    } finally { _setCalendarOps(null); }
   });
 });

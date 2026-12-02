@@ -13,6 +13,7 @@ import { requireAuth, type AuthContext } from '../middleware.js';
 import { logDenied } from './denied.js';
 import { UUID_RE } from './flag.js';
 import { runUndoCalendar } from './calendar.js';
+import { invalidateIdentityCache } from '../rls-identity.js';
 
 export const OWNER_PREFIX = '/functions/v1/owner';
 
@@ -25,7 +26,7 @@ export const UNDO_CODE_STATUS: Readonly<Record<string, 400 | 404 | 409 | 422>> =
   bad_target: 400,
   change_not_found: 404,
   already_undone: 409, state_changed: 409, conflict: 409, loss_not_accepted: 409, row_exists: 409,
-  restored_elsewhere: 409, fk_missing: 409, has_dependents: 409, row_missing: 409,
+  restored_elsewhere: 409, fk_missing: 409, has_dependents: 409, row_missing: 409, ambiguous_tx: 409,
   not_undoable: 422, too_large: 422,
 };
 
@@ -42,6 +43,16 @@ export function mapOwnerDbError(e: unknown): { status: 400 | 403 | 409 | 503; bo
   if (code === '42501' && /^crm_guard_[a-z0-9_]+$/.test(constraint)) {
     const message = typeof err.message === 'string' && err.routine === 'exec_stmt_raise' ? err.message : 'Yetki yok.';
     return { status: 409, body: { error: 'conflict', code: 'guard_rejected', message, detail: { constraint } } };
+  }
+  // Sürüm 3 (F11): geri almada beklenebilecek kısıt / tetikleyici hataları 409 + güvenli mesaj (503 değil).
+  if (code === '42501') return { status: 409, body: { error: 'conflict', code: 'guard_rejected', message: 'Yetki yok.' } };
+  if (code === '23502') return { status: 409, body: { error: 'conflict', code: 'not_null_violation', message: 'Zorunlu bir alan boş kalıyor; tablo yapısı değişmiş olabilir.' } };
+  if (code === '23514') return { status: 409, body: { error: 'conflict', code: 'check_violation', message: 'Kayıt bir veri kuralına uymuyor.' } };
+  if (code === '23P01') return { status: 409, body: { error: 'conflict', code: 'exclusion_conflict', message: 'Kayıt başka bir kayıtla çakışıyor.' } };
+  if (code === 'P0001') {
+    const raw = typeof err.message === 'string' && err.routine === 'exec_stmt_raise' ? err.message.slice(0, 300) : '';
+    const message = raw && !/relation|pg_|audit\.|SQLSTATE|public\./.test(raw) ? raw : 'Bir veri kuralı işlemi durdurdu.';
+    return { status: 409, body: { error: 'conflict', code: 'trigger_rejected', message } };
   }
   return { status: 503, body: { error: 'unavailable', code: 'owner_unavailable' } };
 }
@@ -159,6 +170,11 @@ function queryOf(c: Context): Record<string, string | undefined> {
 
 const BAD_FILTER = { error: 'bad_request', code: 'bad_filter' } as const;
 const BAD_TARGET = { error: 'bad_request', code: 'bad_target' } as const;
+
+/** undo_apply sonucu kimlik tablolarına (profiles / boat_assignments) dokundu mu (F8). Saf. */
+export function undoTouchesIdentity(tables: unknown): boolean {
+  return Array.isArray(tables) && tables.some((t) => t === 'profiles' || t === 'boat_assignments');
+}
 
 function undoFailure(c: Context, r: Record<string, unknown>): Response {
   const code = String(r.code ?? 'owner_unavailable');
@@ -292,14 +308,19 @@ export function registerOwnerRoutes(app: Hono): void {
       return c.json({ error: 'bad_request', code: 'bad_reason' }, 400);
     }
     const reason = typeof b.reason === 'string' ? b.reason : null;
-    return asOwner(c, 'undo', async (tx) => {
+    let identityTouched = false;
+    const res = await asOwner(c, 'undo', async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = '120s'`, [], { simple: false });
       const rows = await tx`SELECT audit.undo_apply(${JSON.stringify(target)}::text::jsonb, ${token}, ${force}, ${acceptLoss}, ${reason}) AS r`;
       const r = (rows[0]?.r ?? {}) as Record<string, unknown>;
       if (r.ok !== true) return undoFailure(c, r);
+      identityTouched = undoTouchesIdentity(r.tables);
       const applied = Array.isArray(r.applied) ? r.applied.length : 0;
       console.log(`[owner] undo batch=${String(r.batch_id)} changes=${applied} forced=${force} loss=${acceptLoss}`);
       return c.json({ batch_id: r.batch_id, applied: r.applied, skipped_rows: r.skipped_rows, side_effects: r.side_effects });
     });
+    // F8: rol / atama geri alındıysa P7 kimlik önbelleği COMMIT'ten sonra temizlenir (rest.ts IDENTITY_TABLES ile aynı).
+    if (identityTouched) invalidateIdentityCache();
+    return res;
   });
 }

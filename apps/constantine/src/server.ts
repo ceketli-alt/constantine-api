@@ -71,7 +71,7 @@ import { parseRpcAllowlist, isRpcAllowed, mapRpcError } from './rpc-allowlist.js
 import { applyRpcChecks, getRpcCheckMode, getRlsConfig } from './rls.js';
 import { docsFlagOn, registerDocsRoutes } from './docs/routes.js';
 import { mfaFlagOn, createMfa } from './mfa/index.js';
-import { ownerFlagOn, PRIVILEGED_ROLES } from './owner/flag.js';
+import { ownerFlagOn, UUID_RE } from './owner/flag.js';
 import { registerOwnerRoutes } from './owner/routes.js';
 import { logDenied, ownerGuardConstraint } from './owner/denied.js';
 import { clientBatchHeader } from './rest.js';
@@ -460,7 +460,7 @@ app.post('/functions/v1/admin-set-password', async (c) => {
 
   let body: any;
   try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
-  const userId: string | undefined = body?.user_id;
+  let userId: string | undefined = body?.user_id;
   const newPassword: string | undefined = body?.new_password;
   if (!userId || typeof userId !== 'string') {
     return c.json({ error: 'invalid_request', detail: 'user_id gerekli' }, 400);
@@ -468,13 +468,18 @@ app.post('/functions/v1/admin-set-password', async (c) => {
   if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 6) {
     return c.json({ error: 'invalid_request', detail: 'new_password en az 6 karakter olmalı' }, 400);
   }
+  if (OWNER) { // SPEC-OWNER Sürüm 3 (OWN-R2, F9): yalnız kanonik uuid (PG'nin büyük harf / {..} / tiresiz biçimleri kapıyı atlatmasın)
+    if (!UUID_RE.test(userId)) return c.json({ error: 'invalid_request', detail: 'user_id geçersiz' }, 400);
+    userId = userId.toLowerCase();
+  }
 
   const target = await sql<Array<{ id: string; email: string }>>`
     SELECT id, email FROM auth.users WHERE id = ${userId} LIMIT 1
   `;
   if (!target[0]) return c.json({ error: 'user_not_found' }, 404);
-  if (OWNER) { // SPEC-OWNER §4.2 madde 7, §4.4: çağıran DB'de aktif; SA/partner/muhasebeci ya da sahip hedefi yalnız sahibe
-    const g = await ownerPasswordGate(auth, userId);
+  if (OWNER) { // SPEC-OWNER §4.2 madde 7, §4.4: çağıran DB'de aktif; yetkili kişi (SA/ortak/muhasebeci, tekne ataması dahil) ya da sahip hedefi yalnız sahibe
+    userId = String(target[0].id); // kapıya ve yazmaya DB'nin kanonik id'si
+    const g = await ownerTargetGate(auth, userId, 'admin-set-password', 'Bu hesabın şifresini yalnız sahip sıfırlayabilir.');
     if (g) return c.json(g.body, g.status);
   }
   let mfaCommit: ((pw: string) => Promise<Response | null>) | undefined;
@@ -526,20 +531,29 @@ app.post('/functions/v1/admin-unlock-login', async (c) => {
   if (callerProf[0]?.role !== 'super_admin') {
     return c.json({ error: 'forbidden', detail: 'Sadece super_admin giriş kilidi açabilir' }, 403);
   }
-  // SPEC-OWNER §4.2 madde 8: hedef kısıtı yok (kilit açmak yetki vermez); çağıran DB'de aktif olmalı.
+  // SPEC-OWNER §4.2 madde 8: çağıran DB'de aktif olmalı. Sürüm 3 (OWN-R7): hedef sahip ya da yetkili kişi ise yalnız sahip.
   if (OWNER && !(await callerActive(auth.userId))) {
     return c.json({ error: 'forbidden', detail: 'Hesap pasif' }, 403);
   }
   let body: any;
   try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
-  const userId: string | undefined = body?.user_id;
+  let userId: string | undefined = body?.user_id;
   if (!userId || typeof userId !== 'string') {
     return c.json({ error: 'invalid_request', detail: 'user_id gerekli' }, 400);
+  }
+  if (OWNER) {
+    if (!UUID_RE.test(userId)) return c.json({ error: 'invalid_request', detail: 'user_id geçersiz' }, 400);
+    userId = userId.toLowerCase();
   }
   const target = await sql<Array<{ id: string; email: string }>>`
     SELECT id, email FROM auth.users WHERE id = ${userId} LIMIT 1
   `;
   if (!target[0]) return c.json({ error: 'user_not_found' }, 404);
+  if (OWNER) {
+    userId = String(target[0].id);
+    const g = await ownerTargetGate(auth, userId, 'admin-unlock-login', 'Bu hesabın giriş kilidini yalnız sahip açabilir.');
+    if (g) return c.json(g.body, g.status);
+  }
   const wasLocked = unlockAccount(target[0].email);
   if (MFA) await MFA.softUnlock(userId); // SPEC-2FA §6.7: yalnız yumuşak ikinci faktör kilidi
   try {
@@ -565,26 +579,31 @@ async function callerActive(userId: string): Promise<boolean> {
 }
 
 /**
- * admin-set-password sahip kapısı (§4.4). null = geç. Tek istek bağlamlı sorgu: çağıranın aktifliği, hedefin rolü,
- * sahip id'si ve çağıran için app_is_owner(). crm_owner boşsa bugünkü davranış (yalnız aktiflik).
+ * admin-set-password / admin-unlock-login sahip kapısı (§4.4). null = geç. `targetId` DB'den okunmuş kanonik id
+ * (Sürüm 3, OWN-R2). Tek istek bağlamlı sorgu: çağıranın aktifliği, hedef yetkili kişi mi
+ * (audit.is_privileged_person: profil rolü SA/ortak/muhasebeci ya da tekne ataması ortak/muhasebeci; OWN-R1),
+ * hedef sahip mi (uuid karşılaştırması) ve çağıran için app_is_owner(). crm_owner boşsa bugünkü davranış (yalnız aktiflik).
  */
-async function ownerPasswordGate(
+async function ownerTargetGate(
   auth: { userId: string; role: string; email: string; raw: string },
   targetId: string,
+  fnName: 'admin-set-password' | 'admin-unlock-login',
+  denyDetail: string,
 ): Promise<{ status: 403; body: Record<string, string> } | null> {
   const rows = await withRequestContext({ userId: auth.userId, role: auth.role, email: auth.email, jwt: auth.raw }, (tx) => tx`
     SELECT (SELECT p.active FROM profiles p WHERE p.id::text = ${auth.userId}) AS caller_active,
-           (SELECT p.role::text FROM profiles p WHERE p.id::text = ${targetId}) AS target_role,
-           public.app_owner_id()::text AS owner_id,
+           audit.is_privileged_person(${targetId}::uuid) AS target_privileged,
+           public.app_owner_id() IS NOT NULL AS configured,
+           public.app_owner_id() = ${targetId}::uuid AS target_is_owner,
            public.app_is_owner() AS is_owner`);
-  const s = (rows[0] ?? {}) as { caller_active?: boolean | null; target_role?: string | null; owner_id?: string | null; is_owner?: boolean };
+  const s = (rows[0] ?? {}) as { caller_active?: boolean | null; target_privileged?: boolean | null; configured?: boolean; target_is_owner?: boolean | null; is_owner?: boolean };
   if (s.caller_active !== true) return { status: 403, body: { error: 'forbidden', detail: 'Hesap pasif' } };
-  if (!s.owner_id) return null;
-  const sensitive = (s.target_role != null && PRIVILEGED_ROLES.has(s.target_role)) || s.owner_id === targetId.toLowerCase();
+  if (!s.configured) return null;
+  const sensitive = s.target_privileged === true || s.target_is_owner === true;
   if (sensitive && s.is_owner !== true) {
-    console.warn('[owner] deny code=owner_only target=fn:admin-set-password');
-    await logDenied(auth.userId, auth.role, 'fn', 'fn:admin-set-password', 'owner_only');
-    return { status: 403, body: { error: 'forbidden', code: 'owner_only', detail: 'Bu hesabın şifresini yalnız sahip sıfırlayabilir.' } };
+    console.warn(`[owner] deny code=owner_only target=fn:${fnName}`);
+    await logDenied(auth.userId, auth.role, 'fn', `fn:${fnName}`, 'owner_only');
+    return { status: 403, body: { error: 'forbidden', code: 'owner_only', detail: denyDetail } };
   }
   return null;
 }
