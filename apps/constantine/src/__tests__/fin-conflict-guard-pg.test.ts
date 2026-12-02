@@ -13,7 +13,7 @@ import { openPg } from './docs-pg-helpers.js';
 import { su, suJson, setOwner, clearOwner, commitAs, asClaim, inTx } from './owner-pg-helpers.js';
 import { FIN_PG_ENABLED, loadFinFx, installFin, uninstallFin, collect, type FinFx } from './fin-pg-helpers.js';
 import {
-  installConflict, uninstallConflict, conflictOn, conflictOff, cfDay, newBk, insertAs, execAs, cfCall, setBuffer, clearBuffers,
+  installConflict, uninstallConflict, conflictOn, conflictOff, cfDay, farDay, newBk, insertAs, execAs, cfCall, setBuffer, clearBuffers,
   newProduct, pgErr,
 } from './fin-conflict-helpers.js';
 
@@ -53,7 +53,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
     cfCall(sql, uid, 'conflict_grant_override', { boat_id: boat, date, start_time: start, duration_hours: dur, reason });
 
   it('1: kaptan çakışan INSERT → 23P01, tam Türkçe mesaj (misafir adı yok), detail.hits', async () => {
-    const D = cfDay(601);
+    const D = farDay(601);
     const a = await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2, product: p1, guest: 'FX GİZLİ' });
     const o = await insertAs(sql, fx.u.captain, { boat: fx.alpha, date: D, start: '11:00', dur: 2 });
     const e = expectConflict(o);
@@ -76,7 +76,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('4–5: iptal/ret INSERT geçer; iptalden ve retten çıkış yeniden kontrol edilir', async () => {
-    const D = cfDay(604);
+    const D = farDay(604);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const c = await insertAs(sql, fx.u.partner, { boat: fx.alpha, date: D, start: '10:00', dur: 2, status: 'cancelled' });
     okOf(c);
@@ -87,7 +87,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('6–7: 0033 öncesi çakışan gelecek çift: not/fiyat/taslak→onay geçer; saat ve tekne değişikliği reddedilir', async () => {
-    const D = cfDay(606);
+    const D = farDay(606);
     conflictOff();
     let y: string;
     try {
@@ -100,14 +100,14 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
     expectConflict(await execAs(sql, fx.u.captain, `update bookings set start_time = '10:45' where id = $1::uuid`, [y!]));
     expect(openFlags(y!)).toEqual([]);
     // tekne değişikliği dolu tekneye
-    const E = cfDay(607);
+    const E = farDay(607);
     await newBk(sql, { boat: fx.alpha, date: E, start: '10:00', dur: 2 });
     const b = await newBk(sql, { boat: fx.beta, date: E, start: '10:00', dur: 2 });
     expectConflict(await execAs(sql, fx.u.sa, `update bookings set boat_id = $2::uuid where id = $1::uuid`, [b, fx.alpha]));
   });
 
   it('8: talep satırı (pending) alınır; approve_booking durur; ortağın izniyle geçer ve izin tüketilir', async () => {
-    const D = cfDay(608);
+    const D = farDay(608);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const req = await insertAs(sql, fx.u.crew, { boat: fx.alpha, date: D, start: '11:00', dur: 1, approval: 'pending', status: 'draft' });
     okOf(req);
@@ -123,7 +123,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('9–12: izin tek kullanımlık, kişiye özel, süreli ve aralığı kapsamalı', async () => {
-    const D = cfDay(609);
+    const D = farDay(609);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     okOf(await override(fx.u.sa, fx.alpha, D, '10:00', 2));
     okOf(await insertAs(sql, fx.u.sa, { boat: fx.alpha, date: D, start: '10:00', dur: 2 }));
@@ -138,14 +138,14 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
     // 12: kapsam (10:00–11:00 izni 10:00–12:00 kaydını kapsamaz) ve başka tekne
     okOf(await override(fx.u.sa, fx.alpha, D, '10:00', 1));
     expectConflict(await insertAs(sql, fx.u.sa, { boat: fx.alpha, date: D, start: '10:00', dur: 2 }));
-    const E = cfDay(610);
+    const E = farDay(610);
     await newBk(sql, { boat: fx.beta, date: E, start: '10:00', dur: 2 });
     okOf(await override(fx.u.sa, fx.alpha, E, '10:00', 2));
     expectConflict(await insertAs(sql, fx.u.sa, { boat: fx.beta, date: E, start: '10:00', dur: 2 }));
   });
 
   it('13: izin yetkisi ve doğrulama', async () => {
-    const D = cfDay(611);
+    const D = farDay(611);
     for (const u of [fx.u.captain, fx.u.crew, fx.u.mixed, fx.u.accountant]) {
       const o = await override(u, fx.alpha, D, '10:00', 2);
       expect([o.ok, pgErr(o).code, pgErr(o).constraint]).toEqual([false, '42501', 'crm_guard_fin_role']);
@@ -162,7 +162,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('14: eşitleme (claim yok) çakışan INSERT geçer; işaret + her aktif yöneticiye bir bildirim; yeniden kaydırmada tek satır', async () => {
-    const D = cfDay(614);
+    const D = farDay(614);
     const a = await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const s = await newBk(sql, { boat: fx.alpha, date: D, start: '11:00', dur: 2, status: 'draft', approval: 'pending', guest: 'FX CF SYNC GİZLİ' });
     const fl = openFlags(s);
@@ -183,7 +183,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('15: Google içe aktarma (cy.sync_import + claim) → işaret, source import', async () => {
-    const D = cfDay(615);
+    const D = farDay(615);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const o = await insertAs(sql, fx.u.partner, { boat: fx.alpha, date: D, start: '10:00', dur: 2 }, { 'cy.sync_import': '1' });
     okOf(o);
@@ -191,7 +191,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('16: sahip geri alması çakışmaya düşürürse geçer; source undo; bildirim yok', async () => {
-    const D = cfDay(616);
+    const D = farDay(616);
     setOwner(fx.u.sa);
     try {
       const x = await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
@@ -212,7 +212,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('17: arşivden geri yükleme (cy.restoring) dolu saate düşse de geçer; source restore', async () => {
-    const D = cfDay(617);
+    const D = farDay(617);
     const z = await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     okOf(await execAs(sql, fx.u.sa, `delete from bookings where id = $1::uuid`, [z]));
     okOf(await insertAs(sql, fx.u.sa, { boat: fx.alpha, date: D, start: '10:00', dur: 2 }));
@@ -233,7 +233,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
         guc ? { 'cy.fin_conflict_request': req } : {});
 
     it('18: GUC\'suz onay kendi talebiyle çakışır (S-5 kanıtı); GUC ile geçer, talep converted', async () => {
-      const D = cfDay(618);
+      const D = farDay(618);
       const r = await newReq(D);
       expectConflict(await approve(fx.u.partner, r, false));
       const ok = await approve(fx.u.partner, r, true);
@@ -243,7 +243,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
     });
 
     it('19: başka onaylı rezervasyon varken GUC\'lu onay durur; SA izniyle geçer', async () => {
-      const D = cfDay(619);
+      const D = farDay(619);
       await newBk(sql, { boat: fx.alpha, date: D, start: '18:30', dur: 2 });
       const r = await newReq(D);
       expectConflict(await approve(fx.u.sa, r, true));
@@ -252,7 +252,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
     });
 
     it('20: acente talebi INSERT (portal, claim yok) dolu saate her zaman alınır', async () => {
-      const D = cfDay(620);
+      const D = farDay(620);
       await newBk(sql, { boat: fx.alpha, date: D, start: '18:00', dur: 2 });
       const r = await newReq(D);
       expect((await sql`select status from agency_requests where id = ${r}::uuid`)[0]!.status).toBe('pending');
@@ -260,7 +260,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('21: crm_rest gölge oynatma: fin yetki hatası yok; çakışma 23P01 (yetki hatası değil)', async () => {
-    const D = cfDay(621);
+    const D = farDay(621);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const mine = await newBk(sql, { boat: fx.alpha, date: D, start: '14:00', dur: 2 });
     const noFinPerm = (o: any) => expect(String(o.error?.message ?? '')).not.toMatch(/permission denied/);
@@ -282,7 +282,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('23: eşzamanlılık: aynı teknede çakışan iki INSERT → tam biri başarılı, diğeri 23P01', async () => {
-    const D = cfDay(623);
+    const D = farDay(623);
     const b2 = await openPg(2);
     try {
       const ins = (db: postgres.Sql, hold: boolean) => commitAs(db, fx.u.sa, async (tx) => {
@@ -353,7 +353,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
   });
 
   it('26: liste ve çözüm: SA hepsi; ALPHA ortağı yalnız ALPHA; kaptan red; çözüm tek sefer; BETA ortağı ALPHA satırını çözemez', async () => {
-    const D = cfDay(626);
+    const D = farDay(626);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const sa = await newBk(sql, { boat: fx.alpha, date: D, start: '11:00', dur: 2, guest: 'FX CF LİSTE' });
     await newBk(sql, { boat: fx.beta, date: D, start: '10:00', dur: 2 });
@@ -400,7 +400,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 çakışma bekçisi 0033 (gerçek PG)', () 
 
   it('22: F1 ile birlikte: eşitlemeyle açılmış çakışan taslağa fin.collect geçer (taslak → onaylı değişiklik değil)', async () => {
     installFin(true);   // son test: afterAll önce F3'ü sonra F1'i kaldırır (0029 down F3 kuruluyken durur)
-    const D = cfDay(622);
+    const D = farDay(622);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const d = await newBk(sql, { boat: fx.alpha, date: D, start: '11:00', dur: 2, status: 'draft' });
     expect(openFlags(d)).toHaveLength(1);

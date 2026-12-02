@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { PG_URL, openPg } from './docs-pg-helpers.js';
 import { suJson } from './owner-pg-helpers.js';
 import { FIN_PG_ENABLED, loadFinFx, type FinFx } from './fin-pg-helpers.js';
-import { installConflict, uninstallConflict, cfDay, newBk, clearBuffers } from './fin-conflict-helpers.js';
+import { installConflict, uninstallConflict, farDay, newBk, clearBuffers } from './fin-conflict-helpers.js';
 
 const H = vi.hoisted(() => ({ fetch: null as null | ((r: Request) => Promise<Response>) }));
 vi.mock('../load-env.js', () => ({}));
@@ -82,7 +82,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 uçtan uca (server.ts + PG, FIN_CONFLICT=on
   it('status conflict=true; check 200; override kaptan 403 + Türkçe mesaj + ret kaydı; ayarlar ortak 403, SA 200', async () => {
     const s = await call('GET', '/functions/v1/fin/status', fx.u.crew, 'crew');
     expect([s.status, s.body.conflict, s.body.ledger]).toEqual([200, true, false]);
-    const D = cfDay(801);
+    const D = farDay(801);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2, guest: 'FX CF API GİZLİ' });
     const c = await call('POST', '/functions/v1/fin/conflict/check', fx.u.captain, 'captain',
       { boat_id: fx.alpha, date: D, start_time: '11:00', duration_hours: 1 });
@@ -103,7 +103,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 uçtan uca (server.ts + PG, FIN_CONFLICT=on
   });
 
   it('REST PATCH çakışan saat → 400 rest_error + Türkçe mesaj (500 değil); yetki hatası değil', async () => {
-    const D = cfDay(802);
+    const D = farDay(802);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const x = await newBk(sql, { boat: fx.alpha, date: D, start: '14:00', dur: 2 });
     const n = logs.length;
@@ -123,7 +123,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 uçtan uca (server.ts + PG, FIN_CONFLICT=on
   });
 
   it('RPC approve_booking çakışan → 400 rpc_error + aynı mesaj; ortağın izniyle 200', async () => {
-    const D = cfDay(803);
+    const D = farDay(803);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const req = await newBk(sql, { boat: fx.alpha, date: D, start: '11:00', dur: 1, approval: 'pending', status: 'draft' });
     const r = await call('POST', '/rest/v1/rpc/approve_booking', fx.u.partner, 'partner', { p_id: req });
@@ -138,7 +138,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 uçtan uca (server.ts + PG, FIN_CONFLICT=on
   });
 
   it('RPC approve_agency_request (başka çakışma yok) → 200: API talep GUC\'unu kurdu (GUC\'suz DB\'de reddedilirdi)', async () => {
-    const D = cfDay(804);
+    const D = farDay(804);
     const [ag] = await sql`select id::text from agencies limit 1`;
     let agency = ag?.id as string | undefined;
     if (!agency) { agency = randomUUID(); await sql`insert into agencies(id, name) values (${agency}::uuid, 'FX CF Acente')`; }
@@ -152,7 +152,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 uçtan uca (server.ts + PG, FIN_CONFLICT=on
   });
 
   it('Google içe aktarma: çakışan satır kaydedilir ve işaretlenir (source import)', async () => {
-    const D = cfDay(805);
+    const D = farDay(805);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     const ev = `fx-cf-${randomUUID()}`;
     const r = await call('POST', '/functions/v1/google-calendar-import', fx.u.partner, 'partner', { imports: [{

@@ -10,7 +10,7 @@ import type postgres from 'postgres';
 import { openPg } from './docs-pg-helpers.js';
 import { FIN_PG_ENABLED, loadFinFx, type FinFx } from './fin-pg-helpers.js';
 import {
-  installConflict, uninstallConflict, cfDay, newBk, cfCall, setBuffer, clearBuffers, newProduct,
+  installConflict, uninstallConflict, farDay, newBk, cfCall, setBuffer, clearBuffers, newProduct,
 } from './fin-conflict-helpers.js';
 
 describe.skipIf(!FIN_PG_ENABLED)('F3 find_conflicts / nearest_free / conflict_check (gerçek PG, 0032)', () => {
@@ -39,7 +39,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 find_conflicts / nearest_free / conflict_ch
   const next = (d: string) => new Date(Date.parse(`${d}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
 
   it('1–3: uç uca ve tampon sınırı (B=0 uç uca geçer; B=15: 12:14 engel, 12:15 serbest; önce 09:45 bitiş serbest)', async () => {
-    const D = cfDay(501);
+    const D = farDay(501);
     const a = await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2 });
     await setBuffer(sql, fx.u.sa, null, null, 0);
     expect(await find(fx.alpha, D, '12:00', 2)).toEqual([]);
@@ -52,7 +52,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 find_conflicts / nearest_free / conflict_ch
   });
 
   it('4–5: gece yarısını geçen tur (D 23:00 + 3 sa); ertesi gün ve önceki akşam, tampon 15', async () => {
-    const D = cfDay(503);
+    const D = farDay(503);
     const D1 = next(D);
     await newBk(sql, { boat: fx.alpha, date: D, start: '23:00', dur: 3 });
     const h = await find(fx.alpha, D1, '01:00', 1);
@@ -65,19 +65,19 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 find_conflicts / nearest_free / conflict_ch
   });
 
   it('6–7: ürün tamponu (ALPHA,P2)=60; iki turun büyüğü (simetrik)', async () => {
-    const D = cfDay(505);
+    const D = farDay(505);
     await setBuffer(sql, fx.u.sa, fx.alpha, p2, 60);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2, product: p1 });
     const r1 = await find(fx.alpha, D, '12:30', 2, { product: p2 });
     expect(r1.map((r) => r.buffer_min)).toEqual([60]);
     expect(await find(fx.alpha, D, '12:30', 2, { product: p1 })).toEqual([]);
-    const E = cfDay(506);
+    const E = farDay(506);
     await newBk(sql, { boat: fx.alpha, date: E, start: '10:00', dur: 2, product: p2 });
     expect((await find(fx.alpha, E, '12:30', 2, { product: p1 })).map((r) => r.buffer_min)).toEqual([60]);
   });
 
   it('8: boat_busy_slots (manual) → source manual, tentative false', async () => {
-    const D = cfDay(507);
+    const D = farDay(507);
     const id = randomUUID();
     await sql`insert into boat_busy_slots(id, boat_id, date, start_time, end_time, source) values (${id}::uuid, ${fx.beta}::uuid, ${D}::date, '14:00', '16:00', 'manual')`;
     const h = await find(fx.beta, D, '15:00', 1);
@@ -85,7 +85,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 find_conflicts / nearest_free / conflict_ch
   });
 
   it('9: bekleyen acente talebi → agency_request (kesin değil); hariç tutulunca ve converted olunca yok', async () => {
-    const D = cfDay(508);
+    const D = farDay(508);
     const [ag] = await sql`select id::text from agencies limit 1`;
     let agency = ag?.id as string | undefined;
     if (!agency) {
@@ -102,11 +102,11 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 find_conflicts / nearest_free / conflict_ch
   });
 
   it('10: saatsiz (tam gün) rezervasyon: aynı gün çakışır; önceki günden taşan tur çakışır; tam günde B=0', async () => {
-    const D = cfDay(510);
+    const D = farDay(510);
     await newBk(sql, { boat: fx.beta, date: D, start: null, dur: null });
     await setBuffer(sql, fx.u.sa, null, null, 15);
     expect((await find(fx.beta, D, '10:00', 2)).map((r) => r.all_day)).toEqual([true]);
-    const prev = cfDay(509);
+    const prev = farDay(509);
     expect((await find(fx.beta, prev, '22:00', 3)).length).toBe(1);
     expect(await find(fx.beta, prev, '21:00', 2)).toEqual([]);   // 23:00 biter; tam günde tampon 0
     // aday tam gün: aynı gün her şey çakışır
@@ -114,17 +114,17 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 find_conflicts / nearest_free / conflict_ch
   });
 
   it('11–12: taslak tentative; iptal ve reddedilmiş sayılmaz', async () => {
-    const D = cfDay(512);
+    const D = farDay(512);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2, status: 'draft' });
     expect(await find(fx.alpha, D, '11:00', 1)).toMatchObject([{ tentative: true }]);
-    const E = cfDay(513);
+    const E = farDay(513);
     await newBk(sql, { boat: fx.alpha, date: E, start: '10:00', dur: 2, status: 'cancelled' });
     await newBk(sql, { boat: fx.alpha, date: E, start: '10:00', dur: 2, approval: 'rejected' });
     expect(await find(fx.alpha, E, '10:00', 2)).toEqual([]);
   });
 
   it('13: süre boş → teknenin varsayılanı (FX-ALPHA 4 sa) hem satırda hem adayda', async () => {
-    const D = cfDay(514);
+    const D = farDay(514);
     const dflt = Number((await sql`select default_duration_hours::float8 as d from boats where id = ${fx.alpha}::uuid`)[0]!.d);
     expect(dflt).toBe(4);
     await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: null });
@@ -135,12 +135,12 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 find_conflicts / nearest_free / conflict_ch
   });
 
   it('14: Google kendi kopyası: eski satır kopyayı kapsıyor → kendisi yok; p_own_google adayın kopyasını atlar', async () => {
-    const D = cfDay(515);
+    const D = farDay(515);
     const e = await newBk(sql, { boat: fx.alpha, date: D, start: '10:00', dur: 2, google_event_id: `fx-cf-${randomUUID()}` });
     await sql`insert into boat_busy_slots(boat_id, date, start_time, end_time, source) values (${fx.alpha}::uuid, ${D}::date, '10:00', '12:00', 'google')`;
     expect(await find(fx.alpha, D, '10:00', 3, { exclude: e })).toEqual([]);
     // Saat değişmiş aday (E 10:00 → 10:00, süre 1): app_busy_source E'yi (eski satır) hariç tutar ama slot kapsanıyor.
-    const F = cfDay(516);
+    const F = farDay(516);
     await sql`insert into boat_busy_slots(boat_id, date, start_time, end_time, source) values (${fx.alpha}::uuid, ${F}::date, '09:00', '11:00', 'google')`;
     expect((await find(fx.alpha, F, '09:00', 2)).map((r) => r.source)).toEqual(['google']);
     expect(await find(fx.alpha, F, '09:00', 2, { own: true })).toEqual([]);
@@ -149,20 +149,20 @@ describe.skipIf(!FIN_PG_ENABLED)('F3 find_conflicts / nearest_free / conflict_ch
 
   it('15–17: nearest_free: eşit uzaklıkta SONRAKİ; daha yakın önce; gün doluysa null', async () => {
     await setBuffer(sql, fx.u.sa, null, null, 15);
-    const D = cfDay(517);
+    const D = farDay(517);
     await newBk(sql, { boat: fx.beta, date: D, start: '10:00', dur: 2 });
     await newBk(sql, { boat: fx.beta, date: D, start: '12:15', dur: 1.75 });
     expect(await nearest(fx.beta, D, '11:00', 2)).toBe(`${D} 14:15`);
-    const E = cfDay(518);
+    const E = farDay(518);
     await newBk(sql, { boat: fx.beta, date: E, start: '10:00', dur: 2 });
     expect(await nearest(fx.beta, E, '11:30', 1)).toBe(`${E} 12:15`);
-    const F = cfDay(519);
+    const F = farDay(519);
     await newBk(sql, { boat: fx.beta, date: F, start: null, dur: null });
     expect(await nearest(fx.beta, F, '11:30', 1)).toBeNull();
   });
 
   it('18: conflict_check yetki: başka teknede ad ve id yok; SA görür; can_override kuralı (teknedeki ortak ataması)', async () => {
-    const D = cfDay(520);
+    const D = farDay(520);
     const b = await newBk(sql, { boat: fx.beta, date: D, start: '10:00', dur: 2, guest: 'FX CF GİZLİ' });
     const arg = { boat_id: fx.beta, date: D, start_time: '11:00', duration_hours: 1 };
     const crew = await cfCall(sql, fx.u.crew, 'conflict_check', arg);

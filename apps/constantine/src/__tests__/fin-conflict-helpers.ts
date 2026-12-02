@@ -27,8 +27,15 @@ export function uninstallConflict(): void {
   su(['-v', 'fin_drop_ok=1', '-f', f('0032_fin_conflict.down.sql')]);
 }
 
-/** Bu dosyaların gün ofseti (başka test dosyalarının rezervasyonlarıyla karışmasın). */
+/** İstanbul günü ± n (bugün, dün ve geçmiş senaryoları için). */
 export function cfDay(n: number): string { return istDay(n); }
+
+/**
+ * Koşu başına rastgele uzak gün tabanı: kümede önceki koşuların (ve başka dosyaların) rezervasyonları kalır; aynı sabit
+ * günü kullanan ikinci koşu kendi eski satırlarıyla çakışırdı. Dosya başına ayrı modül örneği → ayrı taban.
+ */
+const FAR_BASE = 2000 + Math.floor(Math.random() * 30000);
+export function farDay(n: number): string { return istDay(FAR_BASE + n); }
 
 export interface Bk {
   boat: string; date: string; start?: string | null; dur?: number | null; product?: string | null; status?: string;
