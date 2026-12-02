@@ -1,0 +1,193 @@
+/**
+ * SPEC-FIN §2.3, §4.9; PARCA-1 §4 — /functions/v1/fin/* uçları. Yalnız en az bir FIN_* dilimi açıkken kaydedilir
+ * (server.ts, /functions/v1/:fn yakalayıcılarından ÖNCE; owner/* deseni). Kapalıyken hiçbiri yok (404 function_not_found).
+ *
+ * Her uç Bearer ister (yoksa 401). İşleyiciler istek bağlamında (claim = çağıran) fin.* fonksiyonunu çağırır; rol kuralı
+ * DB'de (fin.*: app_is_admin / app_boat_role). Yazmalar withRequestContext({userId, role, email, jwt, clientBatch}) içinde,
+ * böylece değişiklik geçmişi aktörü doğru görür. Log satırlarında kişisel veri yok (yalnız uç, rezervasyon uuid'i, süre).
+ */
+import type { Context, Hono } from 'hono';
+import { withRequestContext } from '../db.js';
+import { requireAuth, type AuthContext } from '../middleware.js';
+import { fnGateBypassesJwt } from '../fn-authz.js';
+import { clientBatchHeader } from '../rest.js';
+import { logDenied } from '../owner/denied.js';
+import type { FinFlags } from './flags.js';
+import { mapFinDbError } from './errors.js';
+import { movementsCsv, type FinCsvRow } from './csv.js';
+import {
+  parseCollect, parseReverse, parseAgency, parseClose, parseAdopt, parseMovementsQuery, type Parsed,
+} from './ledger.js';
+import { UUID_RE } from '../owner/flag.js';
+
+export const FIN_PREFIX = '/functions/v1/fin';
+
+export interface FinRouteOptions {
+  flags: FinFlags;
+  /** OWNER_LAYER açık mı: X-Client-Batch ve reddedilen bekçi denemesi kaydı yalnız o zaman. */
+  owner: boolean;
+}
+
+const UNAUTHORIZED = { error: 'unauthorized' } as const;
+const CSV_MAX_PAGES = 20;
+
+type Tx = any;
+
+function ctxOf(c: Context, auth: AuthContext, owner: boolean) {
+  const ctx: { userId: string; role: string; email: string; jwt: string; clientBatch?: string } =
+    { userId: auth.userId, role: auth.role, email: auth.email, jwt: auth.raw };
+  if (owner) {
+    const cb = clientBatchHeader(c.req.header('X-Client-Batch'));
+    if (cb) ctx.clientBatch = cb;
+  }
+  return ctx;
+}
+
+async function readJson(c: Context): Promise<unknown> {
+  try { return await c.req.json(); } catch { return undefined; }
+}
+
+function queryOf(c: Context): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of new URL(c.req.url).searchParams.entries()) out[k] = v;
+  return out;
+}
+
+const badRequest = (c: Context, field: string) => c.json({ error: 'bad_request', code: 'bad_request', field }, 400);
+
+/**
+ * Ortak çalıştırıcı: 401, istek bağlamı, hata eşlemesi, reddedilen bekçi kaydı, log satırı.
+ * `fn` başarıda {body, booking?} döner.
+ */
+async function run(
+  c: Context, endpoint: string, opts: FinRouteOptions,
+  fn: (tx: Tx, auth: AuthContext) => Promise<{ body: unknown; booking?: string | null; raw?: Response }>,
+): Promise<Response> {
+  const auth = requireAuth(c);
+  if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
+  const t0 = Date.now();
+  try {
+    const out = await withRequestContext(ctxOf(c, auth, opts.owner), (tx) => fn(tx, auth));
+    const b = typeof out.booking === 'string' && UUID_RE.test(out.booking) ? out.booking : '-';
+    console.log(`[fin] ${endpoint} ok booking=${b} ms=${Date.now() - t0}`);
+    if (out.raw) return out.raw;
+    return c.json(out.body as Record<string, unknown>);
+  } catch (e) {
+    const m = mapFinDbError(e);
+    if (m.status === 503) {
+      const code = String((e as { code?: unknown })?.code ?? 'unknown').slice(0, 5);
+      console.error(`[fin] ${endpoint} db_error code=${/^[0-9A-Z]{5}$/.test(code) ? code : 'unknown'}`);
+    } else {
+      console.warn(`[fin] ${endpoint} reject code=${String(m.body.code)} status=${m.status}`);
+    }
+    if (opts.owner && m.constraint && /^crm_guard_fin_/.test(m.constraint)) {
+      await logDenied(auth.userId, auth.role, 'fn', `fn:fin/${endpoint}`, m.constraint);
+    }
+    return c.json(m.body, m.status);
+  }
+}
+
+function withBody(c: Context, endpoint: string, opts: FinRouteOptions, parse: (b: unknown) => Parsed, sqlFn: string) {
+  return (async () => {
+    const auth = requireAuth(c);
+    if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
+    const p = parse(await readJson(c));
+    if (!p.ok) return badRequest(c, p.field);
+    return run(c, endpoint, opts, async (tx) => {
+      const rows = await tx.unsafe(`SELECT fin.${sqlFn}($1::text::jsonb) AS r`, [JSON.stringify(p.value)]);
+      const r = (rows[0]?.r ?? {}) as Record<string, unknown>;
+      const booking = typeof p.value.booking_id === 'string' ? p.value.booking_id
+        : ((r.movement as Record<string, unknown> | undefined)?.booking_id as string | undefined) ?? null;
+      return { body: r, booking };
+    });
+  })();
+}
+
+const onlySA = (c: Context, auth: AuthContext) => auth.role === 'super_admin' || fnGateBypassesJwt(c);
+
+export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
+  const P = FIN_PREFIX;
+  if (!opts.flags.any) return;
+
+  // Durum: her girişli ve DB'de aktif kullanıcı (yalnız yönetici değil). 0029 uygulanmamışsa ledger=false (FE eski ekranlarda kalır).
+  app.get(`${P}/status`, async (c) => {
+    const auth = requireAuth(c);
+    if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
+    try {
+      const rows = await withRequestContext(ctxOf(c, auth, false), (tx) => tx`
+        SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed`);
+      const s = (rows[0] ?? {}) as { active?: boolean; installed?: boolean };
+      if (s.active !== true) return c.json({ error: 'forbidden', code: 'inactive' }, 403);
+      return c.json({
+        ledger: opts.flags.ledger && s.installed === true,
+        conflict: false, cancel: false, fx: false, partnership: false, kasa: false, cutover: null,
+      });
+    } catch (e) {
+      const m = mapFinDbError(e);
+      return c.json(m.body, m.status);
+    }
+  });
+
+  if (!opts.flags.ledger) return;
+
+  app.get(`${P}/ledger`, async (c) => {
+    const id = new URL(c.req.url).searchParams.get('booking_id') ?? '';
+    if (!UUID_RE.test(id)) return badRequest(c, 'booking_id');
+    return run(c, 'ledger', opts, async (tx) => {
+      const rows = await tx`SELECT fin.ledger(${id.toLowerCase()}::uuid) AS r`;
+      return { body: rows[0]?.r ?? null, booking: id.toLowerCase() };
+    });
+  });
+
+  app.post(`${P}/collect`, (c) => withBody(c, 'collect', opts, parseCollect, 'collect'));
+  app.post(`${P}/reverse`, (c) => withBody(c, 'reverse', opts, parseReverse, 'reverse'));
+  app.post(`${P}/agency`, (c) => withBody(c, 'agency', opts, parseAgency, 'mark_agency'));
+  app.post(`${P}/close`, (c) => withBody(c, 'close', opts, parseClose, 'close_remaining'));
+
+  app.post(`${P}/adopt`, async (c) => {
+    const auth = requireAuth(c);
+    if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
+    if (!onlySA(c, auth)) return c.json({ error: 'forbidden', code: 'forbidden' }, 403);
+    return withBody(c, 'adopt', opts, parseAdopt, 'adopt');
+  });
+
+  app.get(`${P}/reconcile`, async (c) => {
+    const auth = requireAuth(c);
+    if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
+    if (!onlySA(c, auth)) return c.json({ error: 'forbidden', code: 'forbidden' }, 403);
+    return run(c, 'reconcile', opts, async (tx) => {
+      const rows = await tx`SELECT fin.reconcile() AS r`;
+      return { body: rows[0]?.r ?? null };
+    });
+  });
+
+  app.get(`${P}/movements`, async (c) => {
+    const q = queryOf(c);
+    const p = parseMovementsQuery(q);
+    if (!p.ok) return badRequest(c, p.field);
+    const csv = q.format === 'csv';
+    return run(c, csv ? 'movements.csv' : 'movements', opts, async (tx) => {
+      if (!csv) {
+        const rows = await tx`SELECT fin.movements(${JSON.stringify(p.value)}::text::jsonb) AS r`;
+        return { body: rows[0]?.r ?? null };
+      }
+      const all: FinCsvRow[] = [];
+      let cursor: string | null = null;
+      for (let i = 0; i < CSV_MAX_PAGES; i++) {
+        const arg: Record<string, unknown> = { ...p.value, limit: 500 };
+        if (cursor) arg.cursor = cursor;
+        const rows = await tx`SELECT fin.movements(${JSON.stringify(arg)}::text::jsonb) AS r`;
+        const r = (rows[0]?.r ?? {}) as { rows?: FinCsvRow[]; next_cursor?: string | null; from?: string; to?: string };
+        all.push(...(r.rows ?? []));
+        cursor = r.next_cursor ?? null;
+        if (!cursor) break;
+      }
+      const name = `hareketler-${String(p.value.from ?? 'ay')}-${String(p.value.to ?? 'bugun')}.csv`.replace(/[^a-z0-9._-]/gi, '_');
+      const raw = new Response(movementsCsv(all), {
+        status: 200,
+        headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${name}"` },
+      });
+      return { body: null, raw };
+    });
+  });
+}

@@ -74,6 +74,8 @@ import { mfaFlagOn, createMfa } from './mfa/index.js';
 import { ownerFlagOn, UUID_RE } from './owner/flag.js';
 import { registerOwnerRoutes } from './owner/routes.js';
 import { logDenied, ownerGuardConstraint } from './owner/denied.js';
+import { parseFinFlags } from './fin/flags.js';
+import { registerFinRoutes } from './fin/routes.js';
 import { clientBatchHeader } from './rest.js';
 import { writePasswordHash } from './auth.js';
 
@@ -89,6 +91,8 @@ export const app = new Hono();
 const MFA = mfaFlagOn(process.env) ? createMfa({ env: process.env, sql, buildUser: buildSupabaseUser }) : null;
 // SPEC-OWNER §2: OWNER_LAYER tanımsız/off → false (rota, FN_RULES anahtarı, sorgu, log, başlık yok); tanınmayan değer → throw.
 const OWNER = ownerFlagOn(process.env);
+// SPEC-FIN §2.2: FIN_* tanımsız/off → hepsi false (rota, FN_RULES anahtarı, sorgu, log yok); tanınmayan değer → throw.
+const FIN = parseFinFlags(process.env);
 app.use('*', logger());
 app.use('*', secureHeaders());
 app.use('*', cors({
@@ -387,6 +391,12 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
     if (!RPC_RE.test(n)) {
       return c.json({ message: `invalid rpc arg name: ${n}`, code: 'bad_request' }, 400);
     }
+  }
+  // SPEC-FIN §4.9, PARCA-1 §4.4: hareket kaydı açıkken eski tahsilat yazma RPC'leri durur (DB bekçisi ikinci kez durdurur).
+  // "Takibe al" (skip_collection follow_up) ve undo_skip_collection geçer. Bayrak kapalıyken bu blok hiç çalışmaz.
+  if (FIN.ledger && (fn === 'record_collection' || (fn === 'skip_collection' && params.p_reason === 'agency'))) {
+    console.warn(`[fin] rpc blocked fn=${fn}`);
+    return c.json({ message: 'Tahsilatlar artık hareket kaydında. Sayfayı yenileyin.', code: 'fin_ledger_active' }, 409);
   }
   const argList = argNames.map((n, i) => `"${n}" => $${i + 1}`).join(', ');
   const sqlText = `SELECT public."${fn}"(${argList}) AS result`;
@@ -717,6 +727,19 @@ app.post('/functions/v1/email-test', async (c) => {
 
 // SPEC-OWNER §4.4 "kayıt sırası": owner rotaları yakalayıcılardan ÖNCE (sonra kaydedilirse 404 function_not_found).
 if (OWNER) registerOwnerRoutes(app);
+// SPEC-FIN §2.3: fin rotaları da yakalayıcılardan ÖNCE ve yalnız en az bir FIN_* açıkken.
+if (FIN.any) registerFinRoutes(app, { flags: FIN, owner: OWNER });
+// SPEC-FIN §2.7 / PARCA-1 §4.5: açılışta bir kez drift sayısı (beklemeden; süreç durmaz).
+if (FIN.ledger) {
+  void Promise.resolve(sql`SELECT count(*)::int AS n FROM fin.drift()`).then(
+    (r) => {
+      const n = Number(r[0]?.n ?? 0);
+      if (n > 0) console.error(`[fin] drift=${n} (fin/reconcile; bu rezervasyonlarda collect/reverse 409 reconcile_required)`);
+      else console.log('[fin] drift=0');
+    },
+    () => console.error('[fin] 0029 uygulanmamış; fin uçları 503 döner'),
+  );
+}
 
 // Bilinmeyen /functions/v1/<fn> → temiz 404
 app.all('/functions/v1/:fn', (c) => c.json({

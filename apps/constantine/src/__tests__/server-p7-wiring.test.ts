@@ -200,6 +200,10 @@ describe('kayıt sırası ve rota↔kural (app.routes)', () => {
       names.add(seg);
     }
     expect(names.size).toBeGreaterThan(30);
+    // SPEC-FIN §2.3: FIN_* kapalıyken fin anahtarı da rotası da yok (açık hal: fin-server-on.test.ts — kural activeKnown,
+    // rotalar fnAuthz'den sonra ve yakalayıcıdan önce).
+    expect(FN_RULES.has('fin')).toBe(false);
+    expect(names.has('fin')).toBe(false);
     for (const n of names) expect(FN_RULES.has(n), `rota ${n} kuralsız`).toBe(true);
     for (const n of FN_RULES.keys()) {
       if (n === '') continue;                              // GET /functions/v1/ (liste)

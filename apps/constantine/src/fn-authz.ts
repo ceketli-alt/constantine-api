@@ -29,6 +29,7 @@
 import type { Context, MiddlewareHandler, Next } from 'hono';
 import { sql } from './db.js';
 import { ownerFlagOn } from './owner/flag.js';
+import { finAny } from './fin/flags.js';
 import { getRlsConfig, isEnforcedTable, reportGate, resetGateState } from './rls.js';
 import {
   getIdentity, identityErrorOutcome, reportIdentityError, ROLE_UNAVAILABLE_BODY, type Identity,
@@ -107,7 +108,9 @@ const RULE_GROUPS: Array<[RawRule, string[]]> = [
  * yok; enforce'ta da yakalayıcının 404 function_not_found'u (403 forbidden_fn değil). Modül yüklenirken bir kez kurulur.
  */
 export function buildFnRules(env: Record<string, string | undefined> = process.env): ReadonlyMap<string, RawRule> {
-  const groups: Array<[RawRule, string[]]> = ownerFlagOn(env) ? [...RULE_GROUPS, ['admin', ['owner']]] : RULE_GROUPS;
+  const groups: Array<[RawRule, string[]]> = ownerFlagOn(env) ? [...RULE_GROUPS, ['admin', ['owner']]] : [...RULE_GROUPS];
+  // SPEC-FIN §2.3: `fin` anahtarı YALNIZ en az bir FIN_* dilimi açıkken (owner deseni); alt rotanın rol kuralı işleyicide/DB'de.
+  if (finAny(env)) groups.push(['activeKnown', ['fin']]);
   return new Map(groups.flatMap(([rule, names]) => names.map((n) => [n, rule] as [string, RawRule])));
 }
 

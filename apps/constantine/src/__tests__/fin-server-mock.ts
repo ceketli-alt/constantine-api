@@ -1,0 +1,65 @@
+/**
+ * fin-server-off / fin-server-on testlerinin sahte DB'si (test dosyası DEĞİL). vi.hoisted içinden değil, dosyalar
+ * `H` nesnesini kendi vi.hoisted'ında `createFinServerMock()` ile kurar (vi.mock fabrikası hoisted değeri kullanır).
+ */
+export type Rec = Record<string, unknown>;
+
+export function createFinServerMock() {
+  const state = {
+    fetch: null as null | ((req: Request) => Promise<Response>),
+    globalSql: [] as Rec[],
+    wrc: [] as Array<{ ctx: any; trace: Rec[] }>,
+    denied: [] as unknown[][],
+    users: {} as Record<string, { role: string; active: boolean }>,
+    /** fin.<fn> çağrısının sonucu ya da atacağı hata */
+    finResult: { ok: true } as unknown,
+    finThrow: null as null | Rec,
+    installed: true,
+    movementsPages: [] as unknown[],
+  };
+  function fakeTx(ctx: any, trace: Rec[]) {
+    const tag: any = (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const text = strings.join('$?');
+      trace.push({ text, values });
+      if (/app_active_uid\(\) IS NOT NULL AS active/.test(text)) {
+        const u = state.users[String(ctx.userId)];
+        return Promise.resolve([{ active: !!u?.active, installed: state.installed }]);
+      }
+      if (/fin\.movements/.test(text)) {
+        if (state.finThrow) return Promise.reject(state.finThrow);
+        const page = state.movementsPages.length ? state.movementsPages.shift() : state.finResult;
+        return Promise.resolve([{ r: page }]);
+      }
+      if (/fin\.(ledger|reconcile)/.test(text)) {
+        if (state.finThrow) return Promise.reject(state.finThrow);
+        return Promise.resolve([{ r: state.finResult }]);
+      }
+      return Promise.resolve([]);
+    };
+    tag.unsafe = (text: string, params?: unknown[]) => {
+      trace.push({ unsafe: text, params });
+      if (/^\s*(SET|RESET|SAVEPOINT|ROLLBACK)/i.test(text)) return Promise.resolve([]);
+      if (/fin\./.test(text)) {
+        if (state.finThrow) return Promise.reject(state.finThrow);
+        return Promise.resolve([{ r: state.finResult }]);
+      }
+      return Promise.resolve([{ result: null }]);
+    };
+    return tag;
+  }
+  const globalSql: any = (strings: TemplateStringsArray, ...values: unknown[]) => {
+    const text = strings.join('$?');
+    state.globalSql.push({ text, values });
+    const u = state.users[String(values[0])];
+    if (/audit\.log_denied/.test(text)) { state.denied.push(values); return Promise.resolve([]); }
+    if (/fin\.drift/.test(text)) return Promise.resolve([{ n: 0 }]);
+    if (/boat_assignments/.test(text)) return Promise.resolve(u ? [{ role: u.role, active: u.active, sva: false, asg: [] }] : []);
+    if (/FROM profiles/.test(text)) return Promise.resolve(u ? [{ role: u.role }] : []);
+    return Promise.resolve([]);
+  };
+  globalSql.unsafe = () => Promise.resolve([]);
+  globalSql.json = (v: unknown) => ({ __json: v });
+  globalSql.begin = async (fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx({}, []));
+  globalSql.end = async () => {};
+  return { state, fakeTx, globalSql };
+}
