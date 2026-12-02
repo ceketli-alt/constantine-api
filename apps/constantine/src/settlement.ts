@@ -80,6 +80,256 @@ async function requireSettlementAccess(c: Context): Promise<{ userId: string } |
   return { userId: auth.userId };
 }
 
+/** Hesaplaşma girdisi: handleSettlementSnapshot'un üç sorgusunun satırları (sıra sorgudaki gibi). */
+export interface SettlementInput {
+  start: string;
+  end: string;
+  bookings: any[];
+  expenses: any[];
+  transactions: any[];
+}
+
+/**
+ * Hesaplaşma hesabı, saf (DB yok). SPEC-FIN §3 (F0): gövde handleSettlementSnapshot'tan birebir taşındı;
+ * işleyici yalnız sorgu + bu çağrı. Dönüş, uç noktanın JSON gövdesidir. Altın test: settlement-golden.test.ts.
+ */
+export function computeSettlement(input: SettlementInput) {
+  const { start, end, bookings, expenses, transactions } = input;
+
+  // ─────── HESAPLAMA ───────
+
+  // Acente-collected hariç bizim tahsil edebileceğimiz turlar
+  const ourBookings = bookings.filter((b) => b.payment_method !== 'agency_collected');
+  const paidBookings = ourBookings.filter((b) => b.payment_status === 'paid');
+
+  const gross_revenue_try = paidBookings.reduce(
+    (s, b) => s + Number(b.our_share_try || 0),
+    0,
+  );
+  const expense_try = expenses.reduce(
+    (s, e) => s + Number(e.amount_try || 0),
+    0,
+  );
+  const net_profit_try = gross_revenue_try - expense_try;
+
+  // Referans bilgi: acente kanalıyla giden hacim
+  const agency_volume_try = bookings
+    .filter((b) => b.payment_method === 'agency_collected')
+    .reduce((s, b) => s + Number(b.total_price_try || 0), 0);
+
+  // Kâr payı dağılımı
+  const profit_share = SETTLEMENT_PARTNERS.map((p) => ({
+    partner_id: p.id,
+    name: p.name,
+    pct: p.pct,
+    amount_try: round2(net_profit_try * (p.pct / 100)),
+  }));
+
+  // Cebine giren — sadece PAID bookings üzerinden
+  type CollectorPart = { collector_id: string; amount: number; kind: string; booking_id: string };
+  function collectorParts(b: any): CollectorPart[] {
+    const total = Number(b.total_price_try || 0);
+    const ourShare = Number(b.our_share_try || 0);
+    const ratio = total > 0 ? ourShare / total : 1;  // total=0 → tüm tahsilat bizim payımız
+    const exch = Number(b.exchange_rate || 1);
+    const depositOrig = Number(b.deposit_amount || 0);
+    const depositTry = depositOrig * exch;
+
+    const parts: CollectorPart[] = [];
+
+    // Kapora parçası (acente kapora değilse)
+    if (
+      depositTry > 0 &&
+      b.deposit_collector_id &&
+      b.deposit_method !== 'agency_collected'
+    ) {
+      const remapped = normalizeToPartner(b.deposit_collector_id);
+      if (remapped) {
+        parts.push({
+          collector_id: remapped,
+          amount: depositTry * ratio,
+          kind: 'deposit',
+          booking_id: b.id,
+        });
+      }
+    }
+
+    // Kalan / tam ödeme parçası
+    const remainingOurShare = Math.max(0, ourShare - depositTry * ratio);
+    if (remainingOurShare > 0) {
+      const collector = b.remaining_collector || b.payment_collector_id;
+      const method = b.remaining_method || b.payment_method;
+      if (collector && method !== 'agency_collected') {
+        const remapped = normalizeToPartner(collector);
+        if (remapped) {
+          parts.push({
+            collector_id: remapped,
+            amount: remainingOurShare,
+            kind: 'remaining',
+            booking_id: b.id,
+          });
+        }
+      }
+    }
+
+    return parts;
+  }
+
+  const allCollectorParts = paidBookings.flatMap(collectorParts);
+
+  // Partner detayları — herkes aynı format, kasa kavramı yok
+  const partners = SETTLEMENT_PARTNERS.map((p) => {
+    const partnerShare =
+      profit_share.find((ps) => ps.partner_id === p.id)?.amount_try ?? 0;
+
+    const collected = allCollectorParts
+      .filter((c) => c.collector_id === p.id)
+      .reduce((s, c) => s + c.amount, 0);
+    // expense: 3 ortak dışındaki kullanıcıların kayıtları Caner'e remap edilir
+    const expense_paid = expenses
+      .filter((e) => normalizeToPartner(e.created_by) === p.id)
+      .reduce((s, e) => s + Number(e.amount_try || 0), 0);
+
+    // Bu ortağın aldığı transferler (payee) ve verdiği transferler (payer)
+    const received_from_partners = transactions
+      .filter((t) => t.payee_id === p.id)
+      .reduce((s, t) => s + Number(t.amount_try || 0), 0);
+    const paid_to_partners = transactions
+      .filter((t) => t.payer_id === p.id)
+      .reduce((s, t) => s + Number(t.amount_try || 0), 0);
+
+    const earned = partnerShare + expense_paid;
+    // balance > 0 → ALACAK (bu ortağa ödeme yapılmalı)
+    // balance < 0 → BORÇ (bu ortak başkasına ödeme yapmalı)
+    const balance =
+      earned
+      - collected
+      - received_from_partners
+      + paid_to_partners;
+
+    return {
+      partner_id: p.id,
+      name: p.name,
+      pct: p.pct,
+      profit_share_try: round2(partnerShare),
+      expense_paid_from_pocket_try: round2(expense_paid),
+      collected_to_pocket_try: round2(collected),
+      earned_try: round2(earned),
+      received_from_partners_try: round2(received_from_partners),
+      paid_to_partners_try: round2(paid_to_partners),
+      balance_try: round2(balance),
+      // 3-ortak-dışı (kaptan/crew) tahsilat ve giderler bu ortağa remap edilir (normalizeToPartner → CANER_ID).
+      // Frontend "Cebine giren"/"Cebinden harcadığı" linkinde remap grubunu Collections/Expenses'e taşımak için.
+      absorbs_unassigned: p.id === CANER_ID,
+    };
+  });
+
+  // Önerilen transferler — greedy: borçluyu alacaklıya öde
+  type SuggestedTransfer = {
+    from: string;
+    from_name: string;
+    to: string;
+    to_name: string;
+    amount_try: number;
+  };
+  const suggested_transfers: SuggestedTransfer[] = (() => {
+    const creditors = partners
+      .filter((p) => p.balance_try > 0.01)
+      .map((p) => ({ id: p.partner_id, name: p.name, remaining: p.balance_try }))
+      .sort((a, b) => b.remaining - a.remaining);
+    const debtors = partners
+      .filter((p) => p.balance_try < -0.01)
+      .map((p) => ({ id: p.partner_id, name: p.name, remaining: -p.balance_try }))
+      .sort((a, b) => b.remaining - a.remaining);
+
+    const out: SuggestedTransfer[] = [];
+    let i = 0, j = 0;
+    while (i < debtors.length && j < creditors.length) {
+      // Guard üstte (i/j < length) garanti veriyor; TS noUncheckedIndexedAccess yine de
+      // T|undefined dönüyor — non-null assertion ile narrow.
+      const d = debtors[i]!;
+      const c = creditors[j]!;
+      const amt = Math.min(d.remaining, c.remaining);
+      if (amt > 0.01) {
+        out.push({
+          from: d.id, from_name: d.name,
+          to: c.id, to_name: c.name,
+          amount_try: round2(amt),
+        });
+      }
+      d.remaining -= amt;
+      c.remaining -= amt;
+      if (d.remaining < 0.01) i++;
+      if (c.remaining < 0.01) j++;
+    }
+    return out;
+  })();
+
+  // Tahsil edilmeyenler — "kalan = bizim pay − kapora bizim payı"
+  const unpaid_bookings = ourBookings
+    .filter((b) => b.payment_status !== 'paid')
+    .map((b) => {
+      const total = Number(b.total_price_try || 0);
+      const ourShare = Number(b.our_share_try || 0);
+      const exch = Number(b.exchange_rate || 1);
+      const depositOrig = Number(b.deposit_amount || 0);
+      const depositTry = depositOrig * exch;
+      // Kapora bizim payımıza ne kadar düştü
+      const ratio = total > 0 ? ourShare / total : 1;
+      const depositOurShareTry = b.deposit_method === 'agency_collected' ? 0 : depositTry * ratio;
+      const remainingOurShareTry = Math.max(0, ourShare - depositOurShareTry);
+      return {
+        id: b.id,
+        date: asIso(b.date),
+        guest_name: b.guest_name,
+        contact: b.contact,
+        pax: Number(b.adult || 0) + Number(b.child || 0) + Number(b.infant || 0),
+        currency: b.currency,
+        total_original: Number(b.total_price || 0),
+        total_try: round2(total),
+        our_share_try: round2(ourShare),
+        deposit_amount_original: depositOrig,
+        deposit_try: round2(depositTry),
+        deposit_our_share_try: round2(depositOurShareTry),
+        remaining_try: round2(remainingOurShareTry),
+        payment_status: b.payment_status,
+        payment_method: b.payment_method,
+        deposit_method: b.deposit_method,
+        remaining_due_date: asIso(b.remaining_due_date),
+        remaining_method: b.remaining_method,
+        notes: b.notes,
+      };
+    });
+
+  return {
+    period: { start, end, boat: 'CONSTANTINE' },
+    summary: {
+      gross_revenue_try: round2(gross_revenue_try),
+      expense_try: round2(expense_try),
+      net_profit_try: round2(net_profit_try),
+      agency_volume_try: round2(agency_volume_try),
+      paid_booking_count: paidBookings.length,
+      unpaid_booking_count: unpaid_bookings.length,
+      total_booking_count: bookings.length,
+      expense_count: expenses.length,
+    },
+    profit_share,
+    partners,
+    suggested_transfers,
+    unpaid_bookings,
+    transactions: transactions.map((t) => ({
+      id: t.id,
+      payer_id: t.payer_id,
+      payer_name: t.payer_name,
+      payee_id: t.payee_id,
+      payee_name: t.payee_name,
+      amount_try: Number(t.amount_try),
+      occurred_at: asIso(t.occurred_at),
+      note: t.note,
+    })),
+  };
+}
+
 export async function handleSettlementSnapshot(c: Context) {
   try {
     const access = await requireSettlementAccess(c);
@@ -141,238 +391,7 @@ export async function handleSettlementSnapshot(c: Context) {
       ORDER BY pt.occurred_at ASC
     `;
 
-    // ─────── HESAPLAMA ───────
-
-    // Acente-collected hariç bizim tahsil edebileceğimiz turlar
-    const ourBookings = bookings.filter((b) => b.payment_method !== 'agency_collected');
-    const paidBookings = ourBookings.filter((b) => b.payment_status === 'paid');
-
-    const gross_revenue_try = paidBookings.reduce(
-      (s, b) => s + Number(b.our_share_try || 0),
-      0,
-    );
-    const expense_try = expenses.reduce(
-      (s, e) => s + Number(e.amount_try || 0),
-      0,
-    );
-    const net_profit_try = gross_revenue_try - expense_try;
-
-    // Referans bilgi: acente kanalıyla giden hacim
-    const agency_volume_try = bookings
-      .filter((b) => b.payment_method === 'agency_collected')
-      .reduce((s, b) => s + Number(b.total_price_try || 0), 0);
-
-    // Kâr payı dağılımı
-    const profit_share = SETTLEMENT_PARTNERS.map((p) => ({
-      partner_id: p.id,
-      name: p.name,
-      pct: p.pct,
-      amount_try: round2(net_profit_try * (p.pct / 100)),
-    }));
-
-    // Cebine giren — sadece PAID bookings üzerinden
-    type CollectorPart = { collector_id: string; amount: number; kind: string; booking_id: string };
-    function collectorParts(b: any): CollectorPart[] {
-      const total = Number(b.total_price_try || 0);
-      const ourShare = Number(b.our_share_try || 0);
-      const ratio = total > 0 ? ourShare / total : 1;  // total=0 → tüm tahsilat bizim payımız
-      const exch = Number(b.exchange_rate || 1);
-      const depositOrig = Number(b.deposit_amount || 0);
-      const depositTry = depositOrig * exch;
-
-      const parts: CollectorPart[] = [];
-
-      // Kapora parçası (acente kapora değilse)
-      if (
-        depositTry > 0 &&
-        b.deposit_collector_id &&
-        b.deposit_method !== 'agency_collected'
-      ) {
-        const remapped = normalizeToPartner(b.deposit_collector_id);
-        if (remapped) {
-          parts.push({
-            collector_id: remapped,
-            amount: depositTry * ratio,
-            kind: 'deposit',
-            booking_id: b.id,
-          });
-        }
-      }
-
-      // Kalan / tam ödeme parçası
-      const remainingOurShare = Math.max(0, ourShare - depositTry * ratio);
-      if (remainingOurShare > 0) {
-        const collector = b.remaining_collector || b.payment_collector_id;
-        const method = b.remaining_method || b.payment_method;
-        if (collector && method !== 'agency_collected') {
-          const remapped = normalizeToPartner(collector);
-          if (remapped) {
-            parts.push({
-              collector_id: remapped,
-              amount: remainingOurShare,
-              kind: 'remaining',
-              booking_id: b.id,
-            });
-          }
-        }
-      }
-
-      return parts;
-    }
-
-    const allCollectorParts = paidBookings.flatMap(collectorParts);
-
-    // Partner detayları — herkes aynı format, kasa kavramı yok
-    const partners = SETTLEMENT_PARTNERS.map((p) => {
-      const partnerShare =
-        profit_share.find((ps) => ps.partner_id === p.id)?.amount_try ?? 0;
-
-      const collected = allCollectorParts
-        .filter((c) => c.collector_id === p.id)
-        .reduce((s, c) => s + c.amount, 0);
-      // expense: 3 ortak dışındaki kullanıcıların kayıtları Caner'e remap edilir
-      const expense_paid = expenses
-        .filter((e) => normalizeToPartner(e.created_by) === p.id)
-        .reduce((s, e) => s + Number(e.amount_try || 0), 0);
-
-      // Bu ortağın aldığı transferler (payee) ve verdiği transferler (payer)
-      const received_from_partners = transactions
-        .filter((t) => t.payee_id === p.id)
-        .reduce((s, t) => s + Number(t.amount_try || 0), 0);
-      const paid_to_partners = transactions
-        .filter((t) => t.payer_id === p.id)
-        .reduce((s, t) => s + Number(t.amount_try || 0), 0);
-
-      const earned = partnerShare + expense_paid;
-      // balance > 0 → ALACAK (bu ortağa ödeme yapılmalı)
-      // balance < 0 → BORÇ (bu ortak başkasına ödeme yapmalı)
-      const balance =
-        earned
-        - collected
-        - received_from_partners
-        + paid_to_partners;
-
-      return {
-        partner_id: p.id,
-        name: p.name,
-        pct: p.pct,
-        profit_share_try: round2(partnerShare),
-        expense_paid_from_pocket_try: round2(expense_paid),
-        collected_to_pocket_try: round2(collected),
-        earned_try: round2(earned),
-        received_from_partners_try: round2(received_from_partners),
-        paid_to_partners_try: round2(paid_to_partners),
-        balance_try: round2(balance),
-        // 3-ortak-dışı (kaptan/crew) tahsilat ve giderler bu ortağa remap edilir (normalizeToPartner → CANER_ID).
-        // Frontend "Cebine giren"/"Cebinden harcadığı" linkinde remap grubunu Collections/Expenses'e taşımak için.
-        absorbs_unassigned: p.id === CANER_ID,
-      };
-    });
-
-    // Önerilen transferler — greedy: borçluyu alacaklıya öde
-    type SuggestedTransfer = {
-      from: string;
-      from_name: string;
-      to: string;
-      to_name: string;
-      amount_try: number;
-    };
-    const suggested_transfers: SuggestedTransfer[] = (() => {
-      const creditors = partners
-        .filter((p) => p.balance_try > 0.01)
-        .map((p) => ({ id: p.partner_id, name: p.name, remaining: p.balance_try }))
-        .sort((a, b) => b.remaining - a.remaining);
-      const debtors = partners
-        .filter((p) => p.balance_try < -0.01)
-        .map((p) => ({ id: p.partner_id, name: p.name, remaining: -p.balance_try }))
-        .sort((a, b) => b.remaining - a.remaining);
-
-      const out: SuggestedTransfer[] = [];
-      let i = 0, j = 0;
-      while (i < debtors.length && j < creditors.length) {
-        // Guard üstte (i/j < length) garanti veriyor; TS noUncheckedIndexedAccess yine de
-        // T|undefined dönüyor — non-null assertion ile narrow.
-        const d = debtors[i]!;
-        const c = creditors[j]!;
-        const amt = Math.min(d.remaining, c.remaining);
-        if (amt > 0.01) {
-          out.push({
-            from: d.id, from_name: d.name,
-            to: c.id, to_name: c.name,
-            amount_try: round2(amt),
-          });
-        }
-        d.remaining -= amt;
-        c.remaining -= amt;
-        if (d.remaining < 0.01) i++;
-        if (c.remaining < 0.01) j++;
-      }
-      return out;
-    })();
-
-    // Tahsil edilmeyenler — "kalan = bizim pay − kapora bizim payı"
-    const unpaid_bookings = ourBookings
-      .filter((b) => b.payment_status !== 'paid')
-      .map((b) => {
-        const total = Number(b.total_price_try || 0);
-        const ourShare = Number(b.our_share_try || 0);
-        const exch = Number(b.exchange_rate || 1);
-        const depositOrig = Number(b.deposit_amount || 0);
-        const depositTry = depositOrig * exch;
-        // Kapora bizim payımıza ne kadar düştü
-        const ratio = total > 0 ? ourShare / total : 1;
-        const depositOurShareTry = b.deposit_method === 'agency_collected' ? 0 : depositTry * ratio;
-        const remainingOurShareTry = Math.max(0, ourShare - depositOurShareTry);
-        return {
-          id: b.id,
-          date: asIso(b.date),
-          guest_name: b.guest_name,
-          contact: b.contact,
-          pax: Number(b.adult || 0) + Number(b.child || 0) + Number(b.infant || 0),
-          currency: b.currency,
-          total_original: Number(b.total_price || 0),
-          total_try: round2(total),
-          our_share_try: round2(ourShare),
-          deposit_amount_original: depositOrig,
-          deposit_try: round2(depositTry),
-          deposit_our_share_try: round2(depositOurShareTry),
-          remaining_try: round2(remainingOurShareTry),
-          payment_status: b.payment_status,
-          payment_method: b.payment_method,
-          deposit_method: b.deposit_method,
-          remaining_due_date: asIso(b.remaining_due_date),
-          remaining_method: b.remaining_method,
-          notes: b.notes,
-        };
-      });
-
-    return c.json({
-      period: { start, end, boat: 'CONSTANTINE' },
-      summary: {
-        gross_revenue_try: round2(gross_revenue_try),
-        expense_try: round2(expense_try),
-        net_profit_try: round2(net_profit_try),
-        agency_volume_try: round2(agency_volume_try),
-        paid_booking_count: paidBookings.length,
-        unpaid_booking_count: unpaid_bookings.length,
-        total_booking_count: bookings.length,
-        expense_count: expenses.length,
-      },
-      profit_share,
-      partners,
-      suggested_transfers,
-      unpaid_bookings,
-      transactions: transactions.map((t) => ({
-        id: t.id,
-        payer_id: t.payer_id,
-        payer_name: t.payer_name,
-        payee_id: t.payee_id,
-        payee_name: t.payee_name,
-        amount_try: Number(t.amount_try),
-        occurred_at: asIso(t.occurred_at),
-        note: t.note,
-      })),
-    });
+    return c.json(computeSettlement({ start, end, bookings, expenses, transactions }));
   } catch (e: any) {
     console.error('settlement-snapshot error:', e);
     return c.json({ error: e?.message || 'snapshot error' }, 500);
