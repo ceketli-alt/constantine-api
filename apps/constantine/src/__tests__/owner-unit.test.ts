@@ -109,6 +109,9 @@ describe('hata eşlemesi (PG iç adları sızmaz)', () => {
   it('ownerGuardConstraint yalnız 42501 + crm_guard_owner_*', () => {
     expect(ownerGuardConstraint({ code: '42501', constraint_name: 'crm_guard_owner_role' })).toBe('crm_guard_owner_role');
     expect(ownerGuardConstraint({ code: '42501', constraint_name: 'crm_guard_profiles' })).toBeNull();
+    // SPEC-FIN §2.5: finans bekçileri de ret listesine düşer; crm_guard_bookings_* düşmez
+    expect(ownerGuardConstraint({ code: '42501', constraint_name: 'crm_guard_fin_ledger' })).toBe('crm_guard_fin_ledger');
+    expect(ownerGuardConstraint({ code: '42501', constraint_name: 'crm_guard_bookings_q2_columns' })).toBeNull();
     expect(ownerGuardConstraint({ code: '23505', constraint_name: 'crm_guard_owner_role' })).toBeNull();
     expect(ownerGuardConstraint(null)).toBeNull();
   });

@@ -1,0 +1,75 @@
+/**
+ * SPEC-FIN §2.2 — finans dilimlerinin .env bayrakları. Yan etkisiz (yalnız çağrılınca log yazar).
+ *   tanımsız ya da tam `off` → kapalı;  tam `on` → açık;
+ *   başka her değer (boş dize, `ON`, `1` dahil) → throw: süreç başlamaz (owner/flag.ts kalıbı).
+ * Bağımlılığı kapalı olan dilim kapalı sayılır ve tek satır console.error yazılır; süreç durmaz.
+ * Tanınmayan FIN_* anahtarı → console.warn, yok sayılır.
+ * Bağımlılık grafiği yalnız burada. F1'de grafikte yalnız FIN_LEDGER var; sonraki dilimler kendi satırını
+ * (ve FinFlags alanını) ekler.
+ */
+
+export interface FinFlags {
+  ledger: boolean;
+  /** En az bir dilim açık: /functions/v1/fin/* rotaları ve FN_RULES['fin'] yalnız bu durumda kaydedilir. */
+  any: boolean;
+}
+
+export interface FinSliceDef {
+  /** .env anahtarı, ör. FIN_LEDGER */
+  env: string;
+  /** Sonuçtaki alan adı, ör. ledger */
+  slice: string;
+  /** Açık olması gereken diğer anahtarlar (env adlarıyla) */
+  deps: readonly string[];
+}
+
+/** SPEC-FIN §2.2 tablosu; sıra bağımlılık sırasıdır (bağımlılık her zaman önce gelir). */
+export const FIN_SLICES: readonly FinSliceDef[] = [
+  { env: 'FIN_LEDGER', slice: 'ledger', deps: [] },
+];
+
+type Env = Record<string, string | undefined>;
+type Log = Pick<Console, 'warn' | 'error'>;
+
+/**
+ * Grafiğe göre çözülmüş dilim durumları (env adı → açık mı). Test ve sonraki dilimler için dışa açık;
+ * uygulama parseFinFlags kullanır.
+ */
+export function resolveFinSlices(env: Env, graph: readonly FinSliceDef[] = FIN_SLICES, log: Log | null = console): Record<string, boolean> {
+  const known = new Set(graph.map((d) => d.env));
+  if (log) {
+    for (const k of Object.keys(env).sort()) {
+      if (k.startsWith('FIN_') && !known.has(k)) log.warn(`[fin] bilinmeyen anahtar ${k}`);
+    }
+  }
+  const raw: Record<string, boolean> = {};
+  for (const d of graph) {
+    const v = env[d.env];
+    if (v === undefined || v === 'off') raw[d.env] = false;
+    else if (v === 'on') raw[d.env] = true;
+    else throw new Error(`[fin] ${d.env} yalnız on|off olabilir`);
+  }
+  const out: Record<string, boolean> = {};
+  for (const d of graph) {
+    if (!raw[d.env]) { out[d.env] = false; continue; }
+    const missing = d.deps.filter((dep) => !out[dep]);
+    if (missing.length > 0) {
+      out[d.env] = false;
+      if (log) log.error(`[fin] ${d.env}=on ama ${missing.join(', ')} kapalı → ${d.env} kapalı sayıldı`);
+    } else {
+      out[d.env] = true;
+    }
+  }
+  return out;
+}
+
+export function parseFinFlags(env: Env = process.env, log: Log | null = console): FinFlags {
+  const s = resolveFinSlices(env, FIN_SLICES, log);
+  const ledger = s.FIN_LEDGER === true;
+  return { ledger, any: ledger };
+}
+
+/** En az bir dilim açık mı (FN_RULES ve rota kaydı için). Log yazmaz; ayrıştırma hatası yine throw eder. */
+export function finAny(env: Env = process.env): boolean {
+  return parseFinFlags(env, null).any;
+}

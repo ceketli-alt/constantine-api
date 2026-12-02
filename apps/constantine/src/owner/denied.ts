@@ -46,9 +46,9 @@ export async function logDenied(
   return true;
 }
 
-/** REST/RPC hatası sahip kısıtı mı (42501 + crm_guard_owner_*)? Kısıt adını döner. */
+/** REST/RPC hatası sahip ya da finans kısıtı mı (42501 + crm_guard_owner_* / crm_guard_fin_*; SPEC-FIN §2.5)? Kısıt adını döner. */
 export function ownerGuardConstraint(e: unknown): string | null {
   const err = (e ?? {}) as Record<string, unknown>;
   const c = err.constraint_name;
-  return err.code === '42501' && typeof c === 'string' && /^crm_guard_owner_[a-z0-9_]+$/.test(c) ? c : null;
+  return err.code === '42501' && typeof c === 'string' && /^crm_guard_(owner|fin)_[a-z0-9_]+$/.test(c) ? c : null;
 }
