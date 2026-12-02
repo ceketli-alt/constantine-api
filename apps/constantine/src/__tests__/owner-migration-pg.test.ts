@@ -1,0 +1,107 @@
+/**
+ * SPEC-OWNER Sürüm 2 §11, §12 M-1 — 0024–0027 up×2 / down×2, `pg_dump -s` eşitliği, down korumaları, döküm gidiş-dönüşü.
+ *
+ * Migration'lar süper kullanıcıyla (canlıdaki gibi `sudo -u postgres psql`, set role yok). Dosya sonunda 0024–0027
+ * UYGULANMIŞ ve crm_owner BOŞ bırakılır (diğer PG dosyaları buna güvenir). PG koşusu --no-file-parallelism.
+ */
+import { describe, it, expect, afterAll } from 'vitest';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { MIG } from './docs-pg-helpers.js';
+import { OWNER_PG_ENABLED, su, suJson, suDumpSchema, setOwner, clearOwner } from './owner-pg-helpers.js';
+
+const f = (n: string) => path.join(MIG, n);
+const UP = ['0024_owner_identity.sql', '0025_audit_core.sql', '0026_owner_guards.sql', '0027_owner_undo.sql'];
+const DOWN = ['0027_owner_undo.down.sql', '0026_owner_guards.down.sql', '0025_audit_core.down.sql', '0024_owner_identity.down.sql'];
+
+function up(): void { for (const m of UP) su(['-f', f(m)]); }
+function down(): void {
+  for (const m of DOWN) su(m.startsWith('0025') ? ['-v', 'audit_drop_ok=1', '-f', f(m)] : ['-f', f(m)]);
+}
+
+describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper kullanıcı)', () => {
+  afterAll(() => {
+    if (!OWNER_PG_ENABLED) return;
+    clearOwner();
+    up();
+  });
+
+  it('up×2 / down×2: down sonrası şemada sahip katmanından iz yok; tekrar up → ilk up ile birebir', () => {
+    clearOwner();
+    up();
+    const a = suDumpSchema();
+    down(); down();
+    const b = suDumpSchema();
+    for (const needle of ['crm_audit', 'crm_owner', 'audit.', 'zz_audit_', 'app_is_owner', 'cy.undoing', 'crm_guard_owner_restore']) {
+      expect(b.includes(needle), needle).toBe(false);
+    }
+    expect(suJson(`select count(*) from pg_roles where rolname = 'crm_audit'`)).toBe(0);
+    expect(suJson(`select count(*) from pg_event_trigger`)).toBe(0);
+    up(); up();
+    const c = suDumpSchema();
+    expect(c).toBe(a);
+    down();
+    expect(suDumpSchema()).toBe(b);
+    up();
+  });
+
+  it('down korumaları: dolu crm_owner\'da 0024 down durur; dolu audit.change\'de 0025 down durur; sıra (0027 → 0026 → 0025)', () => {
+    const sa = suJson<string>(`select to_json(id) from public.profiles where email = 'fx-sa@example.invalid'`);
+    setOwner(sa);
+    try {
+      su(['-f', f('0027_owner_undo.down.sql')]);
+      su(['-f', f('0026_owner_guards.down.sql')]);
+      const r25 = su(['-f', f('0025_audit_core.down.sql')], true);
+      // fikstürsüz bir yazma bile olmadıysa dolu sayılmaz; olduysa durmalı
+      const n = suJson<number>(`select count(*) from audit.change where table_schema <> 'audit'`);
+      if (n > 0) {
+        expect(r25.status).not.toBe(0);
+        expect(r25.stderr).toContain('audit.change dolu');
+      }
+      const r24 = su(['-f', f('0024_owner_identity.down.sql')], true);
+      expect(r24.status).not.toBe(0);
+      expect(r24.stderr).toMatch(/crm_owner dolu|önce 0025 down/);
+      // 0026 down'dan önce 0025 down → durur
+      su(['-f', f('0026_owner_guards.sql')]);
+      const r = su(['-v', 'audit_drop_ok=1', '-f', f('0025_audit_core.down.sql')], true);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain('önce 0027 ve 0026 down');
+    } finally {
+      clearOwner();
+      up();
+    }
+    expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
+  });
+
+  it('önkoşul: 0025, 0024 yokken durur; 0026, 0025 yokken durur', () => {
+    down();
+    try {
+      const r = su(['-f', f('0025_audit_core.sql')], true);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain('önkoşul yok (0024)');
+      su(['-f', f('0024_owner_identity.sql')]);
+      const r2 = su(['-f', f('0026_owner_guards.sql')], true);
+      expect(r2.status).not.toBe(0);
+      expect(r2.stderr).toContain('önkoşul yok (0024/0025)');
+    } finally {
+      up();
+    }
+  });
+
+  it('R11 döküm gidiş-dönüşü: 0024–0027 sonrası şema yeni boş DB\'ye (crm_audit rolü var) ON_ERROR_STOP ile yüklenir', () => {
+    const dump = suDumpSchema();
+    const db = 'owner_roundtrip_' + process.pid;
+    su(['-c', `drop database if exists ${db}`]);
+    su(['-c', `create database ${db} owner constantine_user template template0 encoding 'UTF8'`]);
+    try {
+      const args = ['-X', '-q', '-v', 'ON_ERROR_STOP=1', '-h', path.join(process.env.RLS_TESTDB_DIR!, 'run'), '-p', process.env.RLS_TESTDB_PORT!, '-U', 'postgres', '-d', db];
+      spawnSync('/usr/lib/postgresql/16/bin/psql', [...args, '-c', 'alter schema public owner to constantine_user'], { encoding: 'utf8' });
+      const r = spawnSync('/usr/lib/postgresql/16/bin/psql', args, { input: dump, encoding: 'utf8', env: { ...process.env, PGOPTIONS: '-c client_min_messages=error' }, maxBuffer: 128 << 20 });
+      expect(r.status, r.stderr).toBe(0);
+      const q = spawnSync('/usr/lib/postgresql/16/bin/psql', [...args, '-At', '-c', `select count(*) from pg_trigger where tgname = 'zz_audit_change'`], { encoding: 'utf8' });
+      expect(Number(q.stdout.trim())).toBe(suJson<number>(`select count(*) from pg_trigger where tgname = 'zz_audit_change'`));
+    } finally {
+      su(['-c', `drop database if exists ${db}`]);
+    }
+  });
+});
