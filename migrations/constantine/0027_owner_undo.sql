@@ -314,9 +314,11 @@ declare
 begin
   if c->'cfg' is null or jsonb_typeof(c->'cfg') <> 'object' or (c->'cfg'->>'undoable')::boolean is not true then return 'table'; end if;
   if jsonb_array_length(c->'cfg'->'pk_cols') <> 1 then return 'table'; end if;
-  v_rel := to_regclass(quote_ident(c->>'table_schema') || '.' || quote_ident(v_tbl));
+  -- to_regclass şema USAGE ister (crm_audit'in auth şemasında yetkisi yok); katalogdan oku.
+  select k.oid into v_rel from pg_class k join pg_namespace n on n.oid = k.relnamespace
+   where n.nspname = c->>'table_schema' and k.relname = v_tbl and k.relkind in ('r', 'p');
   if v_rel is null then return 'schema_changed'; end if;
-  for v_col in select k from jsonb_object_keys(coalesce(c->'old_values', '{}') || coalesce(c->'new_values', '{}')) k loop
+  for v_col in select k from jsonb_object_keys(coalesce(nullif(c->'old_values', 'null'::jsonb), '{}') || coalesce(nullif(c->'new_values', 'null'::jsonb), '{}')) k loop
     if not exists (select 1 from pg_attribute a where a.attrelid = v_rel and a.attname = v_col and not a.attisdropped) then
       return 'schema_changed';
     end if;
@@ -579,7 +581,7 @@ begin
           end loop;
           if (v_ar.row_data - array(select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]')))
                             - array(select jsonb_array_elements_text(coalesce(c->'redacted_cols', '[]'))))
-             is distinct from (c->'old_values' - array(select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]')))) then
+             is distinct from ((c->'old_values') - array(select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]')))) then
             v_warn := v_warn || jsonb_build_object('code', 'archive_differs', 'change_id', (c->>'id')::bigint);
           end if;
         elsif jsonb_array_length(coalesce(c->'truncated_cols', '[]')) > 0 then
@@ -636,7 +638,7 @@ begin
       end if;
       v_action := 'delete';
       v_tokstate := v_cur - v_noise - v_ign;
-      for v_col in select k from jsonb_object_keys(coalesce(c->'new_values', '{}')) k loop
+      for v_col in select k from jsonb_object_keys(coalesce(nullif(c->'new_values', 'null'::jsonb), '{}')) k loop
         continue when v_col = any(v_noise) or v_col = any(v_ign);
         if not audit._same(v_schema, v_table, v_col, v_cur->v_col, c->'new_values'->v_col) then
           v_conf := v_conf || jsonb_build_object('col', v_col, 'expected', c->'new_values'->v_col, 'current', v_cur->v_col,
