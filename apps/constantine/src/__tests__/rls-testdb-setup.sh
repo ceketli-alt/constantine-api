@@ -205,6 +205,14 @@ apply_owner_migrations() {
   for f in 0024_owner_identity 0025_audit_core 0026_owner_guards 0027_owner_undo; do
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/$f.sql" >/dev/null
   done
+  # 3 Ara 2026: finans F1 (0029/0030) canlıda → dökümde fin nesneleri var ama yapılandırma satırları yok (tracked_table,
+  # guarded_object). Testler fin katmanını KENDİSİ kurar/kaldırır (fin-pg-helpers) ve fin'siz tabana göre yazıldı:
+  # döküm fin taşıyorsa önce 0030 down, sonra 0029 down ile fin'siz tabana dönülür (şema dökümünde satır yok → güvenli).
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.movement') IS NOT NULL")" = t ]; then
+    echo "[testdb] dökümde fin katmanı var → fin'siz tabana dönülüyor (0030 down, 0029 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0030_fin_ledger_on.down.sql" >/dev/null
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0029_fin_ledger.down.sql" >/dev/null
+  fi
   if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') IS NOT NULL")" != t ]; then
     echo "[testdb] KVKK migration'ı (0028; açılışa dahil değil)"
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0028_kvkk.sql" >/dev/null
