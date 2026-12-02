@@ -5,7 +5,7 @@
  * Bağımlılığı kapalı olan dilim kapalı sayılır ve tek satır console.error yazılır; süreç durmaz.
  * Tanınmayan FIN_* anahtarı → console.warn, yok sayılır.
  * Bağımlılık grafiği yalnız burada. F1: FIN_LEDGER; F3: FIN_CONFLICT; F6: FIN_PARTNERSHIP (ikisinin de bağımlılığı yok,
- * spec §2.2). Sonraki dilimler kendi satırını (ve FinFlags alanını) ekler.
+ * spec §2.2); F5: FIN_FX (FIN_LEDGER'a bağlı). Sonraki dilimler kendi satırını (ve FinFlags alanını) ekler.
  */
 
 export interface FinFlags {
@@ -14,6 +14,8 @@ export interface FinFlags {
   conflict: boolean;
   /** F6 (PARCA-F6 §4.1): tekne bazlı ortaklık tablosu, hesaplaşma uçları tekne parametresiyle. */
   partnership: boolean;
+  /** F5 döviz (PARCA-F5 §5.1; FIN_LEDGER'a bağlı): fin/fx*, fin/currencies, fin/settings, fin/escrow*, collect/quote; TCMB cron işi. */
+  fx: boolean;
   /** En az bir dilim açık: /functions/v1/fin/* rotaları ve FN_RULES['fin'] yalnız bu durumda kaydedilir. */
   any: boolean;
 }
@@ -30,6 +32,7 @@ export interface FinSliceDef {
 /** SPEC-FIN §2.2 tablosu; sıra bağımlılık sırasıdır (bağımlılık her zaman önce gelir). */
 export const FIN_SLICES: readonly FinSliceDef[] = [
   { env: 'FIN_LEDGER', slice: 'ledger', deps: [] },
+  { env: 'FIN_FX', slice: 'fx', deps: ['FIN_LEDGER'] },
   { env: 'FIN_CONFLICT', slice: 'conflict', deps: [] },
   { env: 'FIN_PARTNERSHIP', slice: 'partnership', deps: [] },
 ];
@@ -74,7 +77,8 @@ export function parseFinFlags(env: Env = process.env, log: Log | null = console)
   const ledger = s.FIN_LEDGER === true;
   const conflict = s.FIN_CONFLICT === true;
   const partnership = s.FIN_PARTNERSHIP === true;
-  return { ledger, conflict, partnership, any: ledger || conflict || partnership };
+  const fx = s.FIN_FX === true;
+  return { ledger, conflict, partnership, fx, any: ledger || conflict || partnership || fx };
 }
 
 /** En az bir dilim açık mı (FN_RULES ve rota kaydı için). Log yazmaz; ayrıştırma hatası yine throw eder. */
@@ -90,4 +94,9 @@ export function finConflictOn(env: Env = process.env): boolean {
 /** FIN_PARTNERSHIP açık mı (fn-authz ve hesaplaşma rota seçimi için). Log yazmaz; ayrıştırma hatası yine throw eder. */
 export function finPartnership(env: Env = process.env): boolean {
   return parseFinFlags(env, null).partnership;
+}
+
+/** FIN_FX açık mı (bağımlılık FIN_LEDGER dahil). Log yazmaz; ayrıştırma hatası yine throw eder. */
+export function finFx(env: Env = process.env): boolean {
+  return parseFinFlags(env, null).fx;
 }

@@ -9,12 +9,16 @@ export interface FinErrorOut { status: FinHttpStatus; body: Record<string, unkno
 const FORBIDDEN = new Set([
   'crm_guard_fin_role', 'crm_guard_fin_holder', 'crm_guard_fin_price', 'crm_guard_fin_overpay_crew',
   'crm_guard_fin_date', 'crm_guard_fin_auth',
+  // F5 (PARCA-F5 §5.6)
+  'crm_guard_fin_manual_rate', 'crm_guard_fin_card_fee',
 ]);
 const CONFLICT_CODE: Readonly<Record<string, string>> = {
   crm_guard_fin_inactive: 'booking_inactive',
   crm_guard_fin_reconcile: 'reconcile_required',
   crm_guard_fin_legacy_no_price: 'legacy_paid_without_price',
   crm_guard_fin_client_key: 'client_key_mismatch',
+  // F5: grup bacağı tek başına ters kaydedilemez (bayrak kapalıyken F1 fin.reverse)
+  crm_guard_fin_pair: 'pair_reverse_required',
 };
 /** fin.* iş kuralı kodları (P0001, message = kod). */
 const P0001_STATUS: Readonly<Record<string, 400 | 409 | 422>> = {
@@ -28,6 +32,10 @@ const P0001_STATUS: Readonly<Record<string, 400 | 409 | 422>> = {
   // F6 (PARCA-F6 §4.6): fin.partnership_set
   bad_boat: 422, bad_partner: 422, bad_pct: 422, partnership_sum: 422, absorb_not_partner: 422, period_order: 422,
   no_change: 422, partnership_invariant: 409,
+  // F5 (PARCA-F5 §5.6): döviz
+  rate_unavailable: 422, rate_changed: 409, manual_rate_far: 422, bad_manual_rate: 422, bad_change: 422, change_not_cash: 422,
+  card_fee_not_card: 422, bad_tip: 422, not_in_tcmb: 422, exponent_not_supported: 422, bad_setting: 422,
+  escrow_insufficient: 422, escrow_would_go_negative: 409, bad_note: 422,
 };
 /** F6: ortaklık tablolarının ertelenmiş dışlama kısıtları (23P01). Genel 23P01 eşlemesi YOK (F3 kendi kısıt adını eşler). */
 const PSHIP_EXCLUSION = new Set(['partnership_no_overlap', 'settlement_rule_no_overlap']);

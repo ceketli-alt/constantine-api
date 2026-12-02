@@ -23,7 +23,7 @@ type Tx = any;
 
 export interface FinRunOut { body: unknown; booking?: string | null; boat?: string | null; raw?: Response; denied?: string }
 export type FinRun = (c: Context, endpoint: string, opts: FinRouteOptions,
-  fn: (tx: Tx, auth: AuthContext) => Promise<FinRunOut>) => Promise<Response>;
+  fn: (tx: Tx, auth: AuthContext) => Promise<FinRunOut>, runOpts?: { quiet?: boolean }) => Promise<Response>;
 
 export interface FinRouteKit {
   run: FinRun;
