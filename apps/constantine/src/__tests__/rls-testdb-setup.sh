@@ -22,7 +22,8 @@
 #   - Roller: constantine_user (LOGIN, BYPASSRLS, DB sahibi, rastgele parola), crm_rest (NOLOGIN,
 #     constantine_user üyesi), authenticated / anon / service_role (NOLOGIN; dökümdeki GRANT'ler için),
 #     crm_audit (NOLOGIN, NOINHERIT, BYPASSRLS, üyesiz; SPEC-OWNER 0024).
-#   - Sahip katmanı (SPEC-OWNER 0024–0027, + Sürüm 10: 0028 KVKK) dökümde yoksa fikstürlerden sonra uygulanır; crm_owner BOŞ kalır
+#   - Sahip katmanı (SPEC-OWNER 0024–0027) her kurulumda fikstürlerden sonra uygulanır (dökümde nesneler olsa da yapılandırma
+#     satırları yoktur); 0028 KVKK yoksa uygulanır; crm_owner BOŞ kalır
 #     (testler kendi sahip satırını ekler/siler).
 #   - Sentetik fikstürler (rastgele uuid, sahte ad, @example.invalid): SA, partner (2 tekne: CONSTANTINE +
 #     FX-ALPHA), accountant, captain, crew, profili captain + partner ataması (FX-BETA), pasif kişi, member.
@@ -197,12 +198,13 @@ EOF
 # Sürüm 10: 0028 (KVKK) açılışa dahil değil ama testler onu da sınar: 0027'den sonra ayrıca uygulanır.
 apply_owner_migrations() {
   local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
-  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('audit.undo_apply(jsonb,text,boolean,boolean,text)') IS NOT NULL")" != t ]; then
-    echo "[testdb] sahip katmanı migration'ları (0024–0027)"
-    for f in 0024_owner_identity 0025_audit_core 0026_owner_guards 0027_owner_undo; do
-      PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/$f.sql" >/dev/null
-    done
-  fi
+  # 2 Ara 2026: sahip katmanı canlıda → şema dökümü nesneleri taşır ama yapılandırma SATIRLARINI (audit.tracked_table,
+  # audit.guarded_object, ...) taşımaz (--schema-only). Bu yüzden 0024–0027 her kurulumda yeniden uygulanır (tekrar
+  # çalıştırılabilir; up×2 testli). Veri dökümü alınmaz: audit.change kişisel veri içerir.
+  echo "[testdb] sahip katmanı migration'ları (0024–0027; yapılandırma satırları için her kurulumda)"
+  for f in 0024_owner_identity 0025_audit_core 0026_owner_guards 0027_owner_undo; do
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/$f.sql" >/dev/null
+  done
   if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') IS NOT NULL")" != t ]; then
     echo "[testdb] KVKK migration'ı (0028; açılışa dahil değil)"
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0028_kvkk.sql" >/dev/null
