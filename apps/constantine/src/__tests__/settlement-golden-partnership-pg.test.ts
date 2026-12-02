@@ -256,4 +256,22 @@ describe.skipIf(!FIN_PG_ENABLED)('F6 hesaplaşma tablo yolu — gerçek sorgu (s
     expect(ns.status).toBe(403);
     expect(ns.body).toEqual({ error: 'Hesaplaşma sayfasına erişim yetkin yok' });
   });
+
+  it('§8 adım 2 karşılaştırması (kümede, sentetik): CONSTANTINE 2026-03 … 2027-06 her ay + Haz–Kas: sabit yol = tablo yolu; ALPHA\'nın ara dönem oran değişimi CONSTANTINE\'e sızmaz', async () => {
+    // dinamik: db.js DATABASE_URL beforeAll'da ayarlandıktan sonra yüklenmeli
+    const { compareRange, monthRanges, otherBoatTransfers } = await import('../fin/partnership-compare.js');
+    const ranges = [...monthRanges('2026-03', '2027-06'), { start: GOLDEN_START, end: GOLDEN_END }];
+    expect(ranges).toHaveLength(17);
+    expect(ranges[11]).toEqual({ start: '2027-02-01', end: '2027-02-28' });
+    for (const r of ranges) {
+      const c = await compareRange(db, r.start, r.end, true);   // adlar kümede profil adı (Golden Ortak *), sabit yolda kod adı
+      expect(c.diff, `${r.start}..${r.end}: ${c.paths.join(',')}`).toBe(0);
+      expect(c.uncovered).toBe(false);
+    }
+    // adlar dahil edilirse fark yalnız ad alanlarında
+    const named = await compareRange(db, GOLDEN_START, GOLDEN_END, false);
+    expect(named.diff).toBeGreaterThan(0);
+    expect(named.paths.every((p) => /\.(name|from_name|to_name)$/.test(p) || p === '.period.boat')).toBe(true);
+    expect(await otherBoatTransfers(db)).toBeGreaterThanOrEqual(1);   // ALPHA transferi (geri dönüşte uyarılır)
+  });
 });
