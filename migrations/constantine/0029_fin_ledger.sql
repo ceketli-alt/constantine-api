@@ -31,6 +31,10 @@ do $$ begin
   if to_regprocedure('public.uuid_generate_v5(uuid,text)') is null then
     raise exception '0029: uuid-ossp (public.uuid_generate_v5) yok';
   end if;
+  -- 3 Ara 2026 (F4): 0034 kuruluyken yeniden çalıştırma fin._counted_kinds()'i ve fonksiyon damgalarını 0029'a döndürürdü.
+  if to_regclass('fin.cancel_request') is not null then
+    raise exception '0029: F4 (0034) kurulu; yeniden çalıştırma _counted_kinds''i bozar (önce 0035/0034 down)';
+  end if;
 end $$;
 
 set local role constantine_user;

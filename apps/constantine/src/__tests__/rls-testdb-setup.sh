@@ -210,6 +210,14 @@ apply_owner_migrations() {
   # döküm fin taşıyorsa önce 0030 down, sonra 0029 down ile fin'siz tabana dönülür (şema dökümünde satır yok → güvenli).
   # F6 (0037) canlıya alınınca döküm ortaklık tablolarını / partner_transactions.boat_id'yi taşır: 0029 down 0037'yi
   # görünce durduğu için ÖNCE 0037 down (fin_drop_ok=1: dökümde satır yok). F1'den bağımsız (F6 F1'siz de kurulabilir).
+  # F4 (0034/0035) canlıya alınınca döküm fin.cancel_request / fin.change_request taşır ve fin.movement CHECK'lerini
+  # genişletir: İLK dal (0034 fin.movement'a dokunduğu için F6/F3/F1 dallarından önce). Önce 0035 down, sonra 0034 down
+  # (fin_drop_ok=1: döküm yalnız şema, satır yok → güvenli). 0029 down 0034 kuruluyken durur (PARCA-F4 §4.5).
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.cancel_request') IS NOT NULL OR to_regclass('fin.change_request') IS NOT NULL")" = t ]; then
+    echo "[testdb] dökümde F4 iptal katmanı var → kaldırılıyor (0035 down, 0034 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0035_fin_cancel_on.down.sql" >/dev/null
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0034_fin_cancel.down.sql" >/dev/null
+  fi
   if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.partnership') IS NOT NULL OR to_regclass('fin.settlement_rule') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.partner_transactions'::regclass AND attname = 'boat_id' AND NOT attisdropped)")" = t ]; then
     echo "[testdb] dökümde ortaklık katmanı (0037) var → ortaklıksız tabana dönülüyor (0037 down)"
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0037_fin_partnership.down.sql" >/dev/null
