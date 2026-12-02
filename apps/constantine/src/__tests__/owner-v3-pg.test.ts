@@ -236,7 +236,8 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 3: inceleme bulguları (g
         expect(r, m).toMatchObject({ status: 403, body: { code: 'secret_table' } });
         expect(JSON.stringify(r.body)).not.toContain('gizli-deger');
       }
-      const p = await req('POST', '/rest/v1/app_config', u.crew!, 'crew', { key: 'sales.cron_enabled', value: 'false' }, { Prefer: 'resolution=merge-duplicates,return=representation' });
+      // Sürüm 4 (OWN-P1): yazılabilir açık anahtar (sales.cron_enabled) dışı her anahtar kapalı (owner-v4-pg OWN-P1)
+      const p = await req('POST', '/rest/v1/app_config', u.crew!, 'crew', { key: 'sales.campaign_defaults', value: 'false' }, { Prefer: 'resolution=merge-duplicates,return=representation' });
       expect(p.status).toBe(403);
       expect((await db`select value from app_config where key = ${'s3_secret_' + TAG}`)[0]?.value).toBe('gizli-deger-123');
       // SA bugünkü gibi (crm_owner boş: DB ayar tetikleyicisi devrede değil)

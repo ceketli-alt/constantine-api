@@ -6,7 +6,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ownerFlagOn, APP_CONFIG_OPEN_KEY_RE } from '../owner/flag.js';
 import { buildFnRules, resolveFnRule, fnKeyFromPath } from '../fn-authz.js';
 import { parseListFilter, parseUndoTarget, mapOwnerDbError, UNDO_CODE_STATUS, undoTouchesIdentity } from '../owner/routes.js';
-import { secretGateDenies } from '../owner/secret-gate.js';
+import { secretGateDenies, serverOnlyWriteDenies } from '../owner/secret-gate.js';
 import { clientBatchHeader } from '../rest.js';
 import { logDenied, _setDeniedWriter, _resetDenied, ownerGuardConstraint } from '../owner/denied.js';
 import { runUndoCalendar, _setCalendarOps, calendarUndoDecision } from '../owner/calendar.js';
@@ -140,6 +140,33 @@ describe('sır okuma kapısı (§4.4)', () => {
       expect(secretGateDenies('app_config', m, pq('key=eq.onesignal_api_key'), true), `${m} SA`).toBe(false);
     }
   });
+  it('Sürüm 4 OWN-P1: SA olmayan yalnız yazılabilir açık anahtarı (sales.cron_enabled) yazar; dar biçim', () => {
+    // FE: setCronEnabled → PATCH key=eq.sales.cron_enabled {value}; ilk kez → POST {key, value}
+    expect(secretGateDenies('app_config', 'PATCH', pq('key=eq.sales.cron_enabled'), false, { value: 'false' })).toBe(false);
+    expect(secretGateDenies('app_config', 'POST', pq('on_conflict=key'), false, { key: 'sales.cron_enabled', value: 'true' })).toBe(false);
+    expect(secretGateDenies('app_config', 'POST', pq(''), false, [{ key: 'sales.cron_enabled', value: 'true' }])).toBe(false);
+    // dar: başka anahtar, anahtar değiştirme, ek süzgeç, ek sütun, DELETE, boş gövde
+    expect(secretGateDenies('app_config', 'PATCH', pq('key=eq.onesignal_api_key'), false, { value: 'x' })).toBe(true);
+    expect(secretGateDenies('app_config', 'PATCH', pq('key=eq.sales.campaign_defaults'), false, { value: 'x' })).toBe(true); // okunur ama yazılamaz
+    expect(secretGateDenies('app_config', 'PATCH', pq('key=eq.sales.cron_enabled'), false, { key: 'onesignal_api_key', value: 'x' })).toBe(true);
+    expect(secretGateDenies('app_config', 'PATCH', pq('key=eq.sales.cron_enabled&value=neq.x'), false, { value: 'x' })).toBe(true);
+    expect(secretGateDenies('app_config', 'PATCH', pq('key=eq.sales.cron_enabled&or=(key.eq.onesignal_api_key)'), false, { value: 'x' })).toBe(true);
+    expect(secretGateDenies('app_config', 'PATCH', pq('key=in.(sales.cron_enabled,onesignal_api_key)'), false, { value: 'x' })).toBe(true);
+    expect(secretGateDenies('app_config', 'PATCH', pq('key=eq.sales.cron_enabled'), false, {})).toBe(true);
+    expect(secretGateDenies('app_config', 'PATCH', pq('key=eq.sales.cron_enabled'), false, undefined)).toBe(true);
+    expect(secretGateDenies('app_config', 'POST', pq(''), false, { key: 'onesignal_api_key', value: 'x' })).toBe(true);
+    expect(secretGateDenies('app_config', 'POST', pq(''), false, [{ key: 'sales.cron_enabled', value: 't' }, { key: 'onesignal_api_key', value: 'x' }])).toBe(true);
+    expect(secretGateDenies('app_config', 'POST', pq(''), false, { key: 'sales.cron_enabled', value: 't', updated_by: 'x' })).toBe(true);
+    expect(secretGateDenies('app_config', 'POST', pq(''), false, [])).toBe(true);
+    expect(secretGateDenies('app_config', 'DELETE', pq('key=eq.sales.cron_enabled'), false, undefined)).toBe(true);
+  });
+  it('Sürüm 4 DB-3: sunucuya ait tablolar REST yazmasına kapalı (okuma P7\'de)', () => {
+    for (const t of ['google_oauth_states', 'boat_onboarding_invites']) {
+      for (const m of ['POST', 'PATCH', 'DELETE', 'PUT']) expect(serverOnlyWriteDenies(t, m), `${t} ${m}`).toBe(true);
+      for (const m of ['GET', 'HEAD']) expect(serverOnlyWriteDenies(t, m), `${t} ${m}`).toBe(false);
+    }
+    expect(serverOnlyWriteDenies('boats', 'PATCH')).toBe(false);
+  });
   it('SA ve diğer tablolar etkilenmez', () => {
     expect(secretGateDenies('boat_google_credentials', 'GET', pq(''), true)).toBe(false);
     expect(secretGateDenies('app_config', 'GET', pq(''), true)).toBe(false);
@@ -248,13 +275,22 @@ describe('köken etiketi (§4.4): kapalıyken fn(sql) doğrudan', () => {
 });
 
 describe('Sürüm 3 F2: geri alma sonrası takvim kararı', () => {
-  it('iptal / red / onay bekleyen rezervasyonun etkinliği silinir; etkinlik yoksa atlanır', () => {
+  it('iptal / red rezervasyonun etkinliği silinir; etkinlik yoksa atlanır', () => {
     expect(calendarUndoDecision({ status: 'cancelled', approval_status: 'approved', google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'remove' });
     expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'rejected', google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'remove' });
-    expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'pending', google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'remove' });
     expect(calendarUndoDecision({ status: 'cancelled', approval_status: 'approved', google_event_id: null, boat_connected: true })).toEqual({ kind: 'skip', reason: 'booking_cancelled' });
     expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'pending', google_event_id: null, boat_connected: true })).toEqual({ kind: 'skip', reason: 'booking_not_approved' });
     expect(calendarUndoDecision({ status: 'cancelled', approval_status: 'approved', google_event_id: 'e1', boat_connected: false })).toEqual({ kind: 'skip', reason: 'boat_not_connected' });
+  });
+  it('Sürüm 4 CAL-F2-1: onay bekleyen rezervasyonun etkinliği normal düzenleme akışındaki gibi korunur (güncellenir), yeni etkinlik açılmaz', () => {
+    expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'pending', google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'push' });
+    expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'pending', google_event_id: 'e1', boat_connected: false })).toEqual({ kind: 'skip', reason: 'boat_not_connected' });
+    expect(calendarUndoDecision({ status: 'confirmed', approval_status: null, google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'push' });
+    expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'pending', google_event_id: null, boat_connected: true })).toEqual({ kind: 'skip', reason: 'booking_not_approved' });
+    // normal push ile aynı silme anlamı: yalnız cancelled / rejected
+    for (const st of [{ status: 'cancelled', approval_status: 'pending' }, { status: 'confirmed', approval_status: 'rejected' }]) {
+      expect(calendarUndoDecision({ ...st, google_event_id: 'e1', boat_connected: true })).toEqual({ kind: 'remove' });
+    }
   });
   it('onaylı ve iptal edilmemiş rezervasyon takvime basılır (bağlıysa)', () => {
     expect(calendarUndoDecision({ status: 'confirmed', approval_status: 'approved', google_event_id: null, boat_connected: true })).toEqual({ kind: 'push' });

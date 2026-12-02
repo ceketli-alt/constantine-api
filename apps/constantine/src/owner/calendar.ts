@@ -15,18 +15,22 @@ export interface CalendarOps {
 }
 
 /**
- * Sürüm 3 (F2): geri almadan sonra rezervasyonun takvim durumu. Yalnız onaylı ve iptal edilmemiş rezervasyon
- * takvimde durur (FE: create'te yalnız approved push; iptal akışı etkinliği siler). Geri alma rezervasyonu
- * iptale / onay bekliyora / redde döndürdüyse etkinlik silinir ve damgalar boşaltılır. Saf.
+ * Sürüm 3 (F2) + Sürüm 4 (CAL-F2-1): geri almadan sonra rezervasyonun takvim durumu. Saf.
+ *   - iptal edilmiş ya da reddedilmiş (normal akışta etkinliği silinen durumlar; shouldDeleteCancelledOnPush ile aynı
+ *     anlam): etkinliği varsa silinir ve damgalar boşaltılır, yoksa atlanır.
+ *   - onay bekleyen: normal düzenleme akışı (Bookings / BookingModal → pushBookingToCalendar('upsert'), sunucu onay
+ *     durumuna bakmaz) etkinliği tutar ve günceller; geri alma da aynısını yapar (etkinlik varsa güncelle, yoksa
+ *     yenisini AÇMA: yeni rezervasyonda FE yalnız onaylıyı push eder).
+ *   - onaylı: aç ya da güncelle.
  */
 export function calendarUndoDecision(bk: { status?: string | null; approval_status?: string | null; google_event_id?: string | null; boat_connected?: boolean | null }):
   { kind: 'remove' } | { kind: 'skip'; reason: string } | { kind: 'push' } {
-  const pushable = bk.status !== 'cancelled' && bk.approval_status === 'approved';
-  if (!pushable) {
-    if (!bk.google_event_id) return { kind: 'skip', reason: bk.status === 'cancelled' || bk.approval_status === 'rejected' ? 'booking_cancelled' : 'booking_not_approved' };
+  if (bk.status === 'cancelled' || bk.approval_status === 'rejected') {
+    if (!bk.google_event_id) return { kind: 'skip', reason: 'booking_cancelled' };
     if (!bk.boat_connected) return { kind: 'skip', reason: 'boat_not_connected' };
     return { kind: 'remove' };
   }
+  if (bk.approval_status !== 'approved' && !bk.google_event_id) return { kind: 'skip', reason: 'booking_not_approved' };
   if (!bk.boat_connected) return { kind: 'skip', reason: 'boat_not_connected' };
   return { kind: 'push' };
 }

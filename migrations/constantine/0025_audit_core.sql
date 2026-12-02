@@ -16,6 +16,7 @@
 --      guarded_object yazması yalnız session_user = postgres). İzlenen tablolarda TRUNCATE yalnız postgres.
 --   4  DDL bekçisi (audit_ddl_guard, ddl_command_end + sql_drop): guarded_object'teki tetikleyici kapatılır /
 --      silinir, fonksiyon gövdesi değişir ya da tablo düşerse ve session_user postgres değilse DDL geri alınır.
+--      Sürüm 4 (OWN-P2): yalnız DDL'in DOKUNDUĞU korunan nesnelere bakar; ilgisiz DDL (CREATE TEMP TABLE …) geçer.
 --   5  audit.log_denied(): reddedilen sahip işlemleri (API, OWNER_LAYER=on) yalnız ekleme.
 --
 -- NE ZAMAN DEVREYE GİRER: uygulandığı anda kayıt başlar (sahip satırından bağımsız, K4). Hiçbir kullanıcının
@@ -68,8 +69,13 @@ create table if not exists audit.guarded_object (
   name        text not null,
   fingerprint text,
   added_by    text not null,
+  -- Sürüm 4 (OWN-P2): DDL bekçisinin "bu DDL korunan nesneye dokundu mu" eşlemesi için kayıt anındaki oid'ler
+  -- (function/trigger: nesnenin kendisi; trigger/table: tablo). Ad değişse ya da nesne düşse de eşleşir.
+  obj_oid     oid,
+  rel_oid     oid,
   primary key (kind, schema_name, name)
 );
+alter table audit.guarded_object add column if not exists obj_oid oid, add column if not exists rel_oid oid;
 
 create table if not exists audit.undo_batch (
   id          bigint generated always as identity primary key,
@@ -212,34 +218,38 @@ $$;
 -- guarded_object'e ekle / parmak izini güncelle (yalnız migration'lar; postgres oturumu).
 create or replace function audit._guard_put(p_kind text, p_schema text, p_name text, p_added_by text) returns void
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
-declare v_name text := p_name; v_fp text;
+declare v_name text := p_name; v_fp text; v_obj oid; v_rel oid;
 begin
   if p_kind = 'function' then
     v_name := to_regprocedure(p_name)::text;
     if v_name is null then raise exception 'guard_put: fonksiyon yok: %', p_name; end if;
     v_fp := audit._fp(to_regprocedure(p_name));
+    v_obj := to_regprocedure(p_name)::oid;
   elsif p_kind = 'trigger' then
-    select audit._tfp(t.oid) into v_fp
+    select audit._tfp(t.oid), t.oid, t.tgrelid into v_fp, v_obj, v_rel
       from pg_trigger t
       join pg_class c on c.oid = t.tgrelid
       join pg_namespace s on s.oid = c.relnamespace
      where s.nspname = p_schema and c.relname = split_part(p_name, '.', 1) and t.tgname = split_part(p_name, '.', 2);
     if v_fp is null then raise exception 'guard_put: tetikleyici yok: %.%', p_schema, p_name; end if;
+  else
+    v_rel := to_regclass(quote_ident(p_schema) || '.' || quote_ident(p_name))::oid;
+    v_obj := v_rel;
   end if;
-  insert into audit.guarded_object(kind, schema_name, name, fingerprint, added_by)
-  values (p_kind, p_schema, v_name, v_fp, p_added_by)
+  insert into audit.guarded_object(kind, schema_name, name, fingerprint, added_by, obj_oid, rel_oid)
+  values (p_kind, p_schema, v_name, v_fp, p_added_by, v_obj, v_rel)
   on conflict (kind, schema_name, name) do update
-    set fingerprint = excluded.fingerprint, added_by = excluded.added_by
+    set fingerprint = excluded.fingerprint, added_by = excluded.added_by, obj_oid = excluded.obj_oid, rel_oid = excluded.rel_oid
     where audit.guarded_object.fingerprint is distinct from excluded.fingerprint
-       or audit.guarded_object.added_by is distinct from excluded.added_by;
+       or audit.guarded_object.added_by is distinct from excluded.added_by
+       or audit.guarded_object.obj_oid is distinct from excluded.obj_oid
+       or audit.guarded_object.rel_oid is distinct from excluded.rel_oid;
 end $$;
 
--- Bozuk korunan nesne (ilk) ya da NULL.
-create or replace function audit._guard_broken() returns text
+-- Tek korunan nesne bozuk mu (yok / kapalı / parmak izi farklı).
+create or replace function audit._guard_is_broken(g audit.guarded_object) returns boolean
 language sql stable security definer set search_path = pg_catalog, pg_temp as $$
-  select g.kind || ':' || g.schema_name || '.' || g.name
-    from audit.guarded_object g
-   where case g.kind
+  select case g.kind
      when 'table' then to_regclass(quote_ident(g.schema_name) || '.' || quote_ident(g.name)) is null
      when 'function' then coalesce(audit._fp(to_regprocedure(g.name)) is distinct from g.fingerprint, true)
      else not exists (
@@ -250,6 +260,32 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
           and t.tgname = split_part(g.name, '.', 2) and t.tgenabled in ('O', 'A')
           and audit._tfp(t.oid) = g.fingerprint)
    end
+$$;
+
+-- Bozuk korunan nesne (ilk) ya da NULL. İzleme sorgusu: select audit._guard_broken();
+create or replace function audit._guard_broken() returns text
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select g.kind || ':' || g.schema_name || '.' || g.name
+    from audit.guarded_object g
+   where audit._guard_is_broken(g)
+   order by 1 limit 1
+$$;
+
+-- Sürüm 4 (OWN-P2): yalnız bu DDL'in dokunduğu korunan nesnelerden bozuk olan (ilk) ya da NULL.
+-- p_all = true → tümü (şema düzeyi DDL). Eşleme: kayıttaki oid'ler (ad değişse / nesne düşse de) + şimdiki addan çözülen oid.
+create or replace function audit._guard_broken_touching(p_all boolean, p_rel oid[], p_proc oid[], p_trg oid[]) returns text
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select g.kind || ':' || g.schema_name || '.' || g.name
+    from audit.guarded_object g
+   where (p_all or case g.kind
+            when 'table' then g.rel_oid = any(p_rel)
+                           or to_regclass(quote_ident(g.schema_name) || '.' || quote_ident(g.name))::oid = any(p_rel)
+            when 'function' then g.obj_oid = any(p_proc) or to_regprocedure(g.name)::oid = any(p_proc)
+            else g.obj_oid = any(p_trg) or g.rel_oid = any(p_rel)
+                 or exists (select 1 from pg_class c join pg_namespace s on s.oid = c.relnamespace
+                             where s.nspname = g.schema_name and c.relname = split_part(g.name, '.', 1) and c.oid = any(p_rel))
+          end)
+     and audit._guard_is_broken(g)
    order by 1 limit 1
 $$;
 
@@ -482,13 +518,41 @@ language sql security definer set search_path = pg_catalog, pg_temp as $$
           left(coalesce(p_constraint, '?'), 128), greatest(coalesce(p_repeat, 1), 1))
 $$;
 
--- DDL bekçisi (§5.6).
+-- DDL bekçisi (§5.6). Sürüm 4 (OWN-P2): yalnız bu DDL'in dokunduğu nesnelere bakar (pg_event_trigger_ddl_commands /
+-- pg_event_trigger_dropped_objects ∩ guarded_object). postgres'in daha önce bozduğu bir korunan nesne, ona dokunmayan
+-- DDL'i (ör. CREATE TEMP TABLE r (LIKE public.bookings)) düşürmez; o nesneye (ya da tablosuna) dokunan DDL yine düşer.
 create or replace function audit.ddl_guard() returns event_trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
-declare v_bad text;
+declare
+  v_bad text;
+  v_all boolean := false;
+  v_rel oid[] := '{}';
+  v_proc oid[] := '{}';
+  v_trg oid[] := '{}';
+  r record;
 begin
   if session_user = 'postgres' then return; end if;
-  v_bad := audit._guard_broken();
+  if tg_event = 'sql_drop' then
+    for r in select d.classid, d.objid from pg_event_trigger_dropped_objects() d loop
+      if r.classid = 'pg_class'::regclass then v_rel := v_rel || r.objid;
+      elsif r.classid = 'pg_proc'::regclass then v_proc := v_proc || r.objid;
+      elsif r.classid = 'pg_trigger'::regclass then v_trg := v_trg || r.objid;
+      elsif r.classid = 'pg_namespace'::regclass then v_all := true;
+      end if;
+    end loop;
+  else
+    for r in select d.classid, d.objid from pg_event_trigger_ddl_commands() d loop
+      if r.classid = 'pg_class'::regclass then v_rel := v_rel || r.objid;
+      elsif r.classid = 'pg_proc'::regclass then v_proc := v_proc || r.objid;
+      elsif r.classid = 'pg_trigger'::regclass then
+        v_trg := v_trg || r.objid;
+        v_rel := v_rel || coalesce((select t.tgrelid from pg_trigger t where t.oid = r.objid), 0::oid);
+      elsif r.classid = 'pg_namespace'::regclass then v_all := true;
+      end if;
+    end loop;
+  end if;
+  if not v_all and cardinality(v_rel) + cardinality(v_proc) + cardinality(v_trg) = 0 then return; end if;
+  v_bad := audit._guard_broken_touching(v_all, v_rel, v_proc, v_trg);
   if v_bad is not null then
     raise exception 'DDL bekçisi: korunan nesne bozuldu ya da kapatıldı: %', v_bad
       using errcode = '42501', constraint = 'crm_guard_owner_ddl';
@@ -501,7 +565,8 @@ begin
   foreach f in array array[
     'audit._guc_bigint(text)', 'audit._guc_uuid(text)', 'audit._guc_label(text)',
     'audit._changed_cols(jsonb,jsonb,text[])', 'audit._trunc_marker(jsonb)', 'audit._fp(oid)', 'audit._tfp(oid)',
-    'audit._guard_put(text,text,text,text)', 'audit._guard_broken()', 'audit.forbid_mutation()',
+    'audit._guard_put(text,text,text,text)', 'audit._guard_is_broken(audit.guarded_object)', 'audit._guard_broken()',
+    'audit._guard_broken_touching(boolean,oid[],oid[],oid[])', 'audit.forbid_mutation()',
     'audit.forbid_truncate()', 'audit.log_change()', 'audit.log_denied(uuid,text,text,text,text,integer)',
     'audit.ddl_guard()'] loop
     execute format('alter function %s owner to crm_audit', f);
@@ -618,7 +683,8 @@ begin
   foreach v_ev in array array[
     'audit._guc_bigint(text)', 'audit._guc_uuid(text)', 'audit._guc_label(text)',
     'audit._changed_cols(jsonb,jsonb,text[])', 'audit._trunc_marker(jsonb)', 'audit._fp(oid)', 'audit._tfp(oid)',
-    'audit._guard_put(text,text,text,text)', 'audit._guard_broken()', 'audit.forbid_mutation()',
+    'audit._guard_put(text,text,text,text)', 'audit._guard_is_broken(audit.guarded_object)', 'audit._guard_broken()',
+    'audit._guard_broken_touching(boolean,oid[],oid[],oid[])', 'audit.forbid_mutation()',
     'audit.forbid_truncate()', 'audit.log_change()', 'audit.log_denied(uuid,text,text,text,text,integer)',
     'audit.ddl_guard()'] loop
     perform audit._guard_put('function', 'audit', v_ev, '0025');

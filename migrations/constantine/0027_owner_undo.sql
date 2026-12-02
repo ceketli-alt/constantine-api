@@ -158,19 +158,28 @@ begin
   select * into t from audit.tracked_table where table_schema = c.table_schema and table_name = c.table_name;
   return jsonb_build_object('change', audit._item(c, true),
     'later_changes', audit._later_changes(c.table_schema, c.table_name, c.row_key, c.id),
-    'tx', jsonb_build_object('txid', c.txid, 'size', (select count(*) from audit.change x where x.txid = c.txid)),
+    -- Sürüm 4 (F12-TX-1): boyut txid + tx_time ile; aynı txid başka işlem zamanında da görülüyorsa ambiguous
+    -- (txid hedefli geri alma 409 ambiguous_tx verir; FE "kaydetmenin tümü" düğmesini kapatır).
+    'tx', jsonb_build_object('txid', c.txid, 'tx_time', c.tx_time,
+            'size', (select count(*) from audit.change x where x.txid = c.txid and x.tx_time = c.tx_time),
+            'ambiguous', exists (select 1 from audit.change x where x.txid = c.txid and x.tx_time <> c.tx_time)),
     'pk_cols', to_jsonb(t.pk_cols));
 end $$;
 
+-- Sürüm 4 (F12-TX-1): aynı txid birden çok işlem zamanında görülürse (mantıksal geri yüklemeden sonra) ambiguous:true
+-- ve işlem zamanı başına grup (tx_time, size) döner; öğeler tx_time'a göre ayrılabilir.
 create or replace function audit.get_tx(p_txid bigint) returns jsonb
 language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
-declare v jsonb; v_time timestamptz;
+declare v jsonb; v_time timestamptz; v_groups jsonb;
 begin
   perform audit._require_owner();
-  select coalesce(jsonb_agg(audit._item(c, true) order by c.id), '[]'), min(c.tx_time) into v, v_time
+  select coalesce(jsonb_agg(audit._item(c, true) order by c.tx_time, c.id), '[]'), min(c.tx_time) into v, v_time
     from audit.change c where c.txid = p_txid;
   if jsonb_array_length(v) = 0 then return null; end if;
-  return jsonb_build_object('txid', p_txid, 'tx_time', v_time, 'items', v);
+  select coalesce(jsonb_agg(jsonb_build_object('tx_time', g.tx_time, 'size', g.n) order by g.tx_time), '[]') into v_groups
+    from (select c.tx_time, count(*) as n from audit.change c where c.txid = p_txid group by c.tx_time) g;
+  return jsonb_build_object('txid', p_txid, 'tx_time', v_time, 'ambiguous', jsonb_array_length(v_groups) > 1,
+                            'groups', v_groups, 'items', v);
 end $$;
 
 create or replace function audit.list_denied(p jsonb) returns jsonb
@@ -318,7 +327,7 @@ begin
         to_jsonb(c) || jsonb_build_object(
           'status', audit._status_raw(c.id),
           'base', c.id = any(v_base),
-          'tx_order', (select max(x.tx_time) from audit.change x where x.txid = c.txid),
+          'tx_order', c.tx_time,  -- Sürüm 4 (F12-TX-1): değişikliğin kendi işlem zamanı (txid çakışmasından bağımsız)
           'cfg', case when t.table_name is null then null else jsonb_build_object(
              'pk_cols', to_jsonb(t.pk_cols), 'ops', t.ops, 'system_noise_cols', to_jsonb(t.system_noise_cols),
              'ignore_cols', to_jsonb(t.ignore_cols), 'delta_cols', to_jsonb(t.delta_cols),
@@ -326,6 +335,39 @@ begin
         order by c.id), '[]')
       from audit.change c left join audit.tracked_table t using (table_schema, table_name)
      where c.id = any(v_ids)));
+end $$;
+
+-- Sürüm 4 (DB-2): kırpılmış değer işareti ({_truncated, len, sha256}; 0025 _trunc_marker) mi?
+create or replace function audit._is_marker(v jsonb) returns boolean
+language sql immutable set search_path = pg_catalog, pg_temp as $$
+  select coalesce(jsonb_typeof(v) = 'object' and v->>'_truncated' = 'true' and v ? 'sha256' and v ? 'len', false)
+$$;
+
+-- Sürüm 4 (DB-2): güncel değer işaretteki değerle aynı mı (sha256; 0025 _trunc_marker ile aynı hesap).
+create or replace function audit._marker_matches(m jsonb, cur jsonb) returns boolean
+language sql immutable set search_path = pg_catalog, pg_temp as $$
+  select coalesce(cur is not null and m->>'sha256' = encode(sha256(convert_to(cur::text, 'UTF8')), 'hex'), false)
+$$;
+
+-- Sürüm 4 (DB-2): satırın p_before'dan önceki geçmişinde p_col'un bilinen son KIRPILMAMIŞ değeri.
+-- {v, from} ya da NULL. Kırpılmış silme değerinin yerine (accept_loss ile) önerilir.
+create or replace function audit._last_known_value(p_schema text, p_table text, p_key text, p_col text, p_before bigint) returns jsonb
+language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
+declare r record;
+begin
+  if not (public.app_is_owner() or session_user = 'postgres') then return null; end if;
+  for r in select c.id, c.op, c.old_values, c.new_values from audit.change c
+            where c.table_schema = p_schema and c.table_name = p_table and c.row_key = p_key and c.id < p_before
+              and (c.op <> 'U' or p_col = any(c.changed_cols))
+            order by c.id desc limit 200 loop
+    if r.op in ('I', 'U') and coalesce(r.new_values, '{}') ? p_col and not audit._is_marker(r.new_values->p_col) then
+      return jsonb_build_object('v', r.new_values->p_col, 'from', r.id);
+    end if;
+    if r.op in ('U', 'D') and coalesce(r.old_values, '{}') ? p_col and not audit._is_marker(r.old_values->p_col) then
+      return jsonb_build_object('v', r.old_values->p_col, 'from', r.id);
+    end if;
+  end loop;
+  return null;
 end $$;
 
 -- Geri alma politikası (§6.1, §6.2): NULL = geri alınabilir; aksi halde gerekçe.
@@ -339,6 +381,13 @@ declare
   v_red text[] := array(select jsonb_array_elements_text(coalesce(c->'redacted_cols', '[]')));
   v_trunc text[] := array(select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]')));
   v_tbl text := c->>'table_name';
+  -- Sürüm 4 (DB-2): yalnız ESKİ değeri kırpılmış sütunlar geri konamaz (yeni tarafın kırpılması geri almayı engellemez).
+  v_oldtrunc text[] := array(select x from unnest(array(select jsonb_array_elements_text(coalesce(c->'changed_cols', '[]')))) x
+                              where x = any(array(select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]'))))
+                                and audit._is_marker(c->'old_values'->x));
+  v_consent boolean := c->>'table_schema' = 'public' and c->>'table_name' = 'leads' and c->>'op' = 'U'
+                       and coalesce(c->'changed_cols', '[]') ? 'status'
+                       and c->'new_values'->>'status' = 'opted_out' and c->'old_values'->>'status' is distinct from 'opted_out';
 begin
   if c->'cfg' is null or jsonb_typeof(c->'cfg') <> 'object' or (c->'cfg'->>'undoable')::boolean is not true then return 'table'; end if;
   if jsonb_array_length(c->'cfg'->'pk_cols') <> 1 then return 'table'; end if;
@@ -353,8 +402,9 @@ begin
   end loop;
   -- Rıza (R7): rızayı kaldıran yön yasak.
   if c->>'table_schema' = 'public' and v_tbl = 'unsubscribes' and c->>'op' = 'I' then return 'consent'; end if;
-  if c->>'table_schema' = 'public' and v_tbl = 'leads' and c->>'op' = 'U' and 'status' = any(v_changed)
-     and c->'new_values'->>'status' = 'opted_out' and c->'old_values'->>'status' is distinct from 'opted_out' then
+  -- Sürüm 4 (DB-2): aynı güncellemedeki diğer sütunlar geri alınır, status 'opted_out' kalır (plan uyarısı consent_kept);
+  -- geri alınacak başka sütun yoksa consent.
+  if v_consent and not exists (select 1 from unnest(v_changed) x where x <> 'status' and not (x = any(v_oldtrunc))) then
     return 'consent';
   end if;
   -- Takvim senkronu (R3): senkron kaynaklı rezervasyon değişiklikleri.
@@ -366,9 +416,11 @@ begin
     end if;
     if c->>'op' = 'I' and c->'new_values'->>'sync_origin' = 'partner' then return 'external_source'; end if;
   end if;
-  -- Kırpılmış değer
-  if c->>'op' = 'U' and v_changed && v_trunc then return 'value_truncated'; end if;
-  if c->>'op' = 'D' and cardinality(v_trunc) > 0 and (c->'cfg'->>'archive_table')::boolean is not true then
+  -- Kırpılmış değer (Sürüm 4, DB-2): U'da yalnız eski değeri kırpılmış sütunlar atlanır (accept_loss); geri alınacak
+  -- başka sütun kalmıyorsa value_truncated. D'de kırpılmış sütun planı düşürmez: arşivden, yoksa geçmişteki son
+  -- kırpılmamış değerden / NULL / varsayılandan doldurulur (truncated_values + accept_loss; _undo_plan).
+  if c->>'op' = 'U' and cardinality(v_oldtrunc) > 0
+     and not exists (select 1 from unnest(v_changed) x where not (x = any(v_oldtrunc)) and not (v_consent and x = 'status')) then
     return 'value_truncated';
   end if;
   -- F11: silmeden sonra varsayılansız NOT NULL sütun eklendiyse eski satır geri konamaz.
@@ -435,6 +487,14 @@ begin
   return r;
 end $$;
 
+-- Sürüm 4 (DB-2): güncel değer geçmişteki (yeni) değerden farklı mı; geçmişteki değer kırpılmışsa sha256 ile.
+create or replace function audit._differs(p_schema text, p_table text, p_col text, cur jsonb, logged jsonb) returns boolean
+language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
+begin
+  if audit._is_marker(logged) then return not audit._marker_matches(logged, cur); end if;
+  return not audit._same(p_schema, p_table, p_col, cur, logged);
+end $$;
+
 -- Plan (§6.2). p_lock = true → satırlar FOR UPDATE (uygulama).
 create or replace function audit._undo_plan(p_target jsonb, p_lock boolean) returns jsonb
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
@@ -470,6 +530,11 @@ declare
   r record; i int; v_iter int;
   v_cfg jsonb;
   v_tops jsonb;
+  v_trv jsonb := '[]';        -- Sürüm 4 (DB-2): kırpılmış değerin yerine konan / atlanan sütunlar (accept_loss)
+  v_lk jsonb;
+  v_consent boolean;
+  v_trunc text[];
+  v_att record;
 begin
   v_res := audit._changes_for_undo(p_target);
   if (v_res->>'ok')::boolean is not true then return v_res; end if;
@@ -572,14 +637,29 @@ begin
         continue;
       end if;
       v_row := '{}'; v_tokstate := '{}';
+      v_trunc := array(select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]')));
+      v_consent := v_schema = 'public' and v_table = 'leads' and (c->'changed_cols') ? 'status'
+                   and c->'new_values'->>'status' = 'opted_out' and c->'old_values'->>'status' is distinct from 'opted_out';
       for v_col in select jsonb_array_elements_text(c->'changed_cols') loop
+        -- Sürüm 4 (DB-2): rıza — status 'opted_out' kalır, diğer sütunlar geri alınır.
+        if v_consent and v_col = 'status' then
+          v_warn := v_warn || jsonb_build_object('code', 'consent_kept', 'change_id', (c->>'id')::bigint, 'col', v_col);
+          continue;
+        end if;
+        -- Sürüm 4 (DB-2): eski değeri kırpılmış sütun geri konamaz; şimdiki değer kalır (accept_loss).
+        if v_col = any(v_trunc) and audit._is_marker(c->'old_values'->v_col) then
+          v_trv := v_trv || jsonb_build_object('change_id', (c->>'id')::bigint, 'table', v_table, 'row_key', v_key,
+                                               'col', v_col, 'fallback', 'current');
+          continue;
+        end if;
         if v_col = any(array(select jsonb_array_elements_text(coalesce(v_cfg->'delta_cols', '[]')))) then
           v_d := coalesce((c->'new_values'->>v_col)::numeric, 0) - coalesce((c->'old_values'->>v_col)::numeric, 0);
           v_delta := v_delta || jsonb_build_object(v_col, -v_d);
           v_set := v_set || jsonb_build_object(v_col, jsonb_build_object('from', v_cur->v_col, 'to', to_jsonb(coalesce((v_cur->>v_col)::numeric, 0) - v_d)));
           v_row := v_row || jsonb_build_object(v_col, to_jsonb(coalesce((v_cur->>v_col)::numeric, 0) - v_d));
         else
-          if not audit._same(v_schema, v_table, v_col, v_cur->v_col, c->'new_values'->v_col) then
+          -- Sürüm 4 (DB-2): yeni değer kırpılmışsa çakışma denetimi işaretin sha256'sıyla.
+          if audit._differs(v_schema, v_table, v_col, v_cur->v_col, c->'new_values'->v_col) then
             v_conf := v_conf || jsonb_build_object('col', v_col, 'expected', c->'new_values'->v_col, 'current', v_cur->v_col,
               'later_changes', audit._later_changes(v_schema, v_table, v_key, (c->>'id')::bigint));
           end if;
@@ -605,28 +685,29 @@ begin
       v_action := 'insert';
       v_row := c->'old_values';
       -- arşiv
+      v_found := false;
       if (v_cfg->>'archive_table')::boolean then
         select dr.id, dr.row_data, dr.restored_at into v_ar
           from public.deleted_records dr
          where dr.table_name = v_table and dr.record_id::text = v_key and dr.deleted_at = (c->>'tx_time')::timestamptz
          order by dr.id desc limit 1;
         v_found := found;
-        if v_found and v_ar.restored_at is not null then
-          if not audit._restored_by_own_undo((c->>'id')::bigint, v_schema, v_table, v_key, v_ar.restored_at) then
-            v_block := v_block || jsonb_build_object('code', 'restored_elsewhere', 'change_id', (c->>'id')::bigint, 'table', v_table, 'row_key', v_key);
-            continue;
-          end if;
-          -- F5: arşivi bu değişikliğin kendi geri alması açmıştı; satır sonra yeniden silindiyse (yeniden yapma)
-          -- o silmenin açık arşivi işaretlenir (restore_deleted_record ikinci kez getiremesin).
-          select dr.id, dr.row_data, dr.restored_at into v_ar
-            from public.deleted_records dr
-           where dr.table_name = v_table and dr.record_id::text = v_key and dr.restored_at is null
-             and dr.deleted_at > (c->>'tx_time')::timestamptz
-           order by dr.id desc limit 1;
-          v_found := found;
-        end if;
         if v_found then
           v_arch := v_ar.id;
+          if v_ar.restored_at is not null then
+            if not audit._restored_by_own_undo((c->>'id')::bigint, v_schema, v_table, v_key, v_ar.restored_at) then
+              v_block := v_block || jsonb_build_object('code', 'restored_elsewhere', 'change_id', (c->>'id')::bigint, 'table', v_table, 'row_key', v_key);
+              continue;
+            end if;
+            -- F5: arşivi bu değişikliğin kendi geri alması açmıştı; satır sonra yeniden silindiyse (yeniden yapma)
+            -- o silmenin açık arşivi İŞARETLENİR (restore_deleted_record ikinci kez getiremesin). Sürüm 4 (UNDO-F5-1):
+            -- veri kaynağı (kırpılmış sütunlar, archive_differs) her zaman bu D'nin KENDİ arşivi kalır.
+            select dr.id into v_arch
+              from public.deleted_records dr
+             where dr.table_name = v_table and dr.record_id::text = v_key and dr.restored_at is null
+               and dr.deleted_at > (c->>'tx_time')::timestamptz
+             order by dr.id desc limit 1;
+          end if;
           for v_col in select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]')) loop
             v_row := v_row || jsonb_build_object(v_col, v_ar.row_data->v_col);
           end loop;
@@ -635,9 +716,31 @@ begin
              is distinct from ((c->'old_values') - array(select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]')))) then
             v_warn := v_warn || jsonb_build_object('code', 'archive_differs', 'change_id', (c->>'id')::bigint);
           end if;
-        elsif jsonb_array_length(coalesce(c->'truncated_cols', '[]')) > 0 then
-          return jsonb_build_object('ok', false, 'code', 'not_undoable', 'reason', 'value_truncated', 'change_id', (c->>'id')::bigint, 'table', v_table);
         end if;
+      end if;
+      -- Sürüm 4 (DB-2): arşivsiz (ya da arşivi bulunmayan) silmede kırpılmış sütun planı düşürmez: geçmişteki son
+      -- kırpılmamış değer → NULL (boş bırakılabilirse) → sütun varsayılanı; hiçbiri yoksa value_truncated. accept_loss ister.
+      if not v_found then
+        for v_col in select jsonb_array_elements_text(coalesce(c->'truncated_cols', '[]')) loop
+          continue when not audit._is_marker(c->'old_values'->v_col);
+          v_lk := audit._last_known_value(v_schema, v_table, v_key, v_col, (c->>'id')::bigint);
+          select not a.attnotnull as nullable, a.atthasdef as hasdef into v_att
+            from pg_attribute a
+           where a.attrelid = (quote_ident(v_schema) || '.' || quote_ident(v_table))::regclass and a.attname = v_col and not a.attisdropped;
+          if v_lk is not null then
+            v_row := v_row || jsonb_build_object(v_col, v_lk->'v');
+            v_trv := v_trv || jsonb_build_object('change_id', (c->>'id')::bigint, 'table', v_table, 'row_key', v_key, 'col', v_col,
+                                                 'fallback', 'history', 'from_change_id', (v_lk->>'from')::bigint);
+          elsif v_att.nullable then
+            v_row := v_row || jsonb_build_object(v_col, null);
+            v_trv := v_trv || jsonb_build_object('change_id', (c->>'id')::bigint, 'table', v_table, 'row_key', v_key, 'col', v_col, 'fallback', 'null');
+          elsif v_att.hasdef then
+            v_row := v_row - v_col;
+            v_trv := v_trv || jsonb_build_object('change_id', (c->>'id')::bigint, 'table', v_table, 'row_key', v_key, 'col', v_col, 'fallback', 'default');
+          else
+            return jsonb_build_object('ok', false, 'code', 'not_undoable', 'reason', 'value_truncated', 'change_id', (c->>'id')::bigint, 'table', v_table);
+          end if;
+        end loop;
       end if;
       if v_cur is not null then
         v_block := v_block || jsonb_build_object('code', 'row_exists', 'change_id', (c->>'id')::bigint, 'table', v_table, 'row_key', v_key);
@@ -691,7 +794,7 @@ begin
       v_tokstate := v_cur - v_noise - v_ign;
       for v_col in select k from jsonb_object_keys(coalesce(nullif(c->'new_values', 'null'::jsonb), '{}')) k loop
         continue when v_col = any(v_noise) or v_col = any(v_ign);
-        if not audit._same(v_schema, v_table, v_col, v_cur->v_col, c->'new_values'->v_col) then
+        if audit._differs(v_schema, v_table, v_col, v_cur->v_col, c->'new_values'->v_col) then
           v_conf := v_conf || jsonb_build_object('col', v_col, 'expected', c->'new_values'->v_col, 'current', v_cur->v_col,
             'later_changes', audit._later_changes(v_schema, v_table, v_key, (c->>'id')::bigint));
         end if;
@@ -741,7 +844,9 @@ begin
       'set', nullif(v_set, '{}'::jsonb), 'delta', nullif(v_delta, '{}'::jsonb), 'conflicts', v_conf,
       'skipped_cols', v_skcols, 'cascades', v_casc, 'archive_record_id', v_arch, 'expansion', not (c->>'base')::boolean,
       '_x', v_x));
-    v_tok := v_tok || jsonb_build_object('id', (c->>'id')::bigint, 'a', v_action, 's', v_tokstate);
+    -- Sürüm 4 (DB-1/UNDO-TOK-1): jeton planın risk kısmını da kapsar (basamak tablosu+sayısı, çakışan sütunlar).
+    v_tok := v_tok || jsonb_build_object('id', (c->>'id')::bigint, 'a', v_action, 's', v_tokstate, 'c', v_casc,
+                                         'f', (select coalesce(jsonb_agg(x->'col' order by x->>'col'), '[]') from jsonb_array_elements(v_conf) x));
   end loop;
 
   if v_main > 500 and not (v_ionly and v_main <= 5000) then return jsonb_build_object('ok', false, 'code', 'too_large'); end if;
@@ -750,13 +855,16 @@ begin
   return jsonb_build_object('ok', true, 'kind', v_res->>'kind', 'target_ids', v_res->'target_ids',
     'plan', v_items, 'conflicts_total', v_conf_total, 'cascades_total', v_casc_total, 'blocking', v_block, 'warnings', v_warn,
     'lost', (select coalesce(jsonb_agg(jsonb_build_object('table', k, 'count', (v_lost->>k)::int) order by k), '[]') from jsonb_object_keys(v_lost) k),
-    'skipped_rows', v_skrows, 'skipped_changes', v_skchg,
+    'skipped_rows', v_skrows, 'skipped_changes', v_skchg, 'truncated_values', v_trv,
     'side_effects', jsonb_build_object(
       'calendar', jsonb_build_object('delete', v_cal_del,
                                      'upsert', (select coalesce(jsonb_agg(distinct u), '[]') from jsonb_array_elements_text(v_cal_up) u
                                                  where not exists (select 1 from jsonb_array_elements(v_cal_del) d where d->>'booking_id' = u))),
       'stock', jsonb_build_object('movements', v_stock), 'activity', 'owner_undo', 'notifications', 'suppressed'),
-    'preview_token', encode(sha256(convert_to(jsonb_build_object('t', v_res->'target_ids', 'k', v_res->>'kind', 'p', v_tok)::text, 'UTF8')), 'hex'));
+    -- §6.3: hedef + satır durumları + planın kanonik risk özeti (basamak / kayıp / uyarı / atlanan / kırpılmış).
+    -- Takvim side_effects'i (google_* damgaları) ve engeller girmez (engel uygulamayı zaten durdurur).
+    'preview_token', encode(sha256(convert_to(jsonb_build_object('t', v_res->'target_ids', 'k', v_res->>'kind', 'p', v_tok,
+                       'r', jsonb_build_object('lost', v_lost, 'warn', v_warn, 'skr', v_skrows, 'skc', v_skchg, 'trv', v_trv))::text, 'UTF8')), 'hex'));
 end $$;
 
 create or replace function audit._strip_top(p jsonb) returns jsonb
@@ -818,7 +926,8 @@ begin
   if v_needs_force and not coalesce(p_force, false) then
     return jsonb_build_object('ok', false, 'code', 'conflict', 'preview', audit._public_plan(v_plan));
   end if;
-  if jsonb_array_length(v_plan->'lost') > 0 and not coalesce(p_accept_loss, false) then
+  if (jsonb_array_length(v_plan->'lost') > 0 or jsonb_array_length(coalesce(v_plan->'truncated_values', '[]')) > 0)
+     and not coalesce(p_accept_loss, false) then
     return jsonb_build_object('ok', false, 'code', 'loss_not_accepted', 'preview', audit._public_plan(v_plan));
   end if;
 
@@ -939,14 +1048,15 @@ begin
     'audit.get_tx(bigint)', 'audit.list_denied(jsonb)', 'audit.list_alerts(jsonb)', 'audit.tables()',
     'audit.get_batch(bigint)', 'audit.log_calendar(bigint,jsonb)', 'audit._changes_for_undo(jsonb)',
     'audit._undo_policy(jsonb,jsonb)', 'audit._begin_batch(text,bigint[],boolean,boolean,text,text,jsonb)',
-    'audit._max_change_id()', 'audit._change_ids_after(bigint)', 'audit._public_plan(jsonb)', 'audit._strip_top(jsonb)'] loop
+    'audit._max_change_id()', 'audit._change_ids_after(bigint)', 'audit._public_plan(jsonb)', 'audit._strip_top(jsonb)',
+    'audit._is_marker(jsonb)', 'audit._marker_matches(jsonb,jsonb)', 'audit._last_known_value(text,text,text,text,bigint)'] loop
     execute format('alter function %s owner to crm_audit', f);
     execute format('revoke all on function %s from public', f);
     execute format('grant execute on function %s to constantine_user', f);
     perform audit._guard_put('function', 'audit', f, '0027');
   end loop;
   foreach f in array array[
-    'audit._cur(text,text,text,text,boolean)', 'audit._same(text,text,text,jsonb,jsonb)',
+    'audit._cur(text,text,text,text,boolean)', 'audit._same(text,text,text,jsonb,jsonb)', 'audit._differs(text,text,text,jsonb,jsonb)',
     'audit._undo_plan(jsonb,boolean)', 'audit.undo_preview(jsonb)',
     'audit.undo_apply(jsonb,text,boolean,boolean,text)', 'audit.get_change(bigint)'] loop
     execute format('alter function %s owner to constantine_user', f);

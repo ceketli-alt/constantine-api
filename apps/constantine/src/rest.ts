@@ -41,7 +41,7 @@ import {
 import { getFnCheckMode } from './fn-authz.js';
 import type { RequestDbOptions } from './db.js';
 import { ownerFlagOn, UUID_RE } from './owner/flag.js';
-import { secretGateDenies, SECRET_TABLES, SECRET_TABLE_BODY } from './owner/secret-gate.js';
+import { secretGateDenies, SECRET_TABLES, SECRET_TABLE_BODY, serverOnlyWriteDenies, SERVER_ONLY_BODY } from './owner/secret-gate.js';
 import { logDenied, ownerGuardConstraint } from './owner/denied.js';
 
 /** SPEC-OWNER §4.4 sır okuma kapısı için çağıranın DB'deki durumu (aktif SA mı). Test için değiştirilebilir. */
@@ -206,10 +206,21 @@ export async function handleRest(c: Context, method: string, table: string): Pro
   if (ownerOn && auth && auth.role !== 'service_role' && SECRET_TABLES.has(table)) {
     let isDbSA = false;
     try { isDbSA = await dbSaLoader(auth.userId); } catch { isDbSA = false; }
-    if (secretGateDenies(table, method, pq, isDbSA)) {
+    // Sürüm 4 (OWN-P1): SA olmayanın app_config yazması yalnız yazılabilir açık anahtarda; karar gövdeye bakar.
+    // Hono gövdeyi önbelleğe alır: aşağıdaki POST/PATCH dalı aynı gövdeyi yeniden okur.
+    let body: unknown;
+    if (!isDbSA && table === 'app_config' && (method === 'POST' || method === 'PATCH')) {
+      try { body = await c.req.json(); } catch { body = undefined; }
+    }
+    if (secretGateDenies(table, method, pq, isDbSA, body)) {
       await logDenied(auth.userId, auth.role, 'rest', table, 'secret_table');
       return c.json(SECRET_TABLE_BODY, 403);
     }
+  }
+  // Sürüm 4 (DB-3): sunucuya ait tablolar REST'ten yazılamaz (SA dahil); origin_actor / google_connected_by kaynağı.
+  if (ownerOn && auth && auth.role !== 'service_role' && serverOnlyWriteDenies(table, method)) {
+    await logDenied(auth.userId, auth.role, 'rest', table, 'server_only_table');
+    return c.json(SERVER_ONLY_BODY, 403);
   }
 
   // pagination header'ları
