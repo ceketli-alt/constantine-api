@@ -1,3 +1,5 @@
+-- GEREKİR: 0028_kvkk.sql (Sürüm 10). 0028 kurulu değilse bu komut hiçbir şey yapmadan durur. 0028 açılışa dahil değil:
+-- ilk talepte yeniden inceleme + sahibin ayrı onayı + uygulama (CANLIYA-ALMA-SAHIP-v8 §6).
 -- KVKK silme talebi: bir kaydın DEĞİŞİKLİK GEÇMİŞİNDEKİ kişisel değerlerini "[silindi]" yapar (SPEC-OWNER §19 S5, §21, §22).
 -- Satırlar kalır, değerler gider; işlem audit.kvkk_redaction'a yazılır (kişi değil: "server", zaman, kayıt, satır sayısı).
 -- Yalnız sunucuda, postgres olarak (API, crm_rest ve constantine_user çağıramaz).
@@ -61,6 +63,11 @@
 -- Kapsam dışı: canlı bağı kopmuş (ör. lead_id'si sonradan NULL yapılmış) ve geçmişinde bağ sütunu hiç yazılmamış bağlı
 -- kayıt bulunamaz; kuru çalıştırmadaki tablo başına keys sayısı beklenenle karşılaştırılır.
 \set ON_ERROR_STOP on
+select to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') is not null as kvkk_0028 \gset
+\if :kvkk_0028
+\else
+do $$ begin raise exception 'kvkk-redact: 0028_kvkk.sql kurulu değil (KVKK komutu açılışa dahil değil). Önce CANLIYA-ALMA-SAHIP-v8 §6: inceleme, sahibin onayı, 0028. Hiçbir şey yazılmadı.'; end $$;
+\endif
 \if :{?tablo}
 \else
 do $$ begin raise exception 'kvkk-redact: -v tablo=<leads|bookings|agency_requests|boat_owners> gerekli'; end $$;

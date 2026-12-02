@@ -22,7 +22,7 @@
 #   - Roller: constantine_user (LOGIN, BYPASSRLS, DB sahibi, rastgele parola), crm_rest (NOLOGIN,
 #     constantine_user üyesi), authenticated / anon / service_role (NOLOGIN; dökümdeki GRANT'ler için),
 #     crm_audit (NOLOGIN, NOINHERIT, BYPASSRLS, üyesiz; SPEC-OWNER 0024).
-#   - Sahip katmanı (SPEC-OWNER 0024–0027) dökümde yoksa fikstürlerden sonra uygulanır; crm_owner BOŞ kalır
+#   - Sahip katmanı (SPEC-OWNER 0024–0027, + Sürüm 10: 0028 KVKK) dökümde yoksa fikstürlerden sonra uygulanır; crm_owner BOŞ kalır
 #     (testler kendi sahip satırını ekler/siler).
 #   - Sentetik fikstürler (rastgele uuid, sahte ad, @example.invalid): SA, partner (2 tekne: CONSTANTINE +
 #     FX-ALPHA), accountant, captain, crew, profili captain + partner ataması (FX-BETA), pasif kişi, member.
@@ -194,15 +194,19 @@ EOF
 
 # SPEC-OWNER §11: sahip katmanı migration'ları (0024–0027) dökümde yoksa süper kullanıcıyla uygulanır
 # (rol, şema sahipliği ve olay tetikleyicisi süper kullanıcı ister). Fikstürlerden SONRA: fikstür yazmaları geçmişe girmez.
+# Sürüm 10: 0028 (KVKK) açılışa dahil değil ama testler onu da sınar: 0027'den sonra ayrıca uygulanır.
 apply_owner_migrations() {
   local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
-  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('audit.undo_apply(jsonb,text,boolean,boolean,text)') IS NOT NULL")" = t ]; then
-    return 0
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('audit.undo_apply(jsonb,text,boolean,boolean,text)') IS NOT NULL")" != t ]; then
+    echo "[testdb] sahip katmanı migration'ları (0024–0027)"
+    for f in 0024_owner_identity 0025_audit_core 0026_owner_guards 0027_owner_undo; do
+      PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/$f.sql" >/dev/null
+    done
   fi
-  echo "[testdb] sahip katmanı migration'ları (0024–0027)"
-  for f in 0024_owner_identity 0025_audit_core 0026_owner_guards 0027_owner_undo; do
-    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/$f.sql" >/dev/null
-  done
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') IS NOT NULL")" != t ]; then
+    echo "[testdb] KVKK migration'ı (0028; açılışa dahil değil)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0028_kvkk.sql" >/dev/null
+  fi
 }
 
 verify_schema() {
@@ -216,6 +220,7 @@ SELECT 'fixture_users=' || count(*) FROM auth.users WHERE email LIKE 'fx-%@examp
 SELECT 'constantine_boat=' || count(*) FROM public.boats WHERE id = '222a10f8-6d66-41ec-9162-198d26d84cde';
 SELECT 'audit_triggers=' || count(*) FROM pg_trigger WHERE tgname = 'zz_audit_change';
 SELECT 'owner_rows=' || count(*) FROM public.crm_owner;
+SELECT 'kvkk_0028=' || (to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') IS NOT NULL);
 EOF
 )
   echo "$out" | sed 's/^/[testdb]   /'

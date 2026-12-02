@@ -1,7 +1,9 @@
 /**
  * SPEC-OWNER Sürüm 2 §11, §12 M-1 — 0024–0027 up×2 / down×2, `pg_dump -s` eşitliği, down korumaları, döküm gidiş-dönüşü.
+ * Sürüm 10: KVKK 0028'e ayrıldı (açılışa dahil değil). Döngü 0024–0028; down sırası 0028 → 0027 → 0026 → 0025 → 0024
+ * (0025 down, 0028 kuruluyken durur). 0028'siz kurulum ve 0028 up/down/up: owner-kvkk-split-pg.test.ts.
  *
- * Migration'lar süper kullanıcıyla (canlıdaki gibi `sudo -u postgres psql`, set role yok). Dosya sonunda 0024–0027
+ * Migration'lar süper kullanıcıyla (canlıdaki gibi `sudo -u postgres psql`, set role yok). Dosya sonunda 0024–0028
  * UYGULANMIŞ ve crm_owner BOŞ bırakılır (diğer PG dosyaları buna güvenir). PG koşusu --no-file-parallelism.
  */
 import { describe, it, expect, afterAll } from 'vitest';
@@ -11,12 +13,14 @@ import { MIG } from './docs-pg-helpers.js';
 import { OWNER_PG_ENABLED, su, suJson, suDumpSchema, setOwner, clearOwner } from './owner-pg-helpers.js';
 
 const f = (n: string) => path.join(MIG, n);
-const UP = ['0024_owner_identity.sql', '0025_audit_core.sql', '0026_owner_guards.sql', '0027_owner_undo.sql'];
-const DOWN = ['0027_owner_undo.down.sql', '0026_owner_guards.down.sql', '0025_audit_core.down.sql', '0024_owner_identity.down.sql'];
+const UP = ['0024_owner_identity.sql', '0025_audit_core.sql', '0026_owner_guards.sql', '0027_owner_undo.sql', '0028_kvkk.sql'];
+const DOWN = ['0028_kvkk.down.sql', '0027_owner_undo.down.sql', '0026_owner_guards.down.sql', '0025_audit_core.down.sql', '0024_owner_identity.down.sql'];
 
 function up(): void { for (const m of UP) su(['-f', f(m)]); }
 function down(): void {
-  for (const m of DOWN) su(m.startsWith('0025') ? ['-v', 'audit_drop_ok=1', '-v', 'kvkk_drop_ok=1', '-f', f(m)] : ['-f', f(m)]);
+  for (const m of DOWN) {
+    su(m.startsWith('0025') ? ['-v', 'audit_drop_ok=1', '-f', f(m)] : m.startsWith('0028') ? ['-v', 'kvkk_drop_ok=1', '-f', f(m)] : ['-f', f(m)]);
+  }
 }
 
 describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper kullanıcı)', () => {
@@ -32,7 +36,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper
     const a = suDumpSchema();
     down(); down();
     const b = suDumpSchema();
-    for (const needle of ['crm_audit', 'crm_owner', 'audit.', 'zz_audit_', 'app_is_owner', 'cy.undoing', 'crm_guard_owner_restore']) {
+    for (const needle of ['crm_audit', 'crm_owner', 'audit.', 'zz_audit_', 'app_is_owner', 'cy.undoing', 'crm_guard_owner_restore', 'kvkk']) {
       expect(b.includes(needle), needle).toBe(false);
     }
     expect(suJson(`select count(*) from pg_roles where rolname = 'crm_audit'`)).toBe(0);
@@ -45,10 +49,15 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper
     up();
   });
 
-  it('down korumaları: dolu crm_owner\'da 0024 down durur; dolu audit.change\'de 0025 down durur; sıra (0027 → 0026 → 0025)', () => {
+  it('down korumaları: dolu crm_owner\'da 0024 down durur; dolu audit.change\'de 0025 down durur; sıra (0028 → 0027 → 0026 → 0025)', () => {
     const sa = suJson<string>(`select to_json(id) from public.profiles where email = 'fx-sa@example.invalid'`);
     setOwner(sa);
     try {
+      // Sürüm 10: 0028 kuruluyken 0025 down durur (0027 / 0026 down'dan önce de, sonra da)
+      const r28 = su(['-v', 'audit_drop_ok=1', '-f', f('0025_audit_core.down.sql')], true);
+      expect(r28.status).not.toBe(0);
+      expect(r28.stderr).toContain('önce 0028 down');
+      su(['-f', f('0028_kvkk.down.sql')]);
       su(['-f', f('0027_owner_undo.down.sql')]);
       su(['-f', f('0026_owner_guards.down.sql')]);
       const r25 = su(['-f', f('0025_audit_core.down.sql')], true);
@@ -73,23 +82,28 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper
     expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
   });
 
-  it('Sürüm 6 (S5-DOWN-LOG-1): audit.kvkk_redaction doluyken 0025 down audit_drop_ok=1 ile de durur; kvkk_drop_ok=1 ister', () => {
+  it('Sürüm 6 (S5-DOWN-LOG-1) → Sürüm 10: audit.kvkk_redaction doluyken 0028 down durur; kvkk_drop_ok=1 ister; 0025 down 0028 varken durur', () => {
     try {
-      su(['-f', f('0027_owner_undo.down.sql')]);
-      su(['-f', f('0026_owner_guards.down.sql')]);
       su(['-c', `insert into audit.kvkk_redaction(table_name, record_id, ref, archive_included, change_rows, change_values, archive_rows, detail)
                  values ('leads', '00000000-0000-4000-8000-00000000d0d0', 'TEST-DOWN', false, 0, 0, 0, '{}')`]);
-      const r = su(['-v', 'audit_drop_ok=1', '-f', f('0025_audit_core.down.sql')], true);
+      const r = su(['-f', f('0028_kvkk.down.sql')], true);
       expect(r.status).not.toBe(0);
       expect(r.stderr).toContain('kvkk_redaction');
       expect(r.stderr).toContain('kvkk_drop_ok=1');
       expect(suJson<number>(`select count(*) from audit.kvkk_redaction where ref = 'TEST-DOWN'`)).toBe(1);
-      const ok = su(['-v', 'audit_drop_ok=1', '-v', 'kvkk_drop_ok=1', '-f', f('0025_audit_core.down.sql')], true);
+      // 0025 down (0027 / 0026 düşmüş olsa da) 0028 varken durur: önce 0028 down
+      su(['-f', f('0027_owner_undo.down.sql')]);
+      su(['-f', f('0026_owner_guards.down.sql')]);
+      const r25 = su(['-v', 'audit_drop_ok=1', '-f', f('0025_audit_core.down.sql')], true);
+      expect(r25.status).not.toBe(0);
+      expect(r25.stderr).toContain('önce 0028 down');
+      const ok = su(['-v', 'kvkk_drop_ok=1', '-f', f('0028_kvkk.down.sql')], true);
       expect(ok.status, ok.stderr).toBe(0);
-      expect(suJson(`select to_json(to_regnamespace('audit')::text)`)).toBeNull();
-      // Sürüm 6 (S5-1) bağ sütunu grant'leri geri alındı
-      expect(suJson<number>(`select count(*) from information_schema.column_privileges where grantee = 'crm_audit'
-        and table_name in ('deals', 'campaign_targets', 'email_messages', 'booking_extras', 'agency_requests', 'activity_events', 'email_threads')`)).toBe(0);
+      expect(suJson(`select to_json(to_regclass('audit.kvkk_redaction')::text)`)).toBeNull();
+      expect(suJson(`select to_json(to_regnamespace('audit')::text)`)).toBe('audit');   // 0025 yerinde
+      // KVKK sütun grant'leri geri alındı (sütun düzeyi ACL'de crm_audit kalmadı)
+      expect(suJson<number>(`select count(*) from pg_attribute a where a.attacl::text like '%crm_audit=%'`)).toBe(0);
+      expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
     } finally {
       up();
     }
@@ -99,7 +113,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper
     expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
   });
 
-  it('önkoşul: 0025, 0024 yokken durur; 0026, 0025 yokken durur', () => {
+  it('önkoşul: 0025, 0024 yokken durur; 0026 ve 0028, 0025 yokken durur', () => {
     down();
     try {
       const r = su(['-f', f('0025_audit_core.sql')], true);
@@ -109,12 +123,16 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper
       const r2 = su(['-f', f('0026_owner_guards.sql')], true);
       expect(r2.status).not.toBe(0);
       expect(r2.stderr).toContain('önkoşul yok (0024/0025)');
+      // Sürüm 10: 0028, 0025 yokken durur
+      const r3 = su(['-f', f('0028_kvkk.sql')], true);
+      expect(r3.status).not.toBe(0);
+      expect(r3.stderr).toContain('önkoşul yok (0025)');
     } finally {
       up();
     }
   });
 
-  it('R11 döküm gidiş-dönüşü: 0024–0027 sonrası şema yeni boş DB\'ye (crm_audit rolü var) ON_ERROR_STOP ile yüklenir', () => {
+  it('R11 döküm gidiş-dönüşü: 0024–0028 sonrası şema yeni boş DB\'ye (crm_audit rolü var) ON_ERROR_STOP ile yüklenir', () => {
     const dump = suDumpSchema();
     const db = 'owner_roundtrip_' + process.pid;
     su(['-c', `drop database if exists ${db}`]);

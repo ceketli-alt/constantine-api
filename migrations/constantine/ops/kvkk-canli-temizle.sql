@@ -1,3 +1,5 @@
+-- GEREKİR: 0028_kvkk.sql (Sürüm 10). 0028 kurulu değilse bu betik hiçbir şey silmeden durur (canli_ids yalnız 0028'in
+-- kvkk-redact.sql kuru çalıştırmasından gelir). 0028 açılışa dahil değil (CANLIYA-ALMA-SAHIP-v8 §6).
 -- KVKK canlı temizlik (SPEC-OWNER §23, Sürüm 9 S9-7): kvkk-redact.sql'in kuru çalıştırmasının canli_ids'te gösterdiği
 -- olayları (activity_events) siler ve rezervasyon kökünde acente talebinin (agency_requests) misafir alanlarını
 -- (guest_name, notes) boşaltır. Acentenin iletişimi (contact_name, contact_info) kalır.
@@ -28,6 +30,10 @@ set local statement_timeout = '60s';
 select set_config('kvkk.olaylar', :'olaylar', true) as kvkk_olaylar, set_config('kvkk.talep', :'talep', true) as kvkk_talep \gset
 do $$
 begin
+  -- Sürüm 10: KVKK komutu (0028) kurulu değilse durur.
+  if to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') is null then
+    raise exception 'kvkk-canli-temizle: 0028_kvkk.sql kurulu değil (KVKK komutu açılışa dahil değil). Önce CANLIYA-ALMA-SAHIP-v8 §6: inceleme, sahibin onayı, 0028. Hiçbir şey silinmedi.';
+  end if;
   -- Giriş yapılan kullanıcı (pg_stat_activity: SET SESSION AUTHORIZATION ile değişmez) constantine_user olmalı.
   if session_user::text <> 'constantine_user' or current_user::text <> 'constantine_user'
      or coalesce((select a.usename::text from pg_stat_activity a where a.pid = pg_backend_pid()), '') <> 'constantine_user'
