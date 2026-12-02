@@ -20,6 +20,7 @@
 import type { Context } from 'hono';
 import crypto from 'node:crypto';
 import { sql } from './db.js';
+import { asOrigin } from './owner/origin.js';
 
 const API_BASE_URL = process.env.API_BASE_URL || 'https://api.constantineyachts.com';
 // İmzalama (yeni linkler) DAİMA primary secret ile. Decouple (2026-06-30): artık özel
@@ -136,11 +137,11 @@ async function performUnsubscribe(leadId: string, channel: string): Promise<{ ok
   // 1. unsubscribes registry — şirketin tüm adresleri
   for (const email of emails) {
     try {
-      await sql`
+      await asOrigin('ext:unsubscribe', null, (db) => db`
         INSERT INTO unsubscribes (channel, identifier, reason, source)
         VALUES (${channel}, ${email}, 'one_click_unsubscribe', 'list_unsubscribe')
         ON CONFLICT (channel, identifier) DO NOTHING
-      `;
+      `);
     } catch (e: any) {
       console.warn('[unsubscribe] registry insert skipped:', email, e?.message);
     }
@@ -148,19 +149,20 @@ async function performUnsubscribe(leadId: string, channel: string): Promise<{ ok
 
   // 2. lead opted_out
   try {
-    await sql`
+    // SPEC-OWNER §4.4 Sınıf C (OWNER_LAYER=on: köken 'ext:unsubscribe'; kapalıyken global sql, bit-aynı)
+    await asOrigin('ext:unsubscribe', null, (db) => db`
       UPDATE leads
       SET status = 'opted_out',
           opted_out_at = ${new Date().toISOString()},
           opted_out_channel = ${channel}::contact_channel,
           opted_out_reason = 'one_click_unsubscribe'
       WHERE id = ${leadId}
-    `;
+    `);
   } catch (e: any) {
     // opted_out_* kolonları yoksa status'u yine de set et (graceful)
     console.warn('[unsubscribe] lead opt-out partial:', e?.message);
     try {
-      await sql`UPDATE leads SET status = 'opted_out' WHERE id = ${leadId}`;
+      await asOrigin('ext:unsubscribe', null, (db) => db`UPDATE leads SET status = 'opted_out' WHERE id = ${leadId}`);
     } catch (e2: any) {
       console.error('[unsubscribe] lead status update failed:', e2?.message);
     }

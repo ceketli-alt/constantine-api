@@ -40,6 +40,24 @@ import {
 } from './rls-identity.js';
 import { getFnCheckMode } from './fn-authz.js';
 import type { RequestDbOptions } from './db.js';
+import { ownerFlagOn, UUID_RE } from './owner/flag.js';
+import { secretGateDenies, SECRET_TABLES, SECRET_TABLE_BODY } from './owner/secret-gate.js';
+import { logDenied, ownerGuardConstraint } from './owner/denied.js';
+
+/** SPEC-OWNER §4.4 sır okuma kapısı için çağıranın DB'deki durumu (aktif SA mı). Test için değiştirilebilir. */
+export type DbSaLoader = (userId: string) => Promise<boolean>;
+const defaultDbSaLoader: DbSaLoader = async (userId) => {
+  if (!UUID_RE.test(userId)) return false;
+  const r = await (sql as any)`SELECT (role::text = 'super_admin' AND active IS TRUE) AS sa FROM profiles WHERE id = ${userId}::uuid`;
+  return r?.[0]?.sa === true;
+};
+let dbSaLoader: DbSaLoader = defaultDbSaLoader;
+export function _setDbSaLoader(fn: DbSaLoader | null): void { dbSaLoader = fn ?? defaultDbSaLoader; }
+
+/** SPEC-OWNER §7.3: geçerli uuid ise küçük harfli değer, değilse undefined (hata yok). */
+export function clientBatchHeader(v: string | undefined): string | undefined {
+  return typeof v === 'string' && UUID_RE.test(v.trim()) ? v.trim().toLowerCase() : undefined;
+}
 
 // DİKKAT: buraya SADECE içeriği herkese açık olabilecek tablolar girer.
 // `agency_tokens` 2026-08-19'da BURADAN ÇIKARILDI: satırlarının kendisi kimlik
@@ -183,6 +201,16 @@ export async function handleRest(c: Context, method: string, table: string): Pro
 
   const url = new URL(c.req.url);
   const pq = parseQuery(url);
+  // SPEC-OWNER §4.4 (OWN-SEC-12): OWNER_LAYER=on iken SA olmayana sır tabloları kapalı. Kapalıyken: sorgu/log yok.
+  const ownerOn = ownerFlagOn();
+  if (ownerOn && auth && auth.role !== 'service_role' && SECRET_TABLES.has(table)) {
+    let isDbSA = false;
+    try { isDbSA = await dbSaLoader(auth.userId); } catch { isDbSA = false; }
+    if (secretGateDenies(table, method, pq, isDbSA)) {
+      await logDenied(auth.userId, auth.role, 'rest', table, 'secret_table');
+      return c.json(SECRET_TABLE_BODY, 403);
+    }
+  }
 
   // pagination header'ları
   const rangeHeader = c.req.header('Range');
@@ -197,12 +225,17 @@ export async function handleRest(c: Context, method: string, table: string): Pro
   const returnRepresentation = prefer.includes('return=representation');
   const countExact = prefer.includes('count=exact');
 
-  const ctx = {
+  const ctx: { userId?: string; role: string; email?: string; jwt?: string; clientBatch?: string } = {
     userId: auth?.userId,
     role: auth?.role ?? 'anon',
     email: auth?.email,
     jwt: auth?.raw,
   };
+  // SPEC-OWNER §7.3: yalnız açıkken başlık okunur (kapalıyken ctx bugünküyle aynı nesne şekli).
+  if (ownerOn) {
+    const cb = clientBatchHeader(c.req.header('X-Client-Batch'));
+    if (cb) ctx.clientBatch = cb;
+  }
 
   // RLS geçişi (0019, rls.ts). RLS_MODE tanımsız/off → rls='off': kimlik, kapı, dbOpts ve shadow yok,
   // aşağıdaki her dal bugünkü kodun aynısını çalıştırır (Vayo bit-aynılığı, rls-off-golden.test.ts).
@@ -421,6 +454,10 @@ export async function handleRest(c: Context, method: string, table: string): Pro
     return c.json({ message: `Method ${method} desteklenmiyor`, code: 'method_not_allowed' }, 405);
   } catch (e: any) {
     console.error(`[rest] ${method} ${table}:`, e.message);
+    if (ownerOn) {
+      const oc = ownerGuardConstraint(e);
+      if (oc) await logDenied(auth?.userId, auth?.role, 'rest', table, oc);
+    }
     // §5.2: enforce + 42501 → 403; off/shadow ve diğer her hata bugünkü 400 rest_error.
     const m = mapRestError(e, rlsCfg);
     return c.json(m.body, m.status);

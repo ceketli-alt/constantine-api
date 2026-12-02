@@ -28,6 +28,7 @@
  */
 import type { Context, MiddlewareHandler, Next } from 'hono';
 import { sql } from './db.js';
+import { ownerFlagOn } from './owner/flag.js';
 import { getRlsConfig, isEnforcedTable, reportGate, resetGateState } from './rls.js';
 import {
   getIdentity, identityErrorOutcome, reportIdentityError, ROLE_UNAVAILABLE_BODY, type Identity,
@@ -79,7 +80,7 @@ export type FnRule =
   | 'open' | 'sales' | 'admin' | 'activeKnown' | 'push' | 'import' | 'settlement' | 'settlementDel';
 
 /** Tablodaki ham kural: 'oauth' istek başına activeKnown/open'a, settlement-transfer DELETE settlementDel'e çözülür. */
-type RawRule = FnRule | 'oauth';
+export type RawRule = FnRule | 'oauth';
 
 const FN_PREFIX = '/functions/v1/';
 
@@ -100,10 +101,18 @@ const RULE_GROUPS: Array<[RawRule, string[]]> = [
   ['settlement', ['settlement-snapshot', 'settlement-transfer']],
 ];
 
+/**
+ * SPEC-OWNER §4.4 (R10): `owner` anahtarı YALNIZ OWNER_LAYER=on iken `admin` kuralıyla eklenir (kapı SA'yı geçirir,
+ * sahip kontrolü işleyicide). Kapalıyken tabloda yok: resolveFnRule `open` döner, kimlik sorgusu / [rls-shadow] satırı
+ * yok; enforce'ta da yakalayıcının 404 function_not_found'u (403 forbidden_fn değil). Modül yüklenirken bir kez kurulur.
+ */
+export function buildFnRules(env: Record<string, string | undefined> = process.env): ReadonlyMap<string, RawRule> {
+  const groups: Array<[RawRule, string[]]> = ownerFlagOn(env) ? [...RULE_GROUPS, ['admin', ['owner']]] : RULE_GROUPS;
+  return new Map(groups.flatMap(([rule, names]) => names.map((n) => [n, rule] as [string, RawRule])));
+}
+
 /** Map: `__proto__` / `constructor` gibi adlar prototipe düşmez. Tabloda olmayan ad = open (işleyici 404). */
-export const FN_RULES: ReadonlyMap<string, RawRule> = new Map(
-  RULE_GROUPS.flatMap(([rule, names]) => names.map((n) => [n, rule] as [string, RawRule])),
-);
+export const FN_RULES: ReadonlyMap<string, RawRule> = buildFnRules();
 
 /** `c.req.path` → kural anahtarı (/functions/v1/ sonrası ilk parça). Önek yoksa null. */
 export function fnKeyFromPath(path: string): string | null {

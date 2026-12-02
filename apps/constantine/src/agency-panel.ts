@@ -14,6 +14,7 @@
  */
 import type { Context } from 'hono';
 import { sql } from './db.js';
+import { asOrigin } from './owner/origin.js';
 import { sendEmail } from './resend-send.js';
 import {
   conciergeConfigured,
@@ -590,7 +591,8 @@ async function handleRequest(ctx: AgencyContext, body: unknown) {
   const startMin = timeToMinutes(startTime);
   const endMin = endMinutesUnwrapped(startTime, dur);
 
-  const insertRows = await sql`
+  // SPEC-OWNER §4.4 Sınıf C: köken 'ext:agency:<token satır id>' (token değeri asla); kapalıyken global sql.
+  const insertRows: any[] = await asOrigin(`ext:agency:${ctx.token.id}`, null, (db) => db`
     INSERT INTO agency_requests (
       agency_id, token_id, boat_id, date, start_time,
       duration_hours, guest_count, contact_name, contact_info, guest_name, notes,
@@ -602,7 +604,7 @@ async function handleRequest(ctx: AgencyContext, body: unknown) {
       ${sourceReseller}
     )
     RETURNING id
-  `;
+  `);
   const insertedId = insertRows[0]?.id;
   if (!insertedId) {
     return { status: 500, body: { error: 'failed to create request' } };

@@ -21,6 +21,7 @@
  */
 import type { Context } from 'hono';
 import { sql, withRequestContext } from './db.js';
+import { asUser } from './owner/origin.js';
 import { requireAuth } from './middleware.js';
 
 const CONSTANTINE_BOAT_ID = '222a10f8-6d66-41ec-9162-198d26d84cde';
@@ -406,13 +407,14 @@ export async function handleSettlementTransfer(c: Context) {
       return c.json({ error: 'occurred_at YYYY-MM-DD bekleniyor' }, 400);
     }
 
-    const [tx] = await sql<any[]>`
+    // SPEC-OWNER §4.4 Sınıf A: OWNER_LAYER=on iken istek bağlamında (claim + 'fn:settlement-transfer'); kapalıyken global sql.
+    const [tx] = await asUser({ userId: access.userId, role: requireAuth(c)?.role }, 'fn:settlement-transfer', (db) => db<any[]>`
       INSERT INTO partner_transactions
         (payer_id, payee_id, amount_try, occurred_at, note, created_by)
       VALUES
         (${payer_id}, ${payee_id}, ${amount_try}, ${occurred_at}, ${note}, ${access.userId})
       RETURNING id, payer_id, payee_id, amount_try, occurred_at, note, created_by, created_at
-    `;
+    `) as any[];
 
     return c.json({
       ok: true,

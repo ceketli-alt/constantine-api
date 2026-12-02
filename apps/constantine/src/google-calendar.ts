@@ -5,6 +5,7 @@
 import type { Context } from 'hono';
 import { sql } from './db.js';
 import { requireAuth } from './middleware.js';
+import { asUser } from './owner/origin.js';
 import {
   getAccessTokenForBoat,
   listCalendarEventsAll,
@@ -214,12 +215,13 @@ export async function handleCalendarBackfill(c: Context): Promise<Response> {
       const calId = bk.boat_cal_id || 'primary';
       const accessToken = await getAccessTokenForBoat(bk.boat_id);
       const { id: googleId } = await createCalendarEvent({ accessToken, calendarId: calId, event });
-      await sql`
+      // SPEC-OWNER §4.4 Sınıf A (OWNER_LAYER=on: istek bağlamı + fn: kökeni; kapalıyken global sql, bit-aynı)
+      await asUser({ userId: auth.userId, role: auth.role }, 'fn:google-calendar-backfill', (db) => db`
         UPDATE bookings
         SET google_event_id = ${googleId}, google_calendar_id = ${calId},
             google_synced_at = now(), google_sync_source = 'pushed'
         WHERE id = ${bk.id}
-      `;
+      `);
       created++;
     } catch (err: any) {
       failed++;
@@ -306,7 +308,8 @@ export async function handleCalendarImport(c: Context): Promise<Response> {
       // ₺212.696,86 görünmez ciro ve buna bağlı yanlış ortak mutabakatı.
       // Takvim içe aktarımının para birimi kavramı yok — tutarlar TRY girilir,
       // dolayısıyla kur 1 ve TRY aynası tutarın kendisidir.
-      const inserted = await sql`
+      // SPEC-OWNER §4.4 Sınıf A (OWNER_LAYER=on: istek bağlamı + fn: kökeni; kapalıyken global sql, bit-aynı)
+      const inserted: any[] = await asUser({ userId: auth.userId, role: auth.role }, 'fn:google-calendar-import', (db) => db`
         INSERT INTO bookings (
           date, guest_name, contact,
           adult, child, infant,
@@ -329,7 +332,7 @@ export async function handleCalendarImport(c: Context): Promise<Response> {
           ${row.google_event_id}, ${row.google_calendar_id}, now(), 'pulled'
         )
         RETURNING id
-      `;
+      `);
       const newId = inserted[0]?.id;
       if (!newId) throw new Error('insert returned no id');
       created.push(newId);
@@ -355,6 +358,38 @@ export function shouldDeleteCancelledOnPush(
   if (env.CALENDAR_PUSH_CANCEL_DELETES !== '1') return false;
   if (action === 'delete') return false;
   return status === 'cancelled' || approvalStatus === 'rejected';
+}
+
+/**
+ * Rezervasyon satırından Google etkinlik gövdesi (handleCalendarPush ve sahip geri almasının takvim eşitlemesi,
+ * SPEC-OWNER §6.3, aynı metni basar). Saf. Tarih/saat ayrıştırılamazsa null.
+ */
+export function buildBookingCalendarEvent(bk: any) {
+  // Build event — bk.date Date objesi de olabilir, ISO timestamp string de.
+  // DATE artık db.ts'teki özel tiple düz 'YYYY-MM-DD' string gelir; instanceof dalı eski/olağan dışı
+  // kaynaklara (JS Date, saatli ISO) karşı defans olarak kaldı.
+  // Her iki durumda da yyyy-MM-dd al.
+  const datePart = (bk.date instanceof Date)
+    ? bk.date.toISOString().slice(0, 10)
+    : String(bk.date).slice(0, 10);
+  const timePart = (bk.start_time && String(bk.start_time).slice(0, 8)) || '12:00:00';
+  const start = new Date(`${datePart}T${timePart}`);
+  if (Number.isNaN(start.getTime())) return null;
+  const dur = Number(bk.duration_hours || 2);
+  const end = new Date(start.getTime() + dur * 3600_000);
+  const adult = Number(bk.adult || 0), child = Number(bk.child || 0), infant = Number(bk.infant || 0);
+  const channelPrefix = bk.channel_name ? `[${bk.channel_name}] ` : '';
+  return {
+    summary: `${channelPrefix}${bk.guest_name || '(misafir)'}`,
+    description: [
+      `Misafir: ${bk.guest_name || ''}`,
+      bk.contact ? `İletişim: ${bk.contact}` : '',
+      `Kişi: ${adult}A/${child}C/${infant}I`,
+      bk.notes ? `Not: ${bk.notes}` : '',
+    ].filter(Boolean).join('\n'),
+    start: { dateTime: start.toISOString(), timeZone: 'Europe/Istanbul' },
+    end:   { dateTime: end.toISOString(),   timeZone: 'Europe/Istanbul' },
+  };
 }
 
 export async function handleCalendarPush(c: Context): Promise<Response> {
@@ -439,51 +474,30 @@ export async function handleCalendarPush(c: Context): Promise<Response> {
   if (action === 'delete') {
     if (bk.google_event_id) {
       await deleteCalendarEvent({ accessToken, calendarId: calId, eventId: bk.google_event_id });
-      await sql`UPDATE bookings SET google_event_id = NULL, google_calendar_id = NULL, google_synced_at = NULL WHERE id = ${body.booking_id}`;
+      await asUser({ userId: auth.userId, role: auth.role }, 'fn:google-calendar-push', (db) =>
+        db`UPDATE bookings SET google_event_id = NULL, google_calendar_id = NULL, google_synced_at = NULL WHERE id = ${body.booking_id}`);
     }
     // Frontend `action: 'deleted'` field'ı bekliyor — yoksa "unexpected response" 'failed' döner
     // ve Bookings sayfasındaki delete mutation DB delete'i atmaz (orphan-prevention guard).
     return c.json({ ok: true, action: 'deleted' });
   }
 
-  // Build event — bk.date Date objesi de olabilir, ISO timestamp string de.
-  // DATE artık db.ts'teki özel tiple düz 'YYYY-MM-DD' string gelir; instanceof dalı eski/olağan dışı
-  // kaynaklara (JS Date, saatli ISO) karşı defans olarak kaldı.
-  // Her iki durumda da yyyy-MM-dd al.
-  const datePart = (bk.date instanceof Date)
-    ? bk.date.toISOString().slice(0, 10)
-    : String(bk.date).slice(0, 10);
-  const timePart = (bk.start_time && String(bk.start_time).slice(0, 8)) || '12:00:00';
-  const start = new Date(`${datePart}T${timePart}`);
-  if (Number.isNaN(start.getTime())) {
+  const event = buildBookingCalendarEvent(bk);
+  if (!event) {
     return c.json({ error: 'invalid_date', date: String(bk.date), start_time: String(bk.start_time) }, 400);
   }
-  const dur = Number(bk.duration_hours || 2);
-  const end = new Date(start.getTime() + dur * 3600_000);
-  const adult = Number(bk.adult || 0), child = Number(bk.child || 0), infant = Number(bk.infant || 0);
-  const channelPrefix = bk.channel_name ? `[${bk.channel_name}] ` : '';
-  const event = {
-    summary: `${channelPrefix}${bk.guest_name || '(misafir)'}`,
-    description: [
-      `Misafir: ${bk.guest_name || ''}`,
-      bk.contact ? `İletişim: ${bk.contact}` : '',
-      `Kişi: ${adult}A/${child}C/${infant}I`,
-      bk.notes ? `Not: ${bk.notes}` : '',
-    ].filter(Boolean).join('\n'),
-    start: { dateTime: start.toISOString(), timeZone: 'Europe/Istanbul' },
-    end:   { dateTime: end.toISOString(),   timeZone: 'Europe/Istanbul' },
-  };
 
   if (action === 'create' || !bk.google_event_id) {
     const { id, htmlLink } = await createCalendarEvent({ accessToken, calendarId: calId, event });
-    await sql`
+    await asUser({ userId: auth.userId, role: auth.role }, 'fn:google-calendar-push', (db) => db`
       UPDATE bookings SET google_event_id = ${id}, google_calendar_id = ${calId}, google_synced_at = now(), google_sync_source = 'pushed'
       WHERE id = ${body.booking_id}
-    `;
+    `);
     return c.json({ ok: true, action: 'created', id, htmlLink });
   }
 
   await updateCalendarEvent({ accessToken, calendarId: calId, eventId: bk.google_event_id, event });
-  await sql`UPDATE bookings SET google_synced_at = now() WHERE id = ${body.booking_id}`;
+  await asUser({ userId: auth.userId, role: auth.role }, 'fn:google-calendar-push', (db) =>
+    db`UPDATE bookings SET google_synced_at = now() WHERE id = ${body.booking_id}`);
   return c.json({ ok: true, action: 'updated', id: bk.google_event_id, updated: true });
 }

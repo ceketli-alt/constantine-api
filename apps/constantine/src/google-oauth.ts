@@ -6,6 +6,7 @@
 import type { Context } from 'hono';
 import crypto from 'node:crypto';
 import { sql } from './db.js';
+import { asOrigin } from './owner/origin.js';
 import { requireAuth } from './middleware.js';
 import {
   GOOGLE_OAUTH_AUTH_URL,
@@ -179,7 +180,10 @@ export async function handleGoogleOAuthCallback(c: Context): Promise<Response> {
     const userInfo = await fetchGoogleUserInfo(tokens.access_token);
     const expiresAt = new Date(Date.now() + tokens.expires_in * 1000).toISOString();
 
-    await sql`
+    // SPEC-OWNER §4.4 Sınıf B: kullanıcının başlattığı bağlantı (claim yok; köken + tetikleyen etiketi). Kurulum davetiyle
+    // (state.user_id boş) başlatıldıysa dış kaynak. Yalnız OWNER_LAYER=on; kapalıyken global sql, bit-aynı.
+    const oauthOrigin = stateRow.user_id ? 'fn:google-oauth-callback' : 'ext:google-oauth-callback';
+    await asOrigin(oauthOrigin, stateRow.user_id, (db) => db`
       INSERT INTO boat_google_credentials
         (boat_id, refresh_token, access_token, access_token_expires_at, scope, updated_at)
       VALUES
@@ -190,9 +194,9 @@ export async function handleGoogleOAuthCallback(c: Context): Promise<Response> {
         access_token_expires_at = EXCLUDED.access_token_expires_at,
         scope = EXCLUDED.scope,
         updated_at = now()
-    `;
+    `);
 
-    await sql`
+    await asOrigin(oauthOrigin, stateRow.user_id, (db) => db`
       UPDATE boats SET
         google_calendar_connected = true,
         google_calendar_email = ${userInfo.email},
@@ -200,7 +204,7 @@ export async function handleGoogleOAuthCallback(c: Context): Promise<Response> {
         google_connected_at = now(),
         google_connected_by = ${stateRow.user_id}
       WHERE id = ${stateRow.boat_id}
-    `;
+    `);
 
     await sql`UPDATE google_oauth_states SET consumed_at = now() WHERE state = ${state}`;
 

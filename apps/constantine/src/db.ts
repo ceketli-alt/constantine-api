@@ -26,7 +26,14 @@ export const sql = postgres(DATABASE_URL, {
 
 type TxSql = postgres.TransactionSql<{ numeric: number; bigint: number }>;
 
-export interface RequestContext { userId?: string; role?: string; email?: string; jwt?: string }
+export interface RequestContext {
+  userId?: string; role?: string; email?: string; jwt?: string;
+  /**
+   * SPEC-OWNER §7.3: X-Client-Batch (doğrulanmış uuid) → audit.client_batch. Yalnız OWNER_LAYER=on iken rest.ts / RPC
+   * doldurur; verilmezse (bugünkü tüm çağrılar) hiçbir şey yapılmaz. Yalnız gruplama etiketi, yetki kararı değil.
+   */
+  clientBatch?: string;
+}
 
 /**
  * RLS (0019) seçenekleri. Verilmezse (bugünkü tüm çağrılar) davranış birebir eskisi gibi.
@@ -60,6 +67,7 @@ export async function applyRequestContext(tx: ContextTx, ctx: RequestContext, op
   if (ctx.role) await tx`SELECT set_config('request.jwt.claim.role', ${ctx.role}, true)`;
   if (ctx.email) await tx`SELECT set_config('request.jwt.claim.email', ${ctx.email}, true)`;
   if (ctx.jwt) await tx`SELECT set_config('request.jwt.claims', ${ctx.jwt}, true)`;
+  if (ctx.clientBatch) await tx`SELECT set_config('audit.client_batch', ${ctx.clientBatch}, true)`;
   if (!opts) return;
   // cy.rls YALNIZ rol gerçekten crm_rest'e geçtiğinde set edilir (DB doğrulamalı SA'da set edilmez):
   // GUC "bu transaction crm_rest altında" demektir; rol değişmeden set edilmesi yanıltıcı olurdu.
