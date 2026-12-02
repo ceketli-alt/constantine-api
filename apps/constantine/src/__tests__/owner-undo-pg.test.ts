@@ -65,6 +65,15 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER §6 geri alma (gerçek PG)', () =
     expect(u).toMatchObject({ undo_of: ch.id, undo_batch_id: r.batch_id, origin: 'owner-undo', actor_id: owner });
     expect(status(ch.id)).toBe('undone');
     expect(r.applied[0].new_change_ids).toEqual([u.id]);
+    // undo_of yalnız batch BU txid'de açılmışsa yazılır: var olan bir batch numarasını başka işlemde taklit etmek etiket üretmez
+    await commitAs(sql, fx.sa2, async (tx) => {
+      await tx`select set_config('audit.undo_batch', ${String(r.batch_id)}, true)`;
+      await tx`select set_config('audit.undo_of', ${String(ch.id)}, true)`;
+      await tx`update tasks set title = 'U1-sahte' where id = ${t}::uuid`;
+    });
+    const fake = lastChange(`table_name = 'tasks' and row_key = '${t}'`);
+    expect(fake).toMatchObject({ undo_batch_id: null, undo_of: null });
+    expect(status(ch.id)).toBe('undone');
   });
 
   it('U-2 çakışma → conflict (+fark, sonraki değişiklikler); force ile uygulanır', async () => {
