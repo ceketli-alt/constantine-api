@@ -21,6 +21,11 @@ import {
 import { parseCheck, parseOverride, parseSetting, parseConflictsQuery, parseResolve } from './conflict.js';
 import { UUID_RE } from '../owner/flag.js';
 import { registerPartnershipRoutes, type FinRunOut } from './partnership.js';
+import {
+  parseCancel, parseCancelState, parseDecision, parseRevert, parseChangeRequest, parseRequestsQuery, parseCancelReport,
+  buildStatusSql,
+} from './cancel.js';
+import { syncBookingCalendar } from '../owner/calendar.js';
 
 export const FIN_PREFIX = '/functions/v1/fin';
 
@@ -86,6 +91,12 @@ async function run(
       if (!runOpts.quiet) console.log(`[fin] ${endpoint} ok booking=${b} ms=${Date.now() - t0}`);
     }
     if (out.raw) return out.raw;
+    if (out.after) {
+      // F4: yan etki (Google takvim) yalnız COMMIT'ten sonra; hatası yanıtı bozmaz (200 + calendar.ok:false).
+      let cal: Record<string, unknown>;
+      try { cal = await out.after(); } catch { cal = { ok: false, error_code: 'calendar_error' }; }
+      return c.json({ ...(out.body as Record<string, unknown>), calendar: cal });
+    }
     return c.json(out.body as Record<string, unknown>);
   } catch (e) {
     const m = mapFinDbError(e);
@@ -131,7 +142,10 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
     if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
     try {
       // F1 metni bayraklar kapalıyken aynen; F3/F6 açıkken kendi kurulum sütunlarıyla (PARCA-F3 §5, PARCA-F6 §4.4).
-      const rows = await withRequestContext(ctxOf(c, auth, false), (tx) => (opts.flags.conflict && opts.flags.partnership
+      // F4: FIN_CANCEL açıkken tek ek dal (sabit parçalardan kurulan metin; kapalıyken 4 dal birebir aynı).
+      const rows = await withRequestContext(ctxOf(c, auth, false), (tx) => (opts.flags.cancel
+        ? tx.unsafe(buildStatusSql(opts.flags))
+        : opts.flags.conflict && opts.flags.partnership
         ? tx`
         SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed,
                to_regclass('fin.conflict_setting') IS NOT NULL AS conflict_installed,
@@ -146,12 +160,13 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
                to_regclass('fin.partnership') IS NOT NULL AS pinstalled`
         : tx`
         SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed`));
-      const s = (rows[0] ?? {}) as { active?: boolean; installed?: boolean; conflict_installed?: boolean; pinstalled?: boolean };
+      const s = (rows[0] ?? {}) as { active?: boolean; installed?: boolean; conflict_installed?: boolean; pinstalled?: boolean; cinstalled?: boolean };
       if (s.active !== true) return c.json({ error: 'forbidden', code: 'inactive' }, 403);
       return c.json({
         ledger: opts.flags.ledger && s.installed === true,
         conflict: opts.flags.conflict && s.conflict_installed === true,
-        cancel: false, fx: false, partnership: opts.flags.partnership && s.pinstalled === true, kasa: false, cutover: null,
+        cancel: opts.flags.cancel && s.cinstalled === true,
+        fx: false, partnership: opts.flags.partnership && s.pinstalled === true, kasa: false, cutover: null,
       });
     } catch (e) {
       const m = mapFinDbError(e);
@@ -197,9 +212,12 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
     });
   });
 
+  // F4 (PARCA-F4 §5.2): iptal uçları defter rotalarıyla birlikte (cancel ⇒ ledger).
+  if (opts.flags.cancel) registerCancelRoutes(app, opts);
+
   app.get(`${P}/movements`, async (c) => {
     const q = queryOf(c);
-    const p = parseMovementsQuery(q);
+    const p = parseMovementsQuery(q, { cancel: opts.flags.cancel });
     if (!p.ok) return badRequest(c, p.field);
     const csv = q.format === 'csv';
     return run(c, csv ? 'movements.csv' : 'movements', opts, async (tx) => {
@@ -225,6 +243,65 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
       });
       return { body: null, raw };
     });
+  });
+}
+
+/**
+ * SPEC-FIN §7, PARCA-F4 §5.2 — iptal / onay / değişiklik talebi uçları (yalnız FIN_CANCEL=on; cancel ⇒ ledger).
+ * Rol ve iş kuralları DB'de (fin.cancel_open, fin.request_decide, fin.cancel_revert, fin.change_open, ...).
+ * Rezervasyon iptal edildiyse ya da Geri alındıysa Google takvim işi COMMIT'ten SONRA (syncBookingCalendar; S-18).
+ */
+function registerCancelRoutes(app: Hono, opts: FinRouteOptions): void {
+  const P = FIN_PREFIX;
+  const authed = (c: Context) => { const a = requireAuth(c); return !!a && !!a.userId; };
+  const calendarAfter = (id: string) => async (): Promise<Record<string, unknown>> => {
+    const r = await syncBookingCalendar(id);
+    if (!r.ok) console.warn(`[fin] cancel calendar fail code=${r.error_code ?? 'calendar_error'}`);
+    else if (r.skipped) console.log(`[fin] cancel calendar skip=${r.skipped}`);
+    else console.log('[fin] cancel calendar ok');
+    const { booking_id: _b, action: _a, ...rest } = r;
+    return rest;
+  };
+  const call = (c: Context, endpoint: string, parsed: Parsed, sqlFn: string, quiet = false) => {
+    if (!parsed.ok) return badRequest(c, parsed.field);
+    return run(c, endpoint, opts, async (tx) => {
+      const rows = await tx.unsafe(`SELECT fin.${sqlFn}($1::text::jsonb) AS r`, [JSON.stringify(parsed.value)]);
+      const r = (rows[0]?.r ?? null) as Record<string, unknown> | null;
+      const cb = typeof r?.calendar_booking === 'string' && UUID_RE.test(r.calendar_booking) ? r.calendar_booking : null;
+      const booking = typeof r?.booking_id === 'string' ? r.booking_id : null;
+      return { body: r, booking, ...(cb ? { after: calendarAfter(cb) } : {}) };
+    }, { quiet });
+  };
+
+  app.post(`${P}/cancel`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'cancel', parseCancel(await readJson(c)), 'cancel_open');
+  });
+  app.get(`${P}/cancel/state`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'cancel/state', parseCancelState(queryOf(c)), 'cancel_state', true);
+  });
+  app.get(`${P}/cancel/report`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'cancel/report', parseCancelReport(queryOf(c)), 'cancel_report', true);
+  });
+  app.post(`${P}/cancel/:id/revert`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'cancel/revert', parseRevert(c.req.param('id'), await readJson(c)), 'cancel_revert');
+  });
+  for (const action of ['approve', 'reject', 'withdraw'] as const) {
+    app.post(`${P}/requests/:id/${action}`, async (c) => {
+      if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+      return call(c, `requests/${action}`, parseDecision(action, c.req.param('id'), await readJson(c)), 'request_decide');
+    });
+  }
+  app.get(`${P}/requests`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'requests', parseRequestsQuery(queryOf(c)), 'requests_list', true);
+  });
+  app.post(`${P}/change-request`, async (c) => {
+    if (!authed(c)) return c.json(UNAUTHORIZED, 401);
+    return call(c, 'change-request', parseChangeRequest(await readJson(c)), 'change_open');
   });
 }
 
