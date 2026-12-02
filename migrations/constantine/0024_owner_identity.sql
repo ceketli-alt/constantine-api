@@ -67,12 +67,16 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
 $$;
 
 create or replace function public.app_is_owner() returns boolean
-language sql stable security definer set search_path = pg_catalog, pg_temp as $$
-  select public.app_claim_state() = 'uuid' and exists (
+language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
+begin
+  -- plpgsql + erken dönüş: SQL fonksiyonunda planlayıcı seçicilik tahmini için current_setting(...)::uuid'i
+  -- claim geçersizken de değerlendirip 22P02 atıyordu; geçersiz claim = sahip değil (false).
+  if public.app_claim_state() <> 'uuid' then return false; end if;
+  return exists (
     select 1 from public.crm_owner o join public.profiles p on p.id = o.user_id
     where o.user_id = current_setting('request.jwt.claim.sub', true)::uuid
-      and p.active is true and p.role = 'super_admin'::public.user_role)
-$$;
+      and p.active is true and p.role = 'super_admin'::public.user_role);
+end $$;
 
 create or replace function public.crm_owner_guard() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$

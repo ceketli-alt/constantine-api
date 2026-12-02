@@ -200,7 +200,7 @@ language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
   if public.app_owner_id() is null or public.app_claim_state() = 'none' then return new; end if;
   if new.event_type = 'owner_undo'
-     and not (current_setting('cy.undoing', true) = '1' and public.app_is_owner()) then
+     and not (coalesce(current_setting('cy.undoing', true), '') = '1' and public.app_is_owner()) then
     raise exception 'Bu olay türünü yalnız sahibin geri alması yazar.'
       using errcode = '42501', constraint = 'crm_guard_owner_event';
   end if;
