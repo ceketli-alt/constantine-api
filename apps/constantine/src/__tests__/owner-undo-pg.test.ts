@@ -123,7 +123,10 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER §6 geri alma (gerçek PG)', () =
     // U-9 yan etki bastırma: puan/oluşturma olayı yok, tek owner_undo olayı
     const ev1 = (await sql`select count(*)::int as n from activity_events where target_id = any(${[b, be]}::uuid[])`)[0]!.n;
     expect(ev1).toBe(ev0 + 1); // silme sırasında booking_deleted (sahip dışı SA); geri almada yeni olay yok
-    const ou = await sql`select user_id::text as u, category, points, metadata from activity_events where event_type = 'owner_undo' and metadata->>'batch_id' = ${String(r.batch_id)}`;
+    // batch numarası küme yeniden kurulunca (M-1) tekrar 1'den başlar: yalnız bu koşudaki olay
+    const ou = await sql`select user_id::text as u, category, points, metadata from activity_events
+                          where event_type = 'owner_undo' and metadata->>'batch_id' = ${String(r.batch_id)} and metadata->'change_ids' @> ${JSON.stringify([d.id])}::text::jsonb
+                            and created_at > now() - interval '5 minutes'`;
     expect(ou).toHaveLength(1);
     expect(ou[0]).toMatchObject({ u: owner, category: 'critical', points: 0 });
     // restored_elsewhere
@@ -132,7 +135,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER §6 geri alma (gerçek PG)', () =
     await as(fx.sa2, `delete from expenses where id = $1::uuid`, [e]);
     cleanup.push(() => sql`delete from expenses where id = ${e}::uuid`);
     const ed = lastChange(`table_name = 'expenses' and row_key = '${e}' and op = 'D'`);
-    const [{ id: drId }] = await sql`select id from deleted_records where record_id = ${e}::uuid`;
+    const drId = (await sql`select id from deleted_records where record_id = ${e}::uuid`)[0]!.id;
     await as(owner, `select public.restore_deleted_record($1::bigint)`, [drId]);
     expect(status(ed.id)).toBe('restored_elsewhere');
     const pe = await preview({ change_id: ed.id });
@@ -376,7 +379,7 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER §6 geri alma (gerçek PG)', () =
     expect(p.conflicts_total).toBe(0);
     const r = await apply({ change_id: sale.id }, p.preview_token);
     expect(r.ok, JSON.stringify(r)).toBe(true);
-    const [{ q }] = await sql`select stock_qty::float as q from extras where id = ${x}::uuid`;
+    const q = (await sql`select stock_qty::float as q from extras where id = ${x}::uuid`)[0]!.q;
     expect(q).toBe(8);
     const mv = await sql`select delta::float as d, reason from stock_movements where extra_id = ${x}::uuid order by created_at, delta`;
     expect(mv.reduce((s: number, m: any) => s + m.d, 0)).toBe(-2);

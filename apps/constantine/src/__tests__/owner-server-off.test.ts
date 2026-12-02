@@ -152,7 +152,7 @@ describe('G-2 OWNER_LAYER tanımsız', () => {
       H.state.globalSql.length = 0; logs = [];
       const r = await req(p.includes('undo') ? 'POST' : 'GET', p, who, role);
       expect(r.status, p).toBe(404);
-      expect((await r.json()).error).toBe('function_not_found');
+      expect((await r.json() as any).error).toBe('function_not_found');
       expect(H.state.globalSql.filter((q) => /boat_assignments/.test(String(q.text))), p).toHaveLength(0);
       expect(logs.filter((l) => l.includes('[rls-shadow]')), p).toEqual([]);
     }

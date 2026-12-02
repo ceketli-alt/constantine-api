@@ -181,11 +181,11 @@ describe('kablolama', () => {
     for (const p of ['/functions/v1/owner/me', '/functions/v1/%6Fwner/me']) {
       const r = await req('GET', p, U.crew, 'crew');
       expect(r.status, p).toBe(403);
-      expect(await r.json()).toEqual({ error: 'forbidden', code: 'forbidden_fn' });
+      expect(await r.json() as any).toEqual({ error: 'forbidden', code: 'forbidden_fn' });
     }
     const r = await req('GET', '/functions/v1/owner/changes', U.sa2, 'super_admin');
     expect(r.status).toBe(403);
-    expect(await r.json()).toMatchObject({ code: 'owner_only' });
+    expect(await r.json() as any).toMatchObject({ code: 'owner_only' });
   });
 });
 
@@ -209,7 +209,7 @@ describe('/owner/*', () => {
   it('sahip dışı → 403 owner_only + ret kaydı (60 sn tekil); satır yok → owner_not_configured', async () => {
     const r = await req('GET', '/functions/v1/owner/changes?table=bookings', U.sa2, 'super_admin');
     expect(r.status).toBe(403);
-    expect(await r.json()).toEqual({ error: 'forbidden', code: 'owner_only', message: 'Bu sayfa yalnız sahibe açık.' });
+    expect(await r.json() as any).toEqual({ error: 'forbidden', code: 'owner_only', message: 'Bu sayfa yalnız sahibe açık.' });
     await req('GET', '/functions/v1/owner/changes', U.sa2, 'super_admin');
     expect(H.state.denied).toEqual([[U.sa2, 'super_admin', 'fn', 'fn:owner/changes', 'owner_only', 1]]);
     expect(logs.some((l) => l.includes('[owner] deny code=owner_only'))).toBe(true);
@@ -217,7 +217,7 @@ describe('/owner/*', () => {
     H.state.owner = null;
     const n = await req('GET', '/functions/v1/owner/tables', U.owner, 'super_admin');
     expect(n.status).toBe(403);
-    expect(await n.json()).toEqual({ error: 'forbidden', code: 'owner_not_configured' });
+    expect(await n.json() as any).toEqual({ error: 'forbidden', code: 'owner_not_configured' });
   });
 
   it('changes: filtre doğrulaması (400 bad_filter, DB\'ye gitmeden) ve geçerli filtre jsonb olarak', async () => {
@@ -227,7 +227,7 @@ describe('/owner/*', () => {
     expect(H.state.wrc).toHaveLength(0);
     const ok = await req('GET', '/functions/v1/owner/changes?table=bookings&op=U&limit=10&kind=system', U.owner, 'super_admin');
     expect(ok.status).toBe(200);
-    expect((await ok.json()).filter).toEqual({ table: 'bookings', op: 'U', limit: 10, kind: 'system' });
+    expect((await ok.json() as any).filter).toEqual({ table: 'bookings', op: 'U', limit: 10, kind: 'system' });
     expect(H.state.wrc.at(-1)!.ctx).toMatchObject({ userId: U.owner, role: 'super_admin' });
   });
 
@@ -239,7 +239,7 @@ describe('/owner/*', () => {
     expect(await pv.json()).toEqual({ plan: [], preview_token: tokn });
     const ok = await req('POST', '/functions/v1/owner/undo', U.owner, 'super_admin', { change_id: 1, preview_token: tokn, force: true });
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ batch_id: 7, applied: [{ change_id: 1, new_change_ids: [2] }], skipped_rows: [], side_effects: {} });
+    expect(await ok.json() as any).toEqual({ batch_id: 7, applied: [{ change_id: 1, new_change_ids: [2] }], skipped_rows: [], side_effects: {} });
     expect(logs).toContain('[owner] undo batch=7 changes=1 forced=true loss=false');
     for (const [res, status, code] of [
       [{ ok: false, code: 'state_changed', preview: { x: 1 } }, 409, 'state_changed'], [{ ok: false, code: 'conflict' }, 409, 'conflict'],
@@ -250,13 +250,13 @@ describe('/owner/*', () => {
       H.state.applyResult = res as any;
       const r = await req('POST', '/functions/v1/owner/undo', U.owner, 'super_admin', { change_id: 1, preview_token: tokn });
       expect(r.status, code).toBe(status);
-      expect((await r.json()).code).toBe(code);
+      expect((await r.json() as any).code).toBe(code);
     }
     for (const [err, status, code] of [[{ code: '23505' }, 409, 'unique_conflict'], [{ code: '55P03' }, 409, 'busy'], [{ code: '57014' }, 503, 'owner_unavailable']] as const) {
       H.state.applyThrow = err as any;
       const r = await req('POST', '/functions/v1/owner/undo', U.owner, 'super_admin', { change_id: 1, preview_token: tokn });
       expect(r.status, code).toBe(status);
-      expect((await r.json()).code).toBe(code);
+      expect((await r.json() as any).code).toBe(code);
     }
     const t = H.state.wrc.at(-1)!.trace;
     expect(t.some((x) => String(x.unsafe ?? '').includes("statement_timeout = '120s'"))).toBe(true);
@@ -265,7 +265,7 @@ describe('/owner/*', () => {
   it('takvim: batch yok → 404 batch_not_found', async () => {
     const r = await req('POST', '/functions/v1/owner/undo/5/calendar', U.owner, 'super_admin');
     expect(r.status).toBe(404);
-    expect(await r.json()).toEqual({ error: 'not_found', code: 'batch_not_found' });
+    expect(await r.json() as any).toEqual({ error: 'not_found', code: 'batch_not_found' });
   });
 });
 
@@ -278,7 +278,7 @@ describe('admin-set-password / admin-unlock-login (§4.2 madde 7–8)', () => {
       H.state.wrc.length = 0;
       const r = await req('POST', '/functions/v1/admin-set-password', U.sa2, 'super_admin', body(t));
       expect(r.status, t).toBe(403);
-      expect(await r.json()).toEqual({ error: 'forbidden', code: 'owner_only', detail: 'Bu hesabın şifresini yalnız sahip sıfırlayabilir.' });
+      expect(await r.json() as any).toEqual({ error: 'forbidden', code: 'owner_only', detail: 'Bu hesabın şifresini yalnız sahip sıfırlayabilir.' });
       expect(H.state.wrc.flatMap((w) => w.trace).some((x) => /password_hash/.test(String(x.text)))).toBe(false);
     }
     expect(H.state.denied[0]).toEqual([U.sa2, 'super_admin', 'fn', 'fn:admin-set-password', 'owner_only', 1]);
@@ -317,7 +317,7 @@ describe('REST (§4.4, §7.3)', () => {
     for (const p of ['/rest/v1/boat_google_credentials?select=*', '/rest/v1/system_email_credentials', '/rest/v1/app_config?key=eq.onesignal_api_key', '/rest/v1/app_config']) {
       const r = await req('GET', p, U.crew, 'crew');
       expect(r.status, p).toBe(403);
-      expect(await r.json()).toEqual({ error: 'forbidden', code: 'secret_table', message: 'Bu tablo yalnız yöneticiye açık.' });
+      expect(await r.json() as any).toEqual({ error: 'forbidden', code: 'secret_table', message: 'Bu tablo yalnız yöneticiye açık.' });
     }
     expect((await req('GET', '/rest/v1/app_config?key=eq.sales.cron_enabled&select=value', U.partner, 'partner')).status).toBe(200);
     expect((await req('GET', '/rest/v1/boat_google_credentials', U.sa2, 'super_admin')).status).toBe(200);
@@ -339,7 +339,7 @@ describe('REST (§4.4, §7.3)', () => {
     H.state.restThrow = { code: '42501', constraint_name: 'crm_guard_owner_role', message: 'Yönetici, ortak ve muhasebeci rolünü yalnız sahip verebilir ya da alabilir.' };
     const r = await req('PATCH', '/rest/v1/profiles?id=eq.x', U.sa2, 'super_admin', { role: 'super_admin' });
     expect(r.status).toBe(400);
-    expect(await r.json()).toEqual({ message: 'Yönetici, ortak ve muhasebeci rolünü yalnız sahip verebilir ya da alabilir.', code: 'rest_error' });
+    expect(await r.json() as any).toEqual({ message: 'Yönetici, ortak ve muhasebeci rolünü yalnız sahip verebilir ya da alabilir.', code: 'rest_error' });
     expect(H.state.denied).toEqual([[U.sa2, 'super_admin', 'rest', 'profiles', 'crm_guard_owner_role', 1]]);
     H.state.restThrow = { code: '42501', constraint_name: 'crm_guard_profiles', message: 'x' };
     await req('PATCH', '/rest/v1/profiles?id=eq.y', U.partner, 'partner', { role: 'crew' });

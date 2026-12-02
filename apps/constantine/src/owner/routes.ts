@@ -200,7 +200,7 @@ export function registerOwnerRoutes(app: Hono): void {
     const f = parseListFilter(queryOf(c), ['table', 'actor', 'from', 'to', 'op', 'row_key', 'txid', 'client_batch', 'kind', 'origin', 'status', 'cursor', 'limit']);
     if (!f.ok) return c.json(BAD_FILTER, 400);
     return asOwner(c, 'changes', async (tx) => {
-      const rows = await tx`SELECT audit.list_changes(${JSON.stringify(f.value)}::jsonb) AS r`;
+      const rows = await tx`SELECT audit.list_changes(${JSON.stringify(f.value)}::text::jsonb) AS r`;
       return c.json(rows[0]?.r ?? { items: [], next_cursor: null });
     });
   });
@@ -231,7 +231,7 @@ export function registerOwnerRoutes(app: Hono): void {
     const f = parseListFilter(queryOf(c), ['actor', 'from', 'to', 'cursor', 'limit']);
     if (!f.ok) return c.json(BAD_FILTER, 400);
     return asOwner(c, 'denied', async (tx) => {
-      const rows = await tx`SELECT audit.list_denied(${JSON.stringify(f.value)}::jsonb) AS r`;
+      const rows = await tx`SELECT audit.list_denied(${JSON.stringify(f.value)}::text::jsonb) AS r`;
       return c.json(rows[0]?.r ?? { items: [], next_cursor: null });
     });
   });
@@ -240,7 +240,7 @@ export function registerOwnerRoutes(app: Hono): void {
     const f = parseListFilter(queryOf(c), ['from', 'to', 'cursor', 'limit']);
     if (!f.ok) return c.json(BAD_FILTER, 400);
     return asOwner(c, 'alerts', async (tx) => {
-      const rows = await tx`SELECT audit.list_alerts(${JSON.stringify(f.value)}::jsonb) AS r`;
+      const rows = await tx`SELECT audit.list_alerts(${JSON.stringify(f.value)}::text::jsonb) AS r`;
       return c.json(rows[0]?.r ?? { items: [], next_cursor: null });
     });
   });
@@ -250,7 +250,7 @@ export function registerOwnerRoutes(app: Hono): void {
     if (!target) return c.json(BAD_TARGET, 400);
     return asOwner(c, 'undo/preview', async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = '60s'`, [], { simple: false });
-      const rows = await tx`SELECT audit.undo_preview(${JSON.stringify(target)}::jsonb) AS r`;
+      const rows = await tx`SELECT audit.undo_preview(${JSON.stringify(target)}::text::jsonb) AS r`;
       const r = (rows[0]?.r ?? {}) as Record<string, unknown>;
       if (r.ok !== true) return undoFailure(c, r);
       const { ok: _ok, ...plan } = r;
@@ -271,7 +271,7 @@ export function registerOwnerRoutes(app: Hono): void {
       } catch {
         return c.json({ error: 'unavailable', code: 'calendar_unavailable' }, 503);
       }
-      await tx`SELECT audit.log_calendar(${batchId}::bigint, ${JSON.stringify(results)}::jsonb)`;
+      await tx`SELECT audit.log_calendar(${batchId}::bigint, ${JSON.stringify(results)}::text::jsonb)`;
       const ok = results.filter((r) => r.ok).length;
       console.log(`[owner] calendar batch=${batchId} ok=${ok} fail=${results.length - ok}`);
       return c.json({ results });
@@ -294,7 +294,7 @@ export function registerOwnerRoutes(app: Hono): void {
     const reason = typeof b.reason === 'string' ? b.reason : null;
     return asOwner(c, 'undo', async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = '120s'`, [], { simple: false });
-      const rows = await tx`SELECT audit.undo_apply(${JSON.stringify(target)}::jsonb, ${token}, ${force}, ${acceptLoss}, ${reason}) AS r`;
+      const rows = await tx`SELECT audit.undo_apply(${JSON.stringify(target)}::text::jsonb, ${token}, ${force}, ${acceptLoss}, ${reason}) AS r`;
       const r = (rows[0]?.r ?? {}) as Record<string, unknown>;
       if (r.ok !== true) return undoFailure(c, r);
       const applied = Array.isArray(r.applied) ? r.applied.length : 0;
