@@ -119,3 +119,81 @@ describe('kablolama birimleri', () => {
     expect(ownerGuardConstraint({ code: 'P0001', constraint_name: 'crm_guard_fin_ledger' })).toBeNull();
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// F6 (PARCA-F6 §4.5–4.6, §7.1 T-5)
+// ─────────────────────────────────────────────────────────────────────────────
+import { parsePartnershipSet, parseCombinedQuery, pctString } from '../fin/partnership.js';
+import { parseBoatParam, istanbulMonth } from '../settlement.js';
+
+describe('F6 mapFinDbError', () => {
+  it('crm_guard_owner_fin_partnership → 403 owner_only (+ mesaj); genel crm_guard_ dalına düşmez', () => {
+    expect(mapFinDbError(raise('crm_guard_owner_fin_partnership', 'Ortaklık tablosunu yalnız sahip değiştirebilir.'))).toEqual({
+      status: 403, body: { error: 'forbidden', code: 'owner_only', message: 'Ortaklık tablosunu yalnız sahip değiştirebilir.' },
+      constraint: 'crm_guard_owner_fin_partnership' });
+  });
+  it('crm_guard_fin_partnership_invariant → 409 guard_rejected + mesaj + detail.constraint', () => {
+    expect(mapFinDbError(raise('crm_guard_fin_partnership_invariant', 'Ortaklık tablosu tutarsız kalır (sum:2026-07-15:95).'))).toEqual({
+      status: 409, body: { error: 'conflict', code: 'guard_rejected', message: 'Ortaklık tablosu tutarsız kalır (sum:2026-07-15:95).',
+        detail: { constraint: 'crm_guard_fin_partnership_invariant' } }, constraint: 'crm_guard_fin_partnership_invariant' });
+  });
+  it.each(['bad_boat', 'bad_partner', 'bad_pct', 'partnership_sum', 'absorb_not_partner', 'period_order', 'no_change'])('P0001 %s → 422', (c) => {
+    expect(mapFinDbError({ code: 'P0001', message: c })).toEqual({ status: 422, body: { error: 'unprocessable', code: c } });
+  });
+  it('partnership_sum detail; partnership_invariant 409', () => {
+    expect(mapFinDbError({ code: 'P0001', message: 'partnership_sum', detail: '{"sum": "99.99"}' }))
+      .toEqual({ status: 422, body: { error: 'unprocessable', code: 'partnership_sum', detail: { sum: '99.99' } } });
+    expect(mapFinDbError({ code: 'P0001', message: 'partnership_invariant', detail: '{"violation":"gap:2026-08-01"}' }))
+      .toEqual({ status: 409, body: { error: 'conflict', code: 'partnership_invariant', detail: { violation: 'gap:2026-08-01' } } });
+  });
+  it('23P01: yalnız iki ortaklık kısıtı 409 partnership_overlap; başka 23P01 (ör. F3 crm_guard_fin_conflict) değişmeyen genel dal', () => {
+    for (const c of ['partnership_no_overlap', 'settlement_rule_no_overlap']) {
+      expect(mapFinDbError({ code: '23P01', constraint_name: c })).toEqual({ status: 409, body: { error: 'conflict', code: 'partnership_overlap' }, constraint: c });
+    }
+    expect(mapFinDbError({ code: '23P01', constraint_name: 'crm_guard_fin_conflict' })).toEqual({ status: 503, body: { error: 'unavailable', code: 'fin_unavailable' } });
+  });
+});
+
+describe('F6 girdi doğrulama', () => {
+  const B = '22222222-2222-4222-8222-222222222222';
+  const body = (o: Record<string, unknown> = {}) => ({ boat_id: U, valid_from: '2026-07-01', absorb_to_profile_id: B,
+    partners: [{ profile_id: B, pct: '40' }, { profile_id: U.toUpperCase(), pct: 60 }], ...o });
+  it.each([['40', '40'], [40, '40'], ['40.5', '40.5'], [40.55, '40.55'], ['100', '100'], [' 7.25 ', '7.25'], ['0', '0']])('pct %j → %j', (v, s) => {
+    expect(pctString(v)).toBe(s);
+  });
+  it.each(['40.555', '-1', 'abc', '1e2', '', '1000', NaN, Infinity, null, {}])('pct %j → null', (v) => {
+    expect(pctString(v)).toBeNull();
+  });
+  it('parsePartnershipSet: kimlikler küçük harf, pct dize; not boşsa yok', () => {
+    expect(parsePartnershipSet(body({ note: '  ' }))).toEqual({ ok: true, value: {
+      boat_id: U, valid_from: '2026-07-01', absorb_to_profile_id: B,
+      partners: [{ profile_id: B, pct: '40' }, { profile_id: U, pct: '60' }] } });
+    expect((parsePartnershipSet(body({ note: 'Haziran revizyonu' })) as any).value.note).toBe('Haziran revizyonu');
+  });
+  it.each([
+    [null, 'body'], [[], 'body'], [body({ boat_id: 'x' }), 'boat_id'], [body({ valid_from: '2026-02-30' }), 'valid_from'],
+    [body({ partners: [] }), 'partners'], [body({ partners: 'x' }), 'partners'], [body({ partners: [{ profile_id: 'x', pct: '1' }] }), 'partners'],
+    [body({ partners: [{ profile_id: B, pct: '40.555' }] }), 'pct'], [body({ partners: Array.from({ length: 21 }, () => ({ profile_id: B, pct: '1' })) }), 'partners'],
+    [body({ absorb_to_profile_id: null }), 'absorb_to_profile_id'], [body({ note: 'x'.repeat(501) }), 'note'], [body({ note: 5 }), 'note'],
+  ])('%j → 400 %s', (b, field) => {
+    expect(parsePartnershipSet(b)).toEqual({ ok: false, field });
+  });
+  it('parseCombinedQuery: start ≤ end, en çok 400 gün', () => {
+    expect(parseCombinedQuery({ partner_id: U, start: '2026-01-01', end: '2027-02-04' })).toEqual({ ok: true, value: { partner_id: U, start: '2026-01-01', end: '2027-02-04' } });
+    expect(parseCombinedQuery({ partner_id: U, start: '2026-01-01', end: '2027-02-05' })).toEqual({ ok: false, field: 'range' });
+    expect(parseCombinedQuery({ partner_id: U, start: '2026-02-01', end: '2026-01-31' })).toEqual({ ok: false, field: 'range' });
+    expect(parseCombinedQuery({ partner_id: 'x', start: '2026-01-01', end: '2026-01-02' })).toEqual({ ok: false, field: 'partner_id' });
+    expect(parseCombinedQuery({ partner_id: U, end: '2026-01-02' })).toEqual({ ok: false, field: 'start' });
+  });
+  it('parseBoatParam: yok → CONSTANTINE; uuid → küçük harf; bozuk → null', () => {
+    expect(parseBoatParam(null)).toBe('222a10f8-6d66-41ec-9162-198d26d84cde');
+    expect(parseBoatParam(U.toUpperCase())).toBe(U);
+    expect(parseBoatParam('xyz')).toBeNull();
+    expect(parseBoatParam('')).toBeNull();
+  });
+  it('istanbulMonth: İstanbul takvimi (UTC 21:30 = ertesi gün İstanbul)', () => {
+    expect(istanbulMonth(new Date('2026-11-30T21:30:00Z'))).toEqual({ start: '2026-12-01', end: '2026-12-31' });
+    expect(istanbulMonth(new Date('2026-11-30T20:59:00Z'))).toEqual({ start: '2026-11-01', end: '2026-11-30' });
+    expect(istanbulMonth(new Date('2028-02-10T00:00:00Z'))).toEqual({ start: '2028-02-01', end: '2028-02-29' });
+  });
+});

@@ -19,6 +19,7 @@ import {
   parseCollect, parseReverse, parseAgency, parseClose, parseAdopt, parseMovementsQuery, type Parsed,
 } from './ledger.js';
 import { UUID_RE } from '../owner/flag.js';
+import { registerPartnershipRoutes, type FinRunOut } from './partnership.js';
 
 export const FIN_PREFIX = '/functions/v1/fin';
 
@@ -61,15 +62,26 @@ const badRequest = (c: Context, field: string) => c.json({ error: 'bad_request',
  */
 async function run(
   c: Context, endpoint: string, opts: FinRouteOptions,
-  fn: (tx: Tx, auth: AuthContext) => Promise<{ body: unknown; booking?: string | null; raw?: Response }>,
+  fn: (tx: Tx, auth: AuthContext) => Promise<FinRunOut>,
 ): Promise<Response> {
   const auth = requireAuth(c);
   if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
   const t0 = Date.now();
   try {
     const out = await withRequestContext(ctxOf(c, auth, opts.owner), (tx) => fn(tx, auth));
-    const b = typeof out.booking === 'string' && UUID_RE.test(out.booking) ? out.booking : '-';
-    console.log(`[fin] ${endpoint} ok booking=${b} ms=${Date.now() - t0}`);
+    // F6: uç ön kontrolde reddetti (ör. sahip değil) → ret satırı + (sahip katmanı açıkken) ret kaydı.
+    if (out.denied) {
+      console.warn(`[fin] ${endpoint} reject code=${out.denied} status=${out.raw?.status ?? 403}`);
+      if (opts.owner && out.denied === 'owner_only') await logDenied(auth.userId, auth.role, 'fn', `fn:fin/${endpoint}`, out.denied);
+      return out.raw ?? c.json({ error: 'forbidden', code: out.denied }, 403);
+    }
+    if (out.boat !== undefined) {
+      const bt = typeof out.boat === 'string' && UUID_RE.test(out.boat) ? out.boat : '-';
+      console.log(`[fin] ${endpoint} ok boat=${bt} ms=${Date.now() - t0}`);
+    } else {
+      const b = typeof out.booking === 'string' && UUID_RE.test(out.booking) ? out.booking : '-';
+      console.log(`[fin] ${endpoint} ok booking=${b} ms=${Date.now() - t0}`);
+    }
     if (out.raw) return out.raw;
     return c.json(out.body as Record<string, unknown>);
   } catch (e) {
@@ -80,7 +92,7 @@ async function run(
     } else {
       console.warn(`[fin] ${endpoint} reject code=${String(m.body.code)} status=${m.status}`);
     }
-    if (opts.owner && m.constraint && /^crm_guard_fin_/.test(m.constraint)) {
+    if (opts.owner && m.constraint && /^crm_guard_(fin|owner_fin)_/.test(m.constraint)) {
       await logDenied(auth.userId, auth.role, 'fn', `fn:fin/${endpoint}`, m.constraint);
     }
     return c.json(m.body, m.status);
@@ -114,19 +126,27 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
     const auth = requireAuth(c);
     if (!auth || !auth.userId) return c.json(UNAUTHORIZED, 401);
     try {
-      const rows = await withRequestContext(ctxOf(c, auth, false), (tx) => tx`
-        SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed`);
-      const s = (rows[0] ?? {}) as { active?: boolean; installed?: boolean };
+      // F6: bayrak kapalıyken sorgu metni F1 ile aynı; açıkken 0037 kurulu mu da sorulur (PARCA-F6 §4.4).
+      const rows = await withRequestContext(ctxOf(c, auth, false), (tx) => (opts.flags.partnership
+        ? tx`
+        SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed,
+               to_regclass('fin.partnership') IS NOT NULL AS pinstalled`
+        : tx`
+        SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed`));
+      const s = (rows[0] ?? {}) as { active?: boolean; installed?: boolean; pinstalled?: boolean };
       if (s.active !== true) return c.json({ error: 'forbidden', code: 'inactive' }, 403);
       return c.json({
         ledger: opts.flags.ledger && s.installed === true,
-        conflict: false, cancel: false, fx: false, partnership: false, kasa: false, cutover: null,
+        conflict: false, cancel: false, fx: false, partnership: opts.flags.partnership && s.pinstalled === true, kasa: false, cutover: null,
       });
     } catch (e) {
       const m = mapFinDbError(e);
       return c.json(m.body, m.status);
     }
   });
+
+  // F6: ortaklık uçları ledger dönüşünden ÖNCE (FIN_LEDGER kapalı + FIN_PARTNERSHIP açık da çalışsın).
+  if (opts.flags.partnership) registerPartnershipRoutes(app, opts, { run, readJson, queryOf, badRequest });
 
   if (!opts.flags.ledger) return;
 
