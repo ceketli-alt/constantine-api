@@ -1,6 +1,7 @@
--- 0031 GERİ ALMA (2 Ara 2026): iki gövdedeki tek satırlık değişikliği ters çevirir; gövdeler bayt bayt 0031 öncesi
+-- 0031 GERİ ALMA (2 Ara 2026): üretici gövdesindeki tek satırlık değişikliği ters çevirir; gövde bayt bayt 0031 öncesi
 -- haline döner (satır sonları korunur). Veri DEĞİŞMEZ: 0031 açıkken üretilen "Personel"/"Faturalar"... adlı gider
--- satırları ve acente onayında yazılan total_price_try değerleri kalır (doğru değerler; eski kod da okur).
+-- satırları kalır (eski kod da okur). Acente onayı gövdesine 0031 dokunmaz; aşağıdaki iki adım yalnız önceki 0031
+-- taslağının TL aynası bir kümede kalmışsa onu kaldırır (yoksa 'zaten uygulanmış').
 -- İki kez çalıştırılabilir.
 --   sudo -u postgres psql -d constantine -v ON_ERROR_STOP=1 -f /var/www/api/migrations/constantine/0031_fin_categories.down.sql
 begin;

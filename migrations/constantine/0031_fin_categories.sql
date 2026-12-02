@@ -1,14 +1,19 @@
--- 0031 — F2: gider kategorisi kanonik adı + acente onayında TL aynası (2 Ara 2026)
+-- 0031 — F2: gider kategorisi kanonik adı (2 Ara 2026)
 -- Dayanak: /root/crystall-erp-uyarlama/finans/SPEC-FIN.md Sürüm 2 §5.3.
 -- Önkoşul: 0020 (public._rpc0020_* gövdeleri). 0029/0030'a bağımlılık yok (F2, F1'le paralel).
 --
--- NE YAPAR (iki korunmayan fonksiyonun gövdesinde tek satırlık değişiklik; veri DEĞİŞMEZ, geçmiş satıra UPDATE yok):
+-- NE YAPAR (korunmayan bir fonksiyonun gövdesinde tek satırlık değişiklik; veri DEĞİŞMEZ, geçmiş satıra UPDATE yok):
 --   1) public._rpc0020_generate_recurring_expenses(): şablon türünü Türkçe kanonik adla yazar
 --      salary → Personel, accounting → Muhasebe, insurance → Sigorta, rent → Kira, utility → Faturalar,
 --      tax → Vergi & Resmi, other → Diğer (başka değer olduğu gibi). Şablon tablosunun CHECK (salary, ...) kısıtı
 --      aynen kalır (şablon türü anahtarı).
---   2) public._rpc0020_approve_agency_request(...): açtığı rezervasyona total_price_try = round(p_total_price * 1, 2)
---      yazar (para birimi varsayılan TRY, kur 1). Eskiden 0 kalıyordu.
+--   2) public._rpc0020_approve_agency_request(...): DEĞİŞMEZ; total_price_try 0 kalır (0031 öncesiyle aynı).
+--      Spec §5.3 "total_price_try = round(p_total_price * 1, 2) (para birimi varsayılan TRY)" diyordu; ama onay
+--      penceresi tutarı € olarak soruyor (AgencyRequests "Toplam Tutar (€)") ve RPC para birimi/kur almıyor, DB'de kur
+--      tablosu yok. Ayna yazılsaydı €700 ₺700 sayılırdı (Kanallar/Rezervasyonlar TL toplamı, mutabakatta
+--      our_share_try/total_price_try oranı 1 → 0). TL karşılığı, rezervasyonda para birimi ve kur girilince
+--      (BookingModal) hesaplanır. Bu dosyanın önceki taslağı aynayı yazıyordu (canlıya hiç uygulanmadı); taslak bir
+--      kümede uygulanmışsa aşağıdaki 2. adım aynayı kaldırır (gövde bayt bayt 0020 hali), değilse dokunmaz.
 --
 -- YÖNTEM: yeni gövde, DB'deki mevcut gövdeden tek satırlık metin değişimiyle üretilir (satır sonları — canlıda CRLF —
 --   ve geri kalan her karakter korunur; down aynı değişimi ters yapar → gövde bayt bayt eski hali). Beklenen satır
@@ -66,16 +71,16 @@ do $$ begin raise notice '0031: %', pg_temp.fin0031_swap(
   'tpl.default_boat_id, target_date, case tpl.category when ''salary'' then ''Personel'' when ''accounting'' then ''Muhasebe'' when ''insurance'' then ''Sigorta'' when ''rent'' then ''Kira'' when ''utility'' then ''Faturalar'' when ''tax'' then ''Vergi & Resmi'' when ''other'' then ''Diğer'' else tpl.category end, insert_amount, tpl.currency, rate, amount_try_val,',
   'create or replace function public._rpc0020_generate_recurring_expenses() returns integer language plpgsql security definer set search_path to ''public'''); end $$;
 
--- 2) Acente talebi onayı: TL aynası (sütun listesi + değer listesi; ikisi de tek satır)
+-- 2) Acente talebi onayı: TL aynası YAZILMAZ. Önceki 0031 taslağının aynası varsa kaldırılır (yoksa 'zaten uygulanmış').
 do $$ begin raise notice '0031: %', pg_temp.fin0031_swap(
   'public._rpc0020_approve_agency_request(uuid, numeric, uuid, uuid)',
-  'payment_status, status, approval_status, notes, channel_id, created_by',
   'payment_status, status, approval_status, notes, channel_id, created_by, total_price_try',
+  'payment_status, status, approval_status, notes, channel_id, created_by',
   'create or replace function public._rpc0020_approve_agency_request(p_request_id uuid, p_total_price numeric, p_channel_id uuid, p_user_id uuid) returns uuid language plpgsql security definer set search_path to ''public'''); end $$;
 do $$ begin raise notice '0031: %', pg_temp.fin0031_swap(
   'public._rpc0020_approve_agency_request(uuid, numeric, uuid, uuid)',
-  '''pending'', ''confirmed'', ''approved'', v_notes, p_channel_id, p_user_id',
   '''pending'', ''confirmed'', ''approved'', v_notes, p_channel_id, p_user_id, round(p_total_price * 1, 2)',
+  '''pending'', ''confirmed'', ''approved'', v_notes, p_channel_id, p_user_id',
   'create or replace function public._rpc0020_approve_agency_request(p_request_id uuid, p_total_price numeric, p_channel_id uuid, p_user_id uuid) returns uuid language plpgsql security definer set search_path to ''public'''); end $$;
 
 reset role;

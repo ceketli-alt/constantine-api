@@ -1,9 +1,10 @@
 /**
  * SPEC-FIN Sürüm 2 §5.3 (F2) — gerçek PG (atılabilir küme; rls-testdb-setup.sh). PG koşusu --no-file-parallelism.
- *   - 0031 up×2 / down×2: `pg_dump -s` eşitliği; yalnız iki gövdede birer satır değişir; satır sonları (canlıda CRLF)
+ *   - 0031 up×2 / down×2: `pg_dump -s` eşitliği; yalnız üretici gövdesinde bir satır değişir; satır sonları (canlıda CRLF)
  *     korunur, down gövdeyi bayt bayt geri verir; beklenmeyen gövdede migration durur ve hiçbir şey değişmez.
  *   - Üretici (şablon → taslak): 0031 açıkken şablon türü Türkçe kanonik ad; diğer bütün sütunlar 0031 öncesiyle aynı.
- *   - Acente talebi onayı: 0031 açıkken total_price_try = round(fiyat × 1, 2); diğer bütün sütunlar aynı.
+ *   - Acente talebi onayı: 0031 gövdeye dokunmaz, total_price_try 0 kalır (onay penceresi tutarı € soruyor; RPC para
+ *     birimi/kur almıyor → TRY×1 aynası €'yu ₺ sayardı). Önceki 0031 taslağının aynası kümede kalmışsa up onu kaldırır.
  *   - Günlük özet sorguları: aylık gider yalnız onaylı, kategoriler kanonik; geciken ödemede kur okunur.
  * Dosya sonunda 0031 UYGULANMAMIŞ bırakılır (diğer PG dosyaları kümenin döküm halini bekler).
  * Kişiler sentetik (fx-*@example.invalid), ad/telefon yok.
@@ -63,7 +64,7 @@ describe.skipIf(!SU_ENABLED)('SPEC-FIN F2 (0031 + özet sorguları, gerçek PG)'
     }
   }, 120_000);
 
-  it('M: up×2 / down×2 → pg_dump eşitliği; yalnız üç satır değişir; korunan nesne bozulmaz', () => {
+  it('M: up×2 / down×2 → pg_dump eşitliği; yalnız üretici satırı değişir; korunan nesne bozulmaz', () => {
     const meta = () => suJson(`select json_agg(json_build_object('o', proowner::regrole::text, 'd', prosecdef, 'c', proconfig, 'v', provolatile,
                                  'a', proacl::text, 'r', prorettype::regtype::text, 'n', obj_description(oid, 'pg_proc')) order by proname)
                                  from pg_proc where oid in (to_regprocedure('${GEN}'), to_regprocedure('${APR}'))`);
@@ -74,13 +75,9 @@ describe.skipIf(!SU_ENABLED)('SPEC-FIN F2 (0031 + özet sorguları, gerçek PG)'
     const removed = base.split('\n').filter((l) => !a.split('\n').includes(l));
     const added = a.split('\n').filter((l) => !base.split('\n').includes(l));
     expect(removed.map((l) => l.trim())).toEqual([
-      'payment_status, status, approval_status, notes, channel_id, created_by',
-      "'pending', 'confirmed', 'approved', v_notes, p_channel_id, p_user_id",
       'tpl.default_boat_id, target_date, tpl.category, insert_amount, tpl.currency, rate, amount_try_val,',
     ]);
     expect(added.map((l) => l.trim())).toEqual([
-      'payment_status, status, approval_status, notes, channel_id, created_by, total_price_try',
-      "'pending', 'confirmed', 'approved', v_notes, p_channel_id, p_user_id, round(p_total_price * 1, 2)",
       "tpl.default_boat_id, target_date, case tpl.category when 'salary' then 'Personel' when 'accounting' then 'Muhasebe' when 'insurance' then 'Sigorta' when 'rent' then 'Kira' when 'utility' then 'Faturalar' when 'tax' then 'Vergi & Resmi' when 'other' then 'Diğer' else tpl.category end, insert_amount, tpl.currency, rate, amount_try_val,",
     ]);
     // sahip, yetki, güvenlik tanımı, search_path, oynaklık, açıklama değişmedi
@@ -108,8 +105,8 @@ describe.skipIf(!SU_ENABLED)('SPEC-FIN F2 (0031 + özet sorguları, gerçek PG)'
       if (eol === '\n') { expect(g.includes('\r')).toBe(false); expect(a.includes('\r')).toBe(false); }
       else { expect(g.replace(/\r\n/g, '').includes('\n')).toBe(false); expect(a.replace(/\r\n/g, '').includes('\n')).toBe(false); }
       expect(g).toContain("when 'salary' then 'Personel'");
-      expect(a).toContain(`created_by, total_price_try${eol}`);
-      expect(a).toContain(`p_user_id, round(p_total_price * 1, 2)${eol}`);
+      expect(a).toBe(orig.a);                          // acente onayı gövdesi 0031'de değişmez
+      expect(a).not.toContain('total_price_try');
       down();
       expect(src(GEN)).toBe(orig.g);
       expect(src(APR)).toBe(orig.a);
@@ -185,7 +182,7 @@ describe.skipIf(!SU_ENABLED)('SPEC-FIN F2 (0031 + özet sorguları, gerçek PG)'
     expect((after as any[]).find((r) => r.amount === '1500.00')!.status).toBe('approved');
   }, 120_000);
 
-  it('Acente onayı: 0031 açıkken total_price_try = round(fiyat, 2); diğer sütunlar eskisiyle aynı', async () => {
+  it('Acente onayı: 0031 açıkken de total_price_try 0 kalır (€ tutar ₺ sayılmaz); bütün sütunlar 0031 öncesiyle aynı', async () => {
     const approve = async (price: number) => {
       const ag = randomUUID(); const ar = randomUUID();
       await db`insert into agencies(id, name, phone) values (${ag}::uuid, ${TAG + ' acente ' + ar.slice(0, 4)}, '+90 000 000 00 00')`;
@@ -195,21 +192,45 @@ describe.skipIf(!SU_ENABLED)('SPEC-FIN F2 (0031 + özet sorguları, gerçek PG)'
       const [b] = await db`select * from bookings where id = ${(r as any[])[0].id}::uuid`;
       return b as any;
     };
-    const old = await approve(1234.565);
+    const a0 = src(APR);
+    // Onay penceresi "Toplam Tutar (€)" → 700 = €700. Para birimi sütun varsayılanı (TRY, kur 1) kalır; TL aynası yazılırsa ₺700 olurdu.
+    const old = await approve(700);
     up();
-    const neu = await approve(1234.565);
-    const neu2 = await approve(0);
+    const a1 = src(APR);
+    const neu = await approve(700);
     down();
-    expect(Number(old.total_price_try)).toBe(0);                          // eski hata
-    expect(Number(neu.total_price)).toBe(1234.57);
-    expect(Number(neu.total_price_try)).toBe(1234.57);
-    expect(neu.currency).toBe('TRY');
-    expect(Number(neu.exchange_rate)).toBe(1);
-    expect(Number(neu2.total_price_try)).toBe(0);
-    const IGN = new Set(['id', 'created_at', 'total_price_try', 'notes', 'contact', 'guest_name']);
+    expect(Number(old.total_price_try)).toBe(0);
+    expect(Number(neu.total_price)).toBe(700);
+    expect(Number(neu.total_price_try)).toBe(0);                          // önceki taslak: 700 (€700 → ₺700)
+    expect(Number(neu.our_share_try)).toBe(0);
+    // Mutabakat oranı our_share_try / total_price_try, payda 0'da 1 (settlement.ts) — 0 olmaz.
+    const IGN = new Set(['id', 'created_at', 'notes', 'contact', 'guest_name']);
     const pick = (b: any) => Object.fromEntries(Object.entries(b).filter(([k]) => !IGN.has(k)));
     expect(pick(neu)).toEqual(pick(old));
-    expect(Number(neu.our_share_try)).toBe(0);
+    expect(a1).toBe(a0);                                                   // gövde 0031'de değişmez
+  }, 120_000);
+
+  it('Acente onayı: önceki 0031 taslağının TL aynası kümede kalmışsa up kaldırır (gövde bayt bayt 0020 hali); down da', () => {
+    const a0 = src(APR);
+    const draft = () => setBody(APR, APR_H, `replace(replace(s,
+      'approval_status, notes, channel_id, created_by', 'approval_status, notes, channel_id, created_by, total_price_try'),
+      'v_notes, p_channel_id, p_user_id', 'v_notes, p_channel_id, p_user_id, round(p_total_price * 1, 2)')`);
+    try {
+      draft();
+      expect(src(APR)).toContain('total_price_try');
+      up();
+      expect(src(APR)).toBe(a0);
+      up();
+      expect(src(APR)).toBe(a0);
+      down();
+      draft();
+      down();
+      expect(src(APR)).toBe(a0);
+    } finally {
+      if (src(APR) !== a0) down();
+    }
+    expect(src(APR)).toBe(a0);
+    expect(suDumpSchema()).toBe(base);
   }, 120_000);
 
   it('Özet: aylık gider yalnız onaylı, kategoriler kanonik; geciken ödeme kurla', async () => {
