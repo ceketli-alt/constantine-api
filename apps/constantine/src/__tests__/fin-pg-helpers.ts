@@ -1,0 +1,150 @@
+/**
+ * SPEC-FIN F1 gerçek PG testlerinin ortak yardımcıları. Test dosyası DEĞİL.
+ *
+ * Yalnız ATILABİLİR küme (rls-testdb-setup.sh; RLS_TESTDB_DIR / RLS_TESTDB_PORT). Uygulama bağlantıları süper kullanıcı
+ * OLMAYAN constantine_user (openPg); migration'lar süper kullanıcıyla (canlıdaki `sudo -u postgres psql` gibi).
+ * Kişiler betiğin sentetik fx-*@example.invalid kişileri; rezervasyonlar rastgele uuid ve "FX FIN" misafir adıyla.
+ *
+ * Durum sözleşmesi: her fin-*-pg dosyası beforeAll'da installFin() çağırır, afterAll'da uninstallFin() ile fin'i
+ * KALDIRIR (owner-migration-pg 0025'i düşürüp kurduğu için fin kurulu kalırsa onun pg_dump eşitliği bozulur).
+ * PG koşusu --no-file-parallelism.
+ */
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import type postgres from 'postgres';
+import { MIG } from './docs-pg-helpers.js';
+import { SU_ENABLED, su, suJson } from './owner-pg-helpers.js';
+
+export const FIN_PG_ENABLED = SU_ENABLED;
+const f = (n: string) => path.join(MIG, n);
+
+export function installFin(on = true): void {
+  if (suJson<number>('select public.app_guard_version()') < 3) su(['-f', f('0023_activity_events_sales_update.sql')]);
+  su(['-f', f('0029_fin_ledger.sql')]);
+  if (on) su(['-f', f('0030_fin_ledger_on.sql')]);
+}
+export function ledgerOn(): void { su(['-f', f('0030_fin_ledger_on.sql')]); }
+export function ledgerOff(): void { su(['-f', f('0030_fin_ledger_on.down.sql')]); }
+export function uninstallFin(): void {
+  su(['-f', f('0030_fin_ledger_on.down.sql')]);
+  su(['-v', 'fin_drop_ok=1', '-f', f('0029_fin_ledger.down.sql')]);
+}
+
+export type FxTag = 'sa' | 'partner' | 'accountant' | 'captain' | 'crew' | 'mixed' | 'inactive' | 'member';
+export interface FinFx { u: Record<FxTag, string>; alpha: string; beta: string; constantine: string }
+
+export async function loadFinFx(sql: postgres.Sql): Promise<FinFx> {
+  const u = {} as Record<FxTag, string>;
+  for (const r of await sql`select p.id::text as id, split_part(split_part(p.email, '@', 1), '-', 2) as tag
+                             from public.profiles p where p.email like 'fx-%@example.invalid'`) {
+    (u as any)[r.tag] = r.id;
+  }
+  if (!u.sa || !u.crew) throw new Error('fikstür yok: rls-testdb-setup.sh reset');
+  const boats = await sql`select id::text as id, name from boats where name in ('FX-ALPHA','FX-BETA','FX-CONSTANTINE')`;
+  const b = (n: string) => boats.find((x: any) => x.name === n)!.id as string;
+  return { u, alpha: b('FX-ALPHA'), beta: b('FX-BETA'), constantine: b('FX-CONSTANTINE') };
+}
+
+export interface NewBooking {
+  boat: string; price?: number; currency?: 'TRY' | 'EUR' | 'USD'; rate?: number; status?: string; approval?: string;
+  payment_status?: 'pending' | 'deposit' | 'paid'; deposit_amount?: number; deposit_method?: string | null;
+  deposit_collector_id?: string | null; deposit_date?: string | null; payment_method?: string | null;
+  payment_collector_id?: string | null; payment_date?: string | null; remaining_method?: string | null;
+  remaining_collector?: string | null; our_share?: number; collection_skip_reason?: string | null; date?: string;
+}
+
+/** Sistem bağlamında (claim'siz → 0030 bekçisi geçirir) rezervasyon açar. */
+export async function newBooking(sql: postgres.Sql, o: NewBooking): Promise<string> {
+  const id = randomUUID();
+  const rate = o.rate ?? 1;
+  const price = o.price ?? 0;
+  await sql`insert into public.bookings(id, boat_id, date, start_time, duration_hours, guest_name, total_price, total_price_try,
+              our_share, our_share_try, currency, exchange_rate, status, approval_status, payment_status, deposit_amount, deposit_method,
+              deposit_collector_id, deposit_date, payment_method, payment_collector_id, payment_date, remaining_method,
+              remaining_collector, collection_skip_reason)
+            values (${id}::uuid, ${o.boat}::uuid, ${o.date ?? '2026-12-10'}::date, '10:00', 2, 'FX FIN', ${price}, ${Math.round(price * rate * 100) / 100},
+              ${o.our_share ?? 0}, ${Math.round((o.our_share ?? 0) * rate * 100) / 100}, ${o.currency ?? 'TRY'}, ${rate},
+              ${o.status ?? 'confirmed'}::public.booking_status, ${o.approval ?? 'approved'}, ${o.payment_status ?? 'pending'}::public.payment_status,
+              ${o.deposit_amount ?? 0}, ${o.deposit_method ?? null}, ${o.deposit_collector_id ?? null}::uuid, ${o.deposit_date ?? null}::date,
+              ${o.payment_method ?? null}, ${o.payment_collector_id ?? null}::uuid, ${o.payment_date ?? null}::date,
+              ${o.remaining_method ?? null}, ${o.remaining_collector ?? null}::uuid, ${o.collection_skip_reason ?? null})`;
+  return id;
+}
+
+export type FinOut = { ok: true; r: any } | { ok: false; error: any };
+
+/** Kalıcı (commit'li) claim'li çağrı: `select fin.<fn>($1::jsonb)` (ya da ledger/movements). */
+export async function finCall(sql: postgres.Sql, uid: string | null, fn: string, arg: unknown): Promise<FinOut> {
+  try {
+    const r = await sql.begin(async (tx: any) => {
+      if (uid) {
+        await tx`select set_config('request.jwt.claim.sub', ${uid}, true)`;
+        await tx`select set_config('request.jwt.claim.role', 'authenticated', true)`;
+      }
+      const rows = fn === 'ledger'
+        ? await tx.unsafe('select fin.ledger($1::uuid) as r', [arg])
+        : fn === 'reconcile'
+          ? await tx.unsafe('select fin.reconcile() as r')
+          : await tx.unsafe(`select fin.${fn}($1::text::jsonb) as r`, [JSON.stringify(arg)]);
+      return rows[0]?.r;
+    });
+    return { ok: true, r };
+  } catch (e) {
+    return { ok: false, error: e };
+  }
+}
+
+export const key = (): string => randomUUID();
+
+/** collect kısayolu */
+export function collect(sql: postgres.Sql, uid: string, booking: string, amount: string | number, extra: Record<string, unknown> = {}): Promise<FinOut> {
+  return finCall(sql, uid, 'collect', { booking_id: booking, amount: String(amount), method: 'cash', client_key: key(), ...extra });
+}
+
+/** İstanbul günü ± n gün (YYYY-MM-DD) */
+export function istDay(offset = 0): string {
+  return suJson<string>(`select to_json(((now() at time zone 'Europe/Istanbul')::date + ${Math.trunc(offset)})::text)`);
+}
+
+export interface Cols {
+  payment_status: string; deposit_amount: number; deposit_method: string | null; deposit_collector_id: string | null;
+  deposit_date: string | null; payment_method: string | null; payment_collector_id: string | null; payment_date: string | null;
+  remaining_method: string | null; remaining_collector: string | null; total_price: number; our_share: number; status: string;
+  total_price_try: number; collection_skip_reason: string | null; collection_skipped_by: string | null;
+}
+
+export async function cols(sql: postgres.Sql, id: string): Promise<Cols> {
+  const [r] = await sql`select payment_status::text, deposit_amount::float8 as deposit_amount, deposit_method, deposit_collector_id::text,
+      deposit_date::text, payment_method, payment_collector_id::text, payment_date::text, remaining_method, remaining_collector::text,
+      total_price::float8 as total_price, our_share::float8 as our_share, status::text, total_price_try::float8 as total_price_try,
+      collection_skip_reason, collection_skipped_by::text
+    from public.bookings where id = ${id}::uuid`;
+  return r as unknown as Cols;
+}
+
+export async function movements(sql: postgres.Sql, booking: string): Promise<any[]> {
+  return Array.from(await sql`select * from fin.movement where booking_id = ${booking}::uuid order by business_date, created_at, id`);
+}
+
+export async function driftOf(sql: postgres.Sql, booking: string): Promise<string[] | null> {
+  const r = await sql`select cols from fin.drift(${booking}::uuid)`;
+  return r.length ? (r[0]!.cols as string[]) : null;
+}
+
+/** Ödeme sütunlarının 10'u (karşılaştırma için) */
+export function ledgerCols(c: Cols): Record<string, unknown> {
+  return {
+    payment_status: c.payment_status, deposit_amount: c.deposit_amount, deposit_method: c.deposit_method,
+    deposit_collector_id: c.deposit_collector_id, deposit_date: c.deposit_date, payment_method: c.payment_method,
+    payment_collector_id: c.payment_collector_id, payment_date: c.payment_date, remaining_method: c.remaining_method,
+    remaining_collector: c.remaining_collector,
+  };
+}
+
+export function expectErr(o: FinOut, code: string, constraintOrMessage: string, expectFn: (v: unknown, m?: string) => any): void {
+  expectFn(o.ok, `beklenen ret ${constraintOrMessage}, gelen başarı`).toBe(false);
+  const e = (o as any).error;
+  expectFn(e?.code, String(e?.message)).toBe(code);
+  if (code === '42501') expectFn(e?.constraint_name, String(e?.message)).toBe(constraintOrMessage);
+  else if (code === 'P0001') expectFn(e?.message, String(e?.message)).toBe(constraintOrMessage);
+}

@@ -11,6 +11,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { openPg } from './docs-pg-helpers.js';
 import { OWNER_PG_ENABLED, loadOwnerFx, clearOwner, su, suJson, commitAs, type OwnerFx } from './owner-pg-helpers.js';
 import { runInRlsSavepoint } from '../rls.js';
+import { installFin, uninstallFin } from './fin-pg-helpers.js';
 
 const SENTINEL = 'NOBET-' + randomUUID();
 
@@ -62,6 +63,26 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER §5 değişiklik geçmişi (gerç
     // kapsam dışı telemetri tabloları izlenmez
     expect(suJson(`select count(*) from audit.tracked_table where table_name in
       ('email_events','user_active_minutes','lead_scores','wp_webhook_log','digest_send_log','notifications','deleted_records')`)).toBe(0);
+  });
+
+  it('A-1b SPEC-FIN 0029: izlenen tablo 48 → 49 (fin.movement, undoable = false); A-1 kuralları fin.movement için de tutar', () => {
+    const before = suJson<number>('select count(*) from audit.tracked_table');
+    installFin(false);
+    try {
+      expect(suJson<number>('select count(*) from audit.tracked_table')).toBe(before + 1);
+      const r = suJson<any>(`select json_build_object('ops', t.ops, 'undoable', t.undoable,
+          'tg', (select tgtype from pg_trigger g where g.tgrelid = 'fin.movement'::regclass and g.tgname = 'zz_audit_change'),
+          'tr', exists(select 1 from pg_trigger g where g.tgrelid = 'fin.movement'::regclass and g.tgname = 'zz_audit_truncate'),
+          'gd', exists(select 1 from audit.guarded_object o where o.kind = 'trigger' and o.schema_name = 'fin' and o.name = 'movement.zz_audit_change'))
+        from audit.tracked_table t where t.table_schema = 'fin' and t.table_name = 'movement'`);
+      expect(r).toMatchObject({ ops: 'IUD', undoable: false, tr: true, gd: true });
+      expect(`${r.tg & 4 ? 'I' : ''}${r.tg & 16 ? 'U' : ''}${r.tg & 8 ? 'D' : ''}`).toBe('IUD');
+      expect(suJson(`select count(*) from pg_trigger where tgname = 'zz_audit_change'`)).toBe(before + 1);
+      expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
+    } finally {
+      uninstallFin();
+    }
+    expect(suJson<number>('select count(*) from audit.tracked_table')).toBe(before);
   });
 
   it('A-2 I/U/D biçimi: değişen sütunlar, row_key, aynı kaydetmede ortak txid, tx_time = now()', async () => {
