@@ -25,6 +25,10 @@ begin
   if to_regclass('fin.conflict_setting') is not null then
     raise exception '0029 down: önce 0033 / 0032 down';
   end if;
+  -- 3 Ara 2026 (F6): aşağıdaki `drop schema fin cascade` 0037'nin ortaklık tablolarını sessizce silerdi.
+  if to_regclass('fin.partnership') is not null or to_regclass('fin.settlement_rule') is not null then
+    raise exception '0029 down: önce 0037 down';
+  end if;
   if to_regclass('fin.movement') is not null then
     execute 'select exists (select 1 from fin.movement)' into v_full;
     if v_full and current_setting('cy.fin_drop_ok', true) is distinct from '1' then

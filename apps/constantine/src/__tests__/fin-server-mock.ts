@@ -18,6 +18,10 @@ export function createFinServerMock() {
     /** F3: 0032 kurulu mu (fin/status conflict_installed sütunu) */
     conflictInstalled: true,
     movementsPages: [] as unknown[],
+    /** F6: 0037 kurulu mu (status sorgusu, FIN_PARTNERSHIP açıkken) */
+    pinstalled: true,
+    /** F6: sahip ön kontrolü (fin/partnership POST) */
+    owner: { is_owner: false, configured: true } as { is_owner: boolean; configured: boolean },
   };
   function fakeTx(ctx: any, trace: Rec[]) {
     const tag: any = (strings: TemplateStringsArray, ...values: unknown[]) => {
@@ -25,7 +29,12 @@ export function createFinServerMock() {
       trace.push({ text, values });
       if (/app_active_uid\(\) IS NOT NULL AS active/.test(text)) {
         const u = state.users[String(ctx.userId)];
-        return Promise.resolve([{ active: !!u?.active, installed: state.installed, conflict_installed: state.conflictInstalled }]);
+        return Promise.resolve([{ active: !!u?.active, installed: state.installed, conflict_installed: state.conflictInstalled, pinstalled: state.pinstalled }]);
+      }
+      if (/app_is_owner\(\) AS is_owner/.test(text)) return Promise.resolve([{ ...state.owner }]);
+      if (/fin\.partnership_list/.test(text)) {
+        if (state.finThrow) return Promise.reject(state.finThrow);
+        return Promise.resolve([{ r: state.finResult }]);
       }
       if (/fin\.movements/.test(text)) {
         if (state.finThrow) return Promise.reject(state.finThrow);
@@ -55,6 +64,7 @@ export function createFinServerMock() {
     const u = state.users[String(values[0])];
     if (/audit\.log_denied/.test(text)) { state.denied.push(values); return Promise.resolve([]); }
     if (/fin\.drift/.test(text)) return Promise.resolve([{ n: 0 }]);
+    if (/to_regclass\('fin\.partnership'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.pinstalled }]);
     if (/boat_assignments/.test(text)) return Promise.resolve(u ? [{ role: u.role, active: u.active, sva: false, asg: [] }] : []);
     if (/FROM profiles/.test(text)) return Promise.resolve(u ? [{ role: u.role }] : []);
     return Promise.resolve([]);

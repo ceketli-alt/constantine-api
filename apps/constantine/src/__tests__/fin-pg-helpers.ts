@@ -30,7 +30,43 @@ export function uninstallFin(): void {
   su(['-v', 'fin_drop_ok=1', '-f', f('0029_fin_ledger.down.sql')]);
 }
 
-export type FxTag = 'sa' | 'partner' | 'accountant' | 'captain' | 'crew' | 'mixed' | 'inactive' | 'member';
+/**
+ * F6 (0037) durum sözleşmesi: her F6 PG dosyası beforeAll'da installPartnership(), afterAll'da uninstallPartnership()
+ * (fin_drop_ok=1). Böylece değişmeyen dosyalar (owner-migration-pg, fin-migration-pg, settlement-golden-pg) 0037'siz
+ * tabanda koşar. 0037 F1'den bağımsızdır (fin şemasını kendisi kurar).
+ */
+export function installPartnership(): void {
+  if (suJson<number>('select public.app_guard_version()') < 3) su(['-f', f('0023_activity_events_sales_update.sql')]);
+  su(['-f', f('0037_fin_partnership.sql')]);
+}
+export function uninstallPartnership(): void { su(['-v', 'fin_drop_ok=1', '-f', f('0037_fin_partnership.down.sql')]); }
+
+/** settlement.ts sabitlerindeki üç ortak (tohum kimlikleri); kümede sentetik adla açılır. */
+export const PSHIP_PARTNERS = [
+  { id: '07fb3763-e2ce-4fde-ae29-398b586cdd6f', name: 'Golden Ortak M' },
+  { id: '910ef3f9-c2e2-458f-a9b6-640191e599c8', name: 'Golden Ortak H' },
+  { id: 'da35626e-4fb6-4515-81be-777e2ea66b49', name: 'Golden Ortak C' },
+] as const;
+
+/**
+ * Tohum için üç ortak profilini (auth.users → profiles tetiği; @test.invalid, sentetik ad) açar ve 0037'yi yeniden
+ * uygular (tohum bloğu profiller varken satırları yazar). Dönüş: bu çağrının açtığı kimlikler (temizlik için).
+ */
+export async function ensureGoldenPartners(sql: postgres.Sql): Promise<string[]> {
+  const created: string[] = [];
+  for (const p of PSHIP_PARTNERS) {
+    const [have] = await sql`select 1 as x from public.profiles where id = ${p.id}::uuid`;
+    if (!have) {
+      await sql`insert into auth.users(id, email) values (${p.id}::uuid, ${`fin-golden-${p.id}@test.invalid`})`;
+      created.push(p.id);
+    }
+    await sql`update public.profiles set full_name = ${p.name}, active = true where id = ${p.id}::uuid`;
+  }
+  su(['-f', f('0037_fin_partnership.sql')]);
+  return created;
+}
+
+export type FxTag ='sa' | 'partner' | 'accountant' | 'captain' | 'crew' | 'mixed' | 'inactive' | 'member';
 export interface FinFx { u: Record<FxTag, string>; alpha: string; beta: string; constantine: string }
 
 export async function loadFinFx(sql: postgres.Sql): Promise<FinFx> {

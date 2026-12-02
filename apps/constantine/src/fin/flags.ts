@@ -4,14 +4,16 @@
  *   başka her değer (boş dize, `ON`, `1` dahil) → throw: süreç başlamaz (owner/flag.ts kalıbı).
  * Bağımlılığı kapalı olan dilim kapalı sayılır ve tek satır console.error yazılır; süreç durmaz.
  * Tanınmayan FIN_* anahtarı → console.warn, yok sayılır.
- * Bağımlılık grafiği yalnız burada. F1: FIN_LEDGER; F3: FIN_CONFLICT (bağımlılık yok, spec §2.2). Sonraki dilimler
- * kendi satırını (ve FinFlags alanını) ekler.
+ * Bağımlılık grafiği yalnız burada. F1: FIN_LEDGER; F3: FIN_CONFLICT; F6: FIN_PARTNERSHIP (ikisinin de bağımlılığı yok,
+ * spec §2.2). Sonraki dilimler kendi satırını (ve FinFlags alanını) ekler.
  */
 
 export interface FinFlags {
   ledger: boolean;
   /** F3 çakışma engeli (FIN_CONFLICT): fin/conflict* uçları, acente onayında talep GUC'u, Google içe aktarma işareti. */
   conflict: boolean;
+  /** F6 (PARCA-F6 §4.1): tekne bazlı ortaklık tablosu, hesaplaşma uçları tekne parametresiyle. */
+  partnership: boolean;
   /** En az bir dilim açık: /functions/v1/fin/* rotaları ve FN_RULES['fin'] yalnız bu durumda kaydedilir. */
   any: boolean;
 }
@@ -29,6 +31,7 @@ export interface FinSliceDef {
 export const FIN_SLICES: readonly FinSliceDef[] = [
   { env: 'FIN_LEDGER', slice: 'ledger', deps: [] },
   { env: 'FIN_CONFLICT', slice: 'conflict', deps: [] },
+  { env: 'FIN_PARTNERSHIP', slice: 'partnership', deps: [] },
 ];
 
 type Env = Record<string, string | undefined>;
@@ -70,7 +73,8 @@ export function parseFinFlags(env: Env = process.env, log: Log | null = console)
   const s = resolveFinSlices(env, FIN_SLICES, log);
   const ledger = s.FIN_LEDGER === true;
   const conflict = s.FIN_CONFLICT === true;
-  return { ledger, conflict, any: ledger || conflict };
+  const partnership = s.FIN_PARTNERSHIP === true;
+  return { ledger, conflict, partnership, any: ledger || conflict || partnership };
 }
 
 /** En az bir dilim açık mı (FN_RULES ve rota kaydı için). Log yazmaz; ayrıştırma hatası yine throw eder. */
@@ -81,4 +85,9 @@ export function finAny(env: Env = process.env): boolean {
 /** F3 açık mı (google-calendar.ts içe aktarma işareti için). Log yazmaz; ayrıştırma hatası yine throw eder. */
 export function finConflictOn(env: Env = process.env): boolean {
   return parseFinFlags(env, null).conflict;
+}
+
+/** FIN_PARTNERSHIP açık mı (fn-authz ve hesaplaşma rota seçimi için). Log yazmaz; ayrıştırma hatası yine throw eder. */
+export function finPartnership(env: Env = process.env): boolean {
+  return parseFinFlags(env, null).partnership;
 }

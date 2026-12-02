@@ -25,7 +25,12 @@ const P0001_STATUS: Readonly<Record<string, 400 | 409 | 422>> = {
   already_paid: 422, nothing_to_close: 422, bad_reason: 422,
   // F3 (PARCA-F3 §5.3)
   bad_date: 422, bad_buffer: 422, already_resolved: 409,
+  // F6 (PARCA-F6 §4.6): fin.partnership_set
+  bad_boat: 422, bad_partner: 422, bad_pct: 422, partnership_sum: 422, absorb_not_partner: 422, period_order: 422,
+  no_change: 422, partnership_invariant: 409,
 };
+/** F6: ortaklık tablolarının ertelenmiş dışlama kısıtları (23P01). Genel 23P01 eşlemesi YOK (F3 kendi kısıt adını eşler). */
+const PSHIP_EXCLUSION = new Set(['partnership_no_overlap', 'settlement_rule_no_overlap']);
 
 const errName = (s: number) => (s === 400 ? 'bad_request' : s === 403 ? 'forbidden' : s === 404 ? 'not_found' : s === 422 ? 'unprocessable' : 'conflict');
 
@@ -52,6 +57,14 @@ export function mapFinDbError(e: unknown): FinErrorOut {
       // constraint bilerek yok: çakışma iş kuralı, sahibin "reddedilen denemeler" listesine düşmez (PARCA-F3 §9 S-7).
       body: { error: 'conflict', code: 'booking_conflict', ...(message ? { message } : {}), ...(d !== undefined ? { detail: d } : {}) },
     };
+  }
+  // F6: ortaklık tablosunu yalnız sahip yazar (DB bekçisi). Genel crm_guard_ dalına düşüp 409 olmasın.
+  if (code === '42501' && constraint === 'crm_guard_owner_fin_partnership') {
+    const message = safeMessage(err);
+    return { status: 403, body: { error: 'forbidden', code: 'owner_only', ...(message ? { message } : {}) }, constraint };
+  }
+  if (code === '23P01' && PSHIP_EXCLUSION.has(constraint)) {
+    return { status: 409, body: { error: 'conflict', code: 'partnership_overlap' }, constraint };
   }
   if (code === '42501' && /^crm_guard_fin_[a-z0-9_]+$/.test(constraint)) {
     const message = safeMessage(err);
