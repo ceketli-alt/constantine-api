@@ -208,6 +208,12 @@ apply_owner_migrations() {
   # 3 Ara 2026: finans F1 (0029/0030) canlıda → dökümde fin nesneleri var ama yapılandırma satırları yok (tracked_table,
   # guarded_object). Testler fin katmanını KENDİSİ kurar/kaldırır (fin-pg-helpers) ve fin'siz tabana göre yazıldı:
   # döküm fin taşıyorsa önce 0030 down, sonra 0029 down ile fin'siz tabana dönülür (şema dökümünde satır yok → güvenli).
+  # F6 (0037) canlıya alınınca döküm ortaklık tablolarını / partner_transactions.boat_id'yi taşır: 0029 down 0037'yi
+  # görünce durduğu için ÖNCE 0037 down (fin_drop_ok=1: dökümde satır yok). F1'den bağımsız (F6 F1'siz de kurulabilir).
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.partnership') IS NOT NULL OR to_regclass('fin.settlement_rule') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.partner_transactions'::regclass AND attname = 'boat_id' AND NOT attisdropped)")" = t ]; then
+    echo "[testdb] dökümde ortaklık katmanı (0037) var → ortaklıksız tabana dönülüyor (0037 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0037_fin_partnership.down.sql" >/dev/null
+  fi
   if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.movement') IS NOT NULL")" = t ]; then
     echo "[testdb] dökümde fin katmanı var → fin'siz tabana dönülüyor (0030 down, 0029 down)"
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0030_fin_ledger_on.down.sql" >/dev/null
