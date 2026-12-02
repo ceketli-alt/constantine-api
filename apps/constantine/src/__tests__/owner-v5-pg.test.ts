@@ -11,6 +11,10 @@
  *   S5  KVKK: kuru çalıştırma hiçbir şey yazmaz; uygulama "[silindi]" + pii_redacted_cols + kayıt; bağlı kayıtlar; arşiv
  *       seçeneği; diğer kayıtlara dokunulmaz; API / crm_rest / constantine_user çağıramaz; değişmezlik deliği yalnız
  *       postgres + yalnız "[silindi]"; redakte değer geri alınamaz (U: şimdiki değer kalır, D: NULL / pii_redacted)
+ *   Sürüm 6 (inceleme bulguları):
+ *   S5-1           0025 öncesi oluşmuş bağlı kayıtlar (I satırı yok; U satırında bağ sütunu yok) canlı tablodan bulunur;
+ *                  kök yerinde boşaltılsa da (cascade D yok) fırsat / ekstra / acente talebi / olay düzenlemeleri redakte
+ *   S5-UNDO-CONF-1 yeni tarafı redakte sütun "bilinmiyor": U'da şimdiki ≠ eski → çakışma (force); I'da şimdiki dolu → çakışma
  */
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { SignJWT } from 'jose';
@@ -264,9 +268,12 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 5: sahip kararları S2 / 
     expect(ev.metadata.change_ids).toEqual([ch.id]);
     // enforce (crm_rest + policy): sahip dışı SA görür, ortak görmez (sahibin satırı, satış olayı değil)
     await inTx(db, async (tx) => {
-      const sa2 = await asClaim(tx, u.sa2!, `select id from public.activity_events where event_type = 'owner_undo' and (metadata->>'batch_id')::bigint = $1`, [batch], { crmRest: true });
+      // Sürüm 6: olay id'siyle (batch_id, migration testinin down/up döngüsünde audit.undo_batch kimliği sıfırlandığı için
+      // eski olaylarla çakışabilir; tam koşuda 3 satır döndü)
+      const q = `select id from public.activity_events where event_type = 'owner_undo' and id = $1::uuid and (metadata->>'batch_id')::bigint = $2`;
+      const sa2 = await asClaim(tx, u.sa2!, q, [ev.id, batch], { crmRest: true });
       expect(sa2.ok && sa2.rows.length).toBe(1);
-      const p = await asClaim(tx, u.partner!, `select id from public.activity_events where event_type = 'owner_undo' and (metadata->>'batch_id')::bigint = $1`, [batch], { crmRest: true });
+      const p = await asClaim(tx, u.partner!, q, [ev.id, batch], { crmRest: true });
       expect(p.ok && p.rows.length).toBe(0);
     });
     // kategori süzgeci yalnız "critical" ile de bulur; olay sahte yazılamaz (madde 19 aynen)
@@ -497,5 +504,119 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER Sürüm 5: sahip kararları S2 / 
       'audit.kvkk_pii_cols()', 'public.trg_deleted_records_guard()', 'deleted_records.deleted_records_guard', 'audit.forbid_mutation()')`)).toBe(5);
     expect(suJson<number>(`select count(*) from pg_proc p where p.oid = 'audit.kvkk_redact(text,uuid,boolean,boolean,text)'::regprocedure
       and (has_function_privilege('constantine_user', p.oid, 'execute') or has_function_privilege('crm_rest', p.oid, 'execute'))`)).toBe(0);
+  });
+  // ═══════════════════════════════════════════════════════════════════════════ Sürüm 6
+  it('S5-1: 0025 öncesi bağlı kayıtlar canlı tablodan bulunur; kök yerinde boşaltıldığında da sonraki düzenlemeler redakte', async () => {
+    const L = randomUUID(); const dl = randomUUID(); const evL = randomUUID();
+    const B = randomUUID(); const ex = randomUUID(); const be = randomUUID(); const ag = randomUUID(); const ar = randomUUID(); const evB = randomUUID();
+    const P = `PreAudit${TAG}`;
+    // 0025 öncesini taklit: tetikleyiciler kapalı (replica) → audit.change'de I satırı yok
+    const seed = su(['-c', `begin; set local session_replication_role = replica;
+      insert into public.leads(id, type, segment, company_name, source, primary_contact_name, notes)
+        values ('${L}', 'other', 'other', '${TAG}-pre', '${TAG}', 'Kisi ${P}', 'not ${P}');
+      insert into public.deals(id, lead_id, title, stage_id, notes) values ('${dl}', '${L}', 'Firsat ${P}', '${stage}', 'deal ${P}');
+      insert into public.activity_events(id, user_id, event_type, category, points, target_type, target_id, metadata)
+        values ('${evL}', '${u.sa}', 'note_added', 'sales', 0, 'deal', '${dl}', '{"note":"olay ${P}"}');
+      insert into public.bookings(id, boat_id, date, start_time, duration_hours, guest_name, contact, notes, total_price, status, approval_status)
+        values ('${B}', '${alpha}', '2030-03-07', '10:00', 2, 'Misafir ${P}', '${P}@example.invalid', 'rez ${P}', 100, 'confirmed', 'approved');
+      insert into public.extras(id, boat_id, name) values ('${ex}', '${alpha}', '${TAG}-EXP');
+      insert into public.booking_extras(id, booking_id, extra_id, qty, note) values ('${be}', '${B}', '${ex}', 1, 'ekstra ${P}');
+      insert into public.agencies(id, name) values ('${ag}', '${TAG}');
+      insert into public.agency_requests(id, agency_id, boat_id, date, start_time, duration_hours, guest_count, guest_name, contact_name, converted_booking_id)
+        values ('${ar}', '${ag}', '${alpha}', '2030-03-07', '10:00', 2, 2, 'Misafir ${P}', 'Ilgili ${P}', '${B}');
+      insert into public.activity_events(id, user_id, event_type, category, points, target_type, target_id, metadata)
+        values ('${evB}', '${u.sa}', 'note_added', 'sales', 0, 'booking', '${B}', '{"note":"olay ${P}"}');
+      commit;`], true);
+    expect(seed.status, seed.stderr).toBe(0);
+    for (const k of [L, dl, evL, B, be, ar, evB]) expect(suJson<number>(`select count(*) from audit.change where row_key = '${k}'`), k).toBe(0);
+
+    // 0025 sonrası: bağlı kayıtlara kişisel veri yazan düzenlemeler (U satırı bağ sütununu taşımaz)
+    const upd = su(['-c', `begin;
+      update public.deals set notes = 'Fake Person phone +90 555 000 0000 ${P}' where id = '${dl}';
+      update public.booking_extras set note = 'ekstra 2 ${P}' where id = '${be}';
+      update public.agency_requests set contact_info = '${P}-2@example.invalid' where id = '${ar}';
+      update public.activity_events set metadata = '{"note":"olay 2 ${P}"}' where id in ('${evL}', '${evB}');
+      commit;`], true);
+    expect(upd.status, upd.stderr).toBe(0);
+    for (const [t, k] of [['deals', dl], ['booking_extras', be], ['agency_requests', ar], ['activity_events', evL], ['activity_events', evB]] as const) {
+      const ch = changesOf(t, k);
+      expect(ch.map((c) => c.op), `${t} ${k}`).toEqual(['U']);
+      expect(JSON.stringify(ch[0].new_values)).not.toMatch(/"(lead_id|booking_id|converted_booking_id|target_id)"/);
+    }
+    // kök yerinde boşaltılır (silinmez → cascade D satırı yok)
+    expect(su(['-c', `update public.leads set primary_contact_name = null, notes = null where id = '${L}'`], true).status).toBe(0);
+    expect(su(['-c', `update public.bookings set contact = '', notes = null where id = '${B}'`], true).status).toBe(0);
+
+    const dryL = kvkkJson('leads', L);
+    expect(dryL.tables.deals).toMatchObject({ keys: 1, rows: 1, values: 2 });   // eski + yeni not
+    expect(dryL.tables.activity_events).toMatchObject({ rows: 1 });
+    const apL = kvkkJson('leads', L, ['-v', 'uygula=1', '-v', 'ref=T-1']);
+    expect(apL.tables.deals).toMatchObject({ keys: 1, rows: 1, values: 2 });   // eski + yeni not
+    const dch = changesOf('deals', dl)[0];
+    expect(dch.new_values.notes).toBe('[silindi]');
+    expect(dch.pii_redacted_cols).toEqual(['notes']);
+    expect(JSON.stringify(changesOf('activity_events', evL))).not.toContain(P);
+
+    const dryB = kvkkJson('bookings', B);
+    expect(dryB.tables.booking_extras).toMatchObject({ keys: 1, rows: 1 });
+    expect(dryB.tables.agency_requests).toMatchObject({ keys: 1, rows: 1 });
+    kvkkJson('bookings', B, ['-v', 'uygula=1']);
+    const all = JSON.stringify([...changesOf('booking_extras', be), ...changesOf('agency_requests', ar), ...changesOf('activity_events', evB),
+      ...changesOf('bookings', B), ...changesOf('leads', L)]);
+    expect(all).not.toContain(P);
+    // runbook §6 adım 4: ikinci kuru çalıştırma 0
+    for (const [t, k] of [['leads', L], ['bookings', B]] as const) expect(kvkkJson(t, k).change_values, t).toBe(0);
+    // yalnız id + bağ sütunu: crm_audit kişisel sütun okuyamaz
+    expect(suJson<boolean>(`select to_json(has_column_privilege('crm_audit', 'public.deals', 'notes', 'select'))`)).toBe(false);
+    expect(suJson<boolean>(`select to_json(has_column_privilege('crm_audit', 'public.deals', 'lead_id', 'select'))`)).toBe(true);
+    su(['-c', `begin; set local session_replication_role = replica; delete from public.agency_requests where id = '${ar}';
+      delete from public.booking_extras where id = '${be}'; delete from public.bookings where id = '${B}'; delete from public.extras where id = '${ex}';
+      delete from public.activity_events where id in ('${evL}', '${evB}'); commit;`], true);
+  });
+
+  it('S5-UNDO-CONF-1: yeni tarafı redakte sütun "bilinmiyor": NULL→A→B + KVKK, #1 geri alması force ister; I geri alması da', async () => {
+    const L = randomUUID();
+    expect((await SA2('POST', 'leads', { id: L, type: 'other', segment: 'other', company_name: `${TAG}-CONF`, source: TAG, city: 'Izmir' })).status).toBe(201);
+    expect((await SA2('PATCH', `leads?id=eq.${L}`, { notes: 'A' })).status).toBe(200);
+    expect((await SA2('PATCH', `leads?id=eq.${L}`, { notes: 'B' })).status).toBe(200);
+    const [, c1] = changesOf('leads', L);
+    const before = await O('POST', 'undo/preview', { change_id: c1.id });
+    expect(before.body.conflicts_total).toBe(1);
+    kvkkJson('leads', L, ['-v', 'uygula=1']);
+    expect(changesOf('leads', L)[1].new_values.notes).toBe('[silindi]');
+    const pv = await O('POST', 'undo/preview', { change_id: c1.id });
+    expect(pv.status, JSON.stringify(pv.body)).toBe(200);
+    expect(pv.body.conflicts_total).toBe(1);
+    expect(pv.body.plan[0].conflicts).toEqual([expect.objectContaining({ col: 'notes', expected: '[silindi]', current: 'B', unknown: true })]);
+    expect(pv.body.plan[0].conflicts[0].later_changes.length).toBeGreaterThan(0);
+    const no = await O('POST', 'undo', { change_id: c1.id, preview_token: pv.body.preview_token, accept_loss: true });
+    expect(no.status).toBe(409);
+    expect(no.body.code).toBe('conflict');
+    expect((await db`select notes from leads where id = ${L}::uuid`)[0].notes).toBe('B');
+    // şimdiki değer yazılacak değere eşitse çakışma yok (yerinde boşaltılmış)
+    await db`update leads set notes = null where id = ${L}::uuid`;
+    const pv2 = await O('POST', 'undo/preview', { change_id: c1.id });
+    expect(pv2.body.conflicts_total).toBe(0);
+    await db`update leads set notes = 'B' where id = ${L}::uuid`;
+    const pv3 = await O('POST', 'undo/preview', { change_id: c1.id });
+    const ok = await O('POST', 'undo', { change_id: c1.id, preview_token: pv3.body.preview_token, force: true });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect((await db`select notes from leads where id = ${L}::uuid`)[0].notes).toBeNull();
+
+    // I: eklemenin geri alması (satır silinir) redakte sütunda şimdiki değer doluysa force ister
+    const L2 = randomUUID();
+    expect((await SA2('POST', 'leads', { id: L2, type: 'other', segment: 'other', company_name: `${TAG}-CONF2`, source: TAG, notes: 'ilk' })).status).toBe(201);
+    expect((await SA2('PATCH', `leads?id=eq.${L2}`, { notes: 'sonra' })).status).toBe(200);
+    kvkkJson('leads', L2, ['-v', 'uygula=1']);
+    const i = changesOf('leads', L2).find((c) => c.op === 'I')!;
+    const ipv = await O('POST', 'undo/preview', { change_id: i.id });
+    expect(ipv.status, JSON.stringify(ipv.body)).toBe(200);
+    expect(ipv.body.plan[0].action).toBe('delete');
+    const cols = ipv.body.plan[0].conflicts.map((x: any) => [x.col, x.unknown]).sort();
+    expect(cols).toEqual(expect.arrayContaining([['company_name', true], ['notes', true]]));
+    const ino = await O('POST', 'undo', { change_id: i.id, preview_token: ipv.body.preview_token });
+    expect(ino.status).toBe(409);
+    expect(ino.body.code).toBe('conflict');
+    expect((await db`select count(*)::int as n from leads where id = ${L2}::uuid`)[0].n).toBe(1);
   });
 });

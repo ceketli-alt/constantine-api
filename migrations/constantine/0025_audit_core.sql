@@ -25,6 +25,8 @@
 --      audit.kvkk_redaction'a yazılır. Değişmezlik kuralı yalnız bu yol için delinir: forbid_mutation ve
 --      trg_deleted_records_guard yalnız session_user = postgres + audit.kvkk_redacting = '1' + yalnız "[silindi]"
 --      değiştirmesi (deleted_records'ta ayrıca current_user = crm_audit) iken geçirir.
+--      Sürüm 6 (S5-1): bağlı kayıtlar geçmiş + arşiv + CANLI tablodan (yalnız id + bağ sütunu grant'leri) bulunur;
+--      0025'ten önce oluşmuş bağlı kayıtların sonraki düzenlemeleri de kapsanır.
 --
 -- NE ZAMAN DEVREYE GİRER: uygulandığı anda kayıt başlar (sahip satırından bağımsız, K4). Hiçbir kullanıcının
 -- yetkisi değişmez. Veri değişmez.
@@ -610,8 +612,12 @@ language sql immutable set search_path = pg_catalog, pg_temp as $$
     v || coalesce((select jsonb_object_agg(k, '[silindi]'::text) from unnest(audit._kvkk_hits(v, p_cols)) k), '{}') end
 $$;
 
--- Kaydın ve bağlı kayıtlarının geçmişteki anahtarları: {<tablo>: [row_key, ...]}. Bağlar geçmişten (D satırları tüm
--- satırı taşır) ve gerektiğinde canlı tablodan (yalnız id/lead_id sütunu) bulunur.
+-- Kaydın ve bağlı kayıtlarının geçmişteki anahtarları: {<tablo>: [row_key, ...]}. Bağlar üç kaynaktan birleşir:
+-- geçmiş (D satırları tüm satırı taşır; I satırı yalnız 0025'ten sonra oluşan kayıtta var), silinen kayıt arşivi ve
+-- CANLI tablo (yalnız id + bağ sütunu; sütun grant'leri aşağıda). Sürüm 6 (S5-1): U satırı yalnız değişen sütunları
+-- taşır; 0025'ten önce oluşmuş ve kökü yerinde boşaltılmış bir bağlı kaydın sonraki düzenlemeleri yalnız canlı
+-- tablodan bulunur (deals.lead_id, campaign_targets.lead_id, email_messages.thread_id, booking_extras.booking_id,
+-- agency_requests.converted_booking_id, activity_events.target_id).
 create or replace function audit._kvkk_targets(p_table text, p_id uuid) returns jsonb
 language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
 declare
@@ -621,17 +627,23 @@ declare
 begin
   v_res := jsonb_build_object(p_table, jsonb_build_array(k));
   if p_table = 'leads' then
-    select coalesce(array_agg(distinct c.row_key), '{}') into v_deals from audit.change c
-     where c.table_schema = 'public' and c.table_name = 'deals' and k in (c.new_values ->> 'lead_id', c.old_values ->> 'lead_id');
+    select coalesce(array_agg(distinct x), '{}') into v_deals from (
+      select c.row_key as x from audit.change c
+       where c.table_schema = 'public' and c.table_name = 'deals' and k in (c.new_values ->> 'lead_id', c.old_values ->> 'lead_id')
+      union select d.id::text from public.deals d where d.lead_id = p_id) s;
     select coalesce(array_agg(distinct x), '{}') into v_threads from (
       select c.row_key as x from audit.change c
        where c.table_schema = 'public' and c.table_name = 'email_threads' and k in (c.new_values ->> 'lead_id', c.old_values ->> 'lead_id')
       union select t.id::text from public.email_threads t where t.lead_id = p_id) s;
-    select coalesce(array_agg(distinct c.row_key), '{}') into v_msgs from audit.change c
-     where c.table_schema = 'public' and c.table_name = 'email_messages'
-       and coalesce(c.old_values ->> 'thread_id', c.new_values ->> 'thread_id') = any(v_threads);
-    select coalesce(array_agg(distinct c.row_key), '{}') into v_ct from audit.change c
-     where c.table_schema = 'public' and c.table_name = 'campaign_targets' and k in (c.new_values ->> 'lead_id', c.old_values ->> 'lead_id');
+    select coalesce(array_agg(distinct x), '{}') into v_msgs from (
+      select c.row_key as x from audit.change c
+       where c.table_schema = 'public' and c.table_name = 'email_messages'
+         and coalesce(c.old_values ->> 'thread_id', c.new_values ->> 'thread_id') = any(v_threads)
+      union select m.id::text from public.email_messages m where m.thread_id::text = any(v_threads)) s;
+    select coalesce(array_agg(distinct x), '{}') into v_ct from (
+      select c.row_key as x from audit.change c
+       where c.table_schema = 'public' and c.table_name = 'campaign_targets' and k in (c.new_values ->> 'lead_id', c.old_values ->> 'lead_id')
+      union select t.id::text from public.campaign_targets t where t.lead_id = p_id) s;
     v_res := v_res || jsonb_build_object('deals', to_jsonb(v_deals), 'email_threads', to_jsonb(v_threads),
                                          'email_messages', to_jsonb(v_msgs), 'campaign_targets', to_jsonb(v_ct));
     v_ev := array[k] || v_deals;
@@ -640,18 +652,23 @@ begin
       select c.row_key as x from audit.change c
        where c.table_schema = 'public' and c.table_name = 'booking_extras' and k in (c.new_values ->> 'booking_id', c.old_values ->> 'booking_id')
       union select d.record_id::text from public.deleted_records d
-       where d.table_name = 'booking_extras' and d.row_data ->> 'booking_id' = k and d.record_id is not null) s;
-    select coalesce(array_agg(distinct c.row_key), '{}') into v_ar from audit.change c
-     where c.table_schema = 'public' and c.table_name = 'agency_requests'
-       and k in (c.new_values ->> 'converted_booking_id', c.old_values ->> 'converted_booking_id');
+       where d.table_name = 'booking_extras' and d.row_data ->> 'booking_id' = k and d.record_id is not null
+      union select e.id::text from public.booking_extras e where e.booking_id = p_id) s;
+    select coalesce(array_agg(distinct x), '{}') into v_ar from (
+      select c.row_key as x from audit.change c
+       where c.table_schema = 'public' and c.table_name = 'agency_requests'
+         and k in (c.new_values ->> 'converted_booking_id', c.old_values ->> 'converted_booking_id')
+      union select a.id::text from public.agency_requests a where a.converted_booking_id = p_id) s;
     v_res := v_res || jsonb_build_object('booking_extras', to_jsonb(v_ex), 'agency_requests', to_jsonb(v_ar));
     v_ev := array[k] || v_ex;
   else
     v_ev := array[k];
   end if;
-  select coalesce(array_agg(distinct c.row_key), '{}') into v_ev from audit.change c
-   where c.table_schema = 'public' and c.table_name = 'activity_events'
-     and coalesce(c.old_values ->> 'target_id', c.new_values ->> 'target_id') = any(v_ev);
+  select coalesce(array_agg(distinct x), '{}') into v_ev from (
+    select c.row_key as x from audit.change c
+     where c.table_schema = 'public' and c.table_name = 'activity_events'
+       and coalesce(c.old_values ->> 'target_id', c.new_values ->> 'target_id') = any(v_ev)
+    union select e.id::text from public.activity_events e where e.target_id::text = any(v_ev)) s;
   return v_res || jsonb_build_object('activity_events', to_jsonb(v_ev));
 end $$;
 
@@ -747,9 +764,16 @@ begin
     'log_id', v_log));
 end $$;
 
--- deleted_records erişimi (yalnız kvkk_redact için): row_data güncelleme + yazışmanın lead bağı (canlı).
+-- deleted_records erişimi (yalnız kvkk_redact için): row_data güncelleme + bağlı kayıtların bağ sütunları (canlı).
+-- Sürüm 6 (S5-1): yalnız id + bağ sütunu; kişisel sütun yok.
 grant update (row_data) on public.deleted_records to crm_audit;
 grant select (id, lead_id) on public.email_threads to crm_audit;
+grant select (id, lead_id) on public.deals to crm_audit;
+grant select (id, lead_id) on public.campaign_targets to crm_audit;
+grant select (id, thread_id) on public.email_messages to crm_audit;
+grant select (id, booking_id) on public.booking_extras to crm_audit;
+grant select (id, converted_booking_id) on public.agency_requests to crm_audit;
+grant select (id, target_id) on public.activity_events to crm_audit;
 
 -- Silinen kayıt arşivi koruması (0016) + Sürüm 5 (S5) tek delik: yalnız audit.kvkk_redact (current_user = crm_audit,
 -- session_user = postgres, audit.kvkk_redacting = '1') ve yalnız row_data değerlerinin "[silindi]" yapılması.

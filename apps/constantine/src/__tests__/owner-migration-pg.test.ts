@@ -16,7 +16,7 @@ const DOWN = ['0027_owner_undo.down.sql', '0026_owner_guards.down.sql', '0025_au
 
 function up(): void { for (const m of UP) su(['-f', f(m)]); }
 function down(): void {
-  for (const m of DOWN) su(m.startsWith('0025') ? ['-v', 'audit_drop_ok=1', '-f', f(m)] : ['-f', f(m)]);
+  for (const m of DOWN) su(m.startsWith('0025') ? ['-v', 'audit_drop_ok=1', '-v', 'kvkk_drop_ok=1', '-f', f(m)] : ['-f', f(m)]);
 }
 
 describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper kullanıcı)', () => {
@@ -70,6 +70,32 @@ describe.skipIf(!OWNER_PG_ENABLED)('SPEC-OWNER M-1 migration (gerçek PG, süper
       clearOwner();
       up();
     }
+    expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
+  });
+
+  it('Sürüm 6 (S5-DOWN-LOG-1): audit.kvkk_redaction doluyken 0025 down audit_drop_ok=1 ile de durur; kvkk_drop_ok=1 ister', () => {
+    try {
+      su(['-f', f('0027_owner_undo.down.sql')]);
+      su(['-f', f('0026_owner_guards.down.sql')]);
+      su(['-c', `insert into audit.kvkk_redaction(table_name, record_id, ref, archive_included, change_rows, change_values, archive_rows, detail)
+                 values ('leads', '00000000-0000-4000-8000-00000000d0d0', 'TEST-DOWN', false, 0, 0, 0, '{}')`]);
+      const r = su(['-v', 'audit_drop_ok=1', '-f', f('0025_audit_core.down.sql')], true);
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain('kvkk_redaction');
+      expect(r.stderr).toContain('kvkk_drop_ok=1');
+      expect(suJson<number>(`select count(*) from audit.kvkk_redaction where ref = 'TEST-DOWN'`)).toBe(1);
+      const ok = su(['-v', 'audit_drop_ok=1', '-v', 'kvkk_drop_ok=1', '-f', f('0025_audit_core.down.sql')], true);
+      expect(ok.status, ok.stderr).toBe(0);
+      expect(suJson(`select to_json(to_regnamespace('audit')::text)`)).toBeNull();
+      // Sürüm 6 (S5-1) bağ sütunu grant'leri geri alındı
+      expect(suJson<number>(`select count(*) from information_schema.column_privileges where grantee = 'crm_audit'
+        and table_name in ('deals', 'campaign_targets', 'email_messages', 'booking_extras', 'agency_requests', 'activity_events', 'email_threads')`)).toBe(0);
+    } finally {
+      up();
+    }
+    expect(suJson<number>(`select count(*) from information_schema.column_privileges where grantee = 'crm_audit' and privilege_type = 'SELECT'
+      and (table_name, column_name) in (('deals', 'lead_id'), ('campaign_targets', 'lead_id'), ('email_messages', 'thread_id'),
+        ('booking_extras', 'booking_id'), ('agency_requests', 'converted_booking_id'), ('activity_events', 'target_id'))`)).toBe(6);
     expect(suJson(`select to_json(audit._guard_broken())`)).toBeNull();
   });
 

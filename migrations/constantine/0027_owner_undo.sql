@@ -18,6 +18,8 @@
 --   Sürüm 5 (S5): KVKK ile "[silindi]" yapılmış değer (audit.change.pii_redacted_cols) geri YAZILMAZ: U'da şimdiki
 --     değer kalır, D'de NULL / varsayılan konur; plan redacted_values listesini döner ve uygulama accept_loss ister
 --     (loss_not_accepted). Geri alınacak başka sütun yoksa ya da sütun varsayılansız NOT NULL ise not_undoable/pii_redacted.
+--   Sürüm 6 (S5-UNDO-CONF-1): YENİ değeri "[silindi]" olan sütun "bilinmiyor" sayılır: şimdiki değer yazılacak değerden
+--     (U: eski değer; I: satır silinir → NULL) farklıysa çakışma (expected "[silindi]", unknown: true) → force ister.
 --
 -- NE ZAMAN DEVREYE GİRER: yalnız sahip çağırabilir (crm_owner dolu + sahip claim'i). Veri değişmez.
 -- UYGULAMA (postgres olarak; tek transaction; iki kez çalıştırılabilir):
@@ -687,9 +689,15 @@ begin
           v_row := v_row || jsonb_build_object(v_col, to_jsonb(coalesce((v_cur->>v_col)::numeric, 0) - v_d));
         else
           -- Sürüm 4 (DB-2): yeni değer kırpılmışsa çakışma denetimi işaretin sha256'sıyla.
-          -- Sürüm 5 (S5): yeni değeri KVKK ile silinmişse karşılaştırılamaz (çakışma üretilmez).
-          if not audit._pii_gone(c, 'new_values', v_col)
-             and audit._differs(v_schema, v_table, v_col, v_cur->v_col, c->'new_values'->v_col) then
+          -- Sürüm 6 (S5-UNDO-CONF-1): yeni değeri KVKK ile silinmişse karşılaştırılamaz → "bilinmiyor": şimdiki değer
+          -- yazılacak (eski) değerden farklıysa çakışma (expected "[silindi]", unknown) → force ister. Sonraki bir
+          -- düzenleme sessizce ezilmez.
+          if audit._pii_gone(c, 'new_values', v_col) then
+            if audit._differs(v_schema, v_table, v_col, v_cur->v_col, c->'old_values'->v_col) then
+              v_conf := v_conf || jsonb_build_object('col', v_col, 'expected', c->'new_values'->v_col, 'current', v_cur->v_col,
+                'unknown', true, 'later_changes', audit._later_changes(v_schema, v_table, v_key, (c->>'id')::bigint));
+            end if;
+          elsif audit._differs(v_schema, v_table, v_col, v_cur->v_col, c->'new_values'->v_col) then
             v_conf := v_conf || jsonb_build_object('col', v_col, 'expected', c->'new_values'->v_col, 'current', v_cur->v_col,
               'later_changes', audit._later_changes(v_schema, v_table, v_key, (c->>'id')::bigint));
           end if;
@@ -842,8 +850,14 @@ begin
       v_tokstate := v_cur - v_noise - v_ign;
       for v_col in select k from jsonb_object_keys(coalesce(nullif(c->'new_values', 'null'::jsonb), '{}')) k loop
         continue when v_col = any(v_noise) or v_col = any(v_ign);
-        continue when audit._pii_gone(c, 'new_values', v_col);   -- Sürüm 5 (S5): karşılaştırılamaz
-        if audit._differs(v_schema, v_table, v_col, v_cur->v_col, c->'new_values'->v_col) then
+        -- Sürüm 6 (S5-UNDO-CONF-1): yeni değeri KVKK ile silinmiş sütun karşılaştırılamaz → "bilinmiyor": satır
+        -- silinecek; şimdiki değer boş değilse çakışma (expected "[silindi]", unknown) → force ister.
+        if audit._pii_gone(c, 'new_values', v_col) then
+          if audit._differs(v_schema, v_table, v_col, v_cur->v_col, 'null'::jsonb) then
+            v_conf := v_conf || jsonb_build_object('col', v_col, 'expected', c->'new_values'->v_col, 'current', v_cur->v_col,
+              'unknown', true, 'later_changes', audit._later_changes(v_schema, v_table, v_key, (c->>'id')::bigint));
+          end if;
+        elsif audit._differs(v_schema, v_table, v_col, v_cur->v_col, c->'new_values'->v_col) then
           v_conf := v_conf || jsonb_build_object('col', v_col, 'expected', c->'new_values'->v_col, 'current', v_cur->v_col,
             'later_changes', audit._later_changes(v_schema, v_table, v_key, (c->>'id')::bigint));
         end if;

@@ -4,16 +4,24 @@
 --   1) dışa aktar (denetim satırı 0023 kalıbı):
 --      sudo -u postgres psql -d constantine -c "\copy (select * from audit.change) to '/root/arsiv/audit-change-<tarih>.csv' csv header"
 --   2) sudo -u postgres psql -d constantine -v ON_ERROR_STOP=1 -v audit_drop_ok=1 -f .../0025_audit_core.down.sql
+-- Sürüm 6 (S5-DOWN-LOG-1): audit.kvkk_redaction (KVKK işlem kaydı) doluysa ayrıca DURUR; o kaydın tek kopyası budur.
+--   1b) sudo -u postgres psql -d constantine -c "\copy (select * from audit.kvkk_redaction) to '/root/arsiv/kvkk-redaction-<tarih>.csv' csv header"
+--   2b) ... -v audit_drop_ok=1 -v kvkk_drop_ok=1 -f .../0025_audit_core.down.sql
 -- Sürüm 5 (S5): public.trg_deleted_records_guard 0016 gövdesine döner; kvkk_redact grant'leri geri alınır.
 -- İki kez çalıştırılabilir.
 \if :{?audit_drop_ok}
 \else
 \set audit_drop_ok 0
 \endif
+\if :{?kvkk_drop_ok}
+\else
+\set kvkk_drop_ok 0
+\endif
 begin;
 set local lock_timeout = '3s';
 set local statement_timeout = '120s';
 select set_config('cy.audit_drop_ok', :'audit_drop_ok', true) as audit_drop_ok \gset
+select set_config('cy.kvkk_drop_ok', :'kvkk_drop_ok', true) as kvkk_drop_ok \gset
 
 do $$ begin
   if to_regnamespace('audit') is null then return; end if;
@@ -23,6 +31,11 @@ do $$ begin
   if exists (select 1 from audit.change where table_schema <> 'audit')
      and current_setting('cy.audit_drop_ok', true) is distinct from '1' then
     raise exception '0025 down: audit.change dolu; dışa aktarıp -v audit_drop_ok=1 ile çalıştırın';
+  end if;
+  -- Sürüm 6 (S5-DOWN-LOG-1): KVKK işlem kaydı ayrı onay ister (dışa aktarılmadan kaybolmasın).
+  if to_regclass('audit.kvkk_redaction') is not null and exists (select 1 from audit.kvkk_redaction)
+     and current_setting('cy.kvkk_drop_ok', true) is distinct from '1' then
+    raise exception '0025 down: audit.kvkk_redaction (KVKK işlem kaydı) dolu; dışa aktarıp -v kvkk_drop_ok=1 ile çalıştırın';
   end if;
 end $$;
 
@@ -65,6 +78,13 @@ do $$ begin
   if exists (select 1 from pg_roles where rolname = 'crm_audit') then
     execute 'revoke update (row_data) on public.deleted_records from crm_audit';
     execute 'revoke select (id, lead_id) on public.email_threads from crm_audit';
+    -- Sürüm 6 (S5-1)
+    execute 'revoke select (id, lead_id) on public.deals from crm_audit';
+    execute 'revoke select (id, lead_id) on public.campaign_targets from crm_audit';
+    execute 'revoke select (id, thread_id) on public.email_messages from crm_audit';
+    execute 'revoke select (id, booking_id) on public.booking_extras from crm_audit';
+    execute 'revoke select (id, converted_booking_id) on public.agency_requests from crm_audit';
+    execute 'revoke select (id, target_id) on public.activity_events from crm_audit';
   end if;
 end $$;
 
