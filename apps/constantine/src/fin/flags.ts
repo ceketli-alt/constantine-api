@@ -4,12 +4,14 @@
  *   başka her değer (boş dize, `ON`, `1` dahil) → throw: süreç başlamaz (owner/flag.ts kalıbı).
  * Bağımlılığı kapalı olan dilim kapalı sayılır ve tek satır console.error yazılır; süreç durmaz.
  * Tanınmayan FIN_* anahtarı → console.warn, yok sayılır.
- * Bağımlılık grafiği yalnız burada. F1'de grafikte yalnız FIN_LEDGER var; sonraki dilimler kendi satırını
- * (ve FinFlags alanını) ekler.
+ * Bağımlılık grafiği yalnız burada. F1: FIN_LEDGER; F3: FIN_CONFLICT (bağımlılık yok, spec §2.2). Sonraki dilimler
+ * kendi satırını (ve FinFlags alanını) ekler.
  */
 
 export interface FinFlags {
   ledger: boolean;
+  /** F3 çakışma engeli (FIN_CONFLICT): fin/conflict* uçları, acente onayında talep GUC'u, Google içe aktarma işareti. */
+  conflict: boolean;
   /** En az bir dilim açık: /functions/v1/fin/* rotaları ve FN_RULES['fin'] yalnız bu durumda kaydedilir. */
   any: boolean;
 }
@@ -26,6 +28,7 @@ export interface FinSliceDef {
 /** SPEC-FIN §2.2 tablosu; sıra bağımlılık sırasıdır (bağımlılık her zaman önce gelir). */
 export const FIN_SLICES: readonly FinSliceDef[] = [
   { env: 'FIN_LEDGER', slice: 'ledger', deps: [] },
+  { env: 'FIN_CONFLICT', slice: 'conflict', deps: [] },
 ];
 
 type Env = Record<string, string | undefined>;
@@ -66,10 +69,16 @@ export function resolveFinSlices(env: Env, graph: readonly FinSliceDef[] = FIN_S
 export function parseFinFlags(env: Env = process.env, log: Log | null = console): FinFlags {
   const s = resolveFinSlices(env, FIN_SLICES, log);
   const ledger = s.FIN_LEDGER === true;
-  return { ledger, any: ledger };
+  const conflict = s.FIN_CONFLICT === true;
+  return { ledger, conflict, any: ledger || conflict };
 }
 
 /** En az bir dilim açık mı (FN_RULES ve rota kaydı için). Log yazmaz; ayrıştırma hatası yine throw eder. */
 export function finAny(env: Env = process.env): boolean {
   return parseFinFlags(env, null).any;
+}
+
+/** F3 açık mı (google-calendar.ts içe aktarma işareti için). Log yazmaz; ayrıştırma hatası yine throw eder. */
+export function finConflictOn(env: Env = process.env): boolean {
+  return parseFinFlags(env, null).conflict;
 }

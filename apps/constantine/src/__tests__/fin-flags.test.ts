@@ -2,7 +2,7 @@
  * SPEC-FIN §2.2, PARCA-1 §3.1 — fin/flags.ts. Saf (DB yok).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { parseFinFlags, finAny, resolveFinSlices, FIN_SLICES, type FinSliceDef } from '../fin/flags.js';
+import { parseFinFlags, finAny, finConflictOn, resolveFinSlices, FIN_SLICES, type FinSliceDef } from '../fin/flags.js';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -10,9 +10,9 @@ const quiet = () => ({ warn: vi.fn(), error: vi.fn() });
 
 describe('FIN_LEDGER ayrıştırma', () => {
   it('tanımsız / off → kapalı; on → açık', () => {
-    expect(parseFinFlags({}, null)).toEqual({ ledger: false, any: false });
-    expect(parseFinFlags({ FIN_LEDGER: 'off' }, null)).toEqual({ ledger: false, any: false });
-    expect(parseFinFlags({ FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, any: true });
+    expect(parseFinFlags({}, null)).toEqual({ ledger: false, conflict: false, any: false });
+    expect(parseFinFlags({ FIN_LEDGER: 'off' }, null)).toEqual({ ledger: false, conflict: false, any: false });
+    expect(parseFinFlags({ FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, conflict: false, any: true });
   });
 
   it.each(['', 'ON', '1', 'true', ' on', 'Off', 'yes'])('%j → süreç başlamaz', (v) => {
@@ -35,7 +35,7 @@ describe('FIN_LEDGER ayrıştırma', () => {
 
   it('diğer süreç (anahtar yok) ve ilgisiz anahtarlar: kapalı, log yok', () => {
     const log = quiet();
-    expect(parseFinFlags({ OWNER_LAYER: 'on', RLS_MODE: 'shadow', PATH: '/bin' }, log)).toEqual({ ledger: false, any: false });
+    expect(parseFinFlags({ OWNER_LAYER: 'on', RLS_MODE: 'shadow', PATH: '/bin' }, log)).toEqual({ ledger: false, conflict: false, any: false });
     expect(log.warn).not.toHaveBeenCalled();
     expect(log.error).not.toHaveBeenCalled();
   });
@@ -44,7 +44,7 @@ describe('FIN_LEDGER ayrıştırma', () => {
 describe('bilinmeyen FIN_* anahtarı', () => {
   it('uyarı yazılır, yok sayılır (değeri ne olursa olsun throw etmez)', () => {
     const log = quiet();
-    expect(parseFinFlags({ FIN_LEDGER: 'on', FIN_CANCEL: 'on', FIN_X: 'bozuk' }, log)).toEqual({ ledger: true, any: true });
+    expect(parseFinFlags({ FIN_LEDGER: 'on', FIN_CANCEL: 'on', FIN_X: 'bozuk' }, log)).toEqual({ ledger: true, conflict: false, any: true });
     expect(log.warn.mock.calls.map((c) => c[0])).toEqual(['[fin] bilinmeyen anahtar FIN_CANCEL', '[fin] bilinmeyen anahtar FIN_X']);
     expect(log.error).not.toHaveBeenCalled();
   });
@@ -102,8 +102,9 @@ describe('bağımlılık grafiği (§2.2: eksik bağımlılık → dilim kapalı
     expect(() => resolveFinSlices({ FIN_LEDGER: 'on', FIN_KASA: 'On' }, G, null)).toThrow('[fin] FIN_KASA yalnız on|off olabilir');
   });
 
-  it('gerçek grafik (F1): yalnız FIN_LEDGER, bağımlılığı yok; her bağımlılık grafikte önce tanımlı', () => {
-    expect(FIN_SLICES.map((d) => d.env)).toEqual(['FIN_LEDGER']);
+  it('gerçek grafik (F1 + F3): FIN_LEDGER, FIN_CONFLICT; ikisinin de bağımlılığı yok; her bağımlılık grafikte önce tanımlı', () => {
+    expect(FIN_SLICES.map((d) => d.env)).toEqual(['FIN_LEDGER', 'FIN_CONFLICT']);
+    expect(FIN_SLICES.every((d) => d.deps.length === 0)).toBe(true);
     for (const g of [FIN_SLICES, G]) {
       const seen = new Set<string>();
       for (const d of g) {
@@ -111,5 +112,31 @@ describe('bağımlılık grafiği (§2.2: eksik bağımlılık → dilim kapalı
         seen.add(d.env);
       }
     }
+  });
+});
+
+describe('FIN_CONFLICT (F3, PARCA-F3 §5.1)', () => {
+  it('on → conflict açık (F1 kapalıyken de: bağımlılık yok); any açık', () => {
+    expect(parseFinFlags({ FIN_CONFLICT: 'on' }, null)).toEqual({ ledger: false, conflict: true, any: true });
+    expect(parseFinFlags({ FIN_CONFLICT: 'on', FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, conflict: true, any: true });
+    expect(parseFinFlags({ FIN_CONFLICT: 'off', FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, conflict: false, any: true });
+    expect(finAny({ FIN_CONFLICT: 'on' })).toBe(true);
+    expect(finConflictOn({ FIN_CONFLICT: 'on' })).toBe(true);
+    expect(finConflictOn({})).toBe(false);
+  });
+
+  it.each(['', 'ON', '1', 'true'])('%j → süreç başlamaz', (v) => {
+    expect(() => parseFinFlags({ FIN_CONFLICT: v }, null)).toThrow('[fin] FIN_CONFLICT yalnız on|off olabilir');
+    expect(() => finConflictOn({ FIN_CONFLICT: v })).toThrow('[fin] FIN_CONFLICT yalnız on|off olabilir');
+  });
+
+  it('FIN_CONFLICT artık bilinmeyen anahtar uyarısı vermez; finConflictOn log yazmaz', () => {
+    const log = quiet();
+    parseFinFlags({ FIN_CONFLICT: 'on' }, log);
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(log.error).not.toHaveBeenCalled();
+    const w = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    finConflictOn({ FIN_CONFLICT: 'on', FIN_ZZZ: 'on' });
+    expect(w).not.toHaveBeenCalled();
   });
 });
