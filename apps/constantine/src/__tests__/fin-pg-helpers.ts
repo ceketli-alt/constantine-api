@@ -18,17 +18,89 @@ import { SU_ENABLED, su, suJson } from './owner-pg-helpers.js';
 export const FIN_PG_ENABLED = SU_ENABLED;
 const f = (n: string) => path.join(MIG, n);
 
+/**
+ * F5 (PARCA-F5 §8.2): FIN_PG_WITH_FX=1 iken installFin() 0036'yı da kurar ve uninstallFin() önce 0036'yı kaldırır — F1 PG
+ * paketinin 0036 kuruluyken de geçtiğinin ek kanıtı (dosyalar değişmez). 0036 kuruluyken 0029 yeniden çalışmaz (0029 başı
+ * durur): o durumda installFin yalnız 0030'u uygular.
+ */
+export const FIN_PG_WITH_FX = process.env.FIN_PG_WITH_FX === '1';
+const fxInstalled = () => suJson<boolean>(`select to_json(to_regclass('fin.currency') is not null)`) === true;
+
 export function installFin(on = true): void {
   if (suJson<number>('select public.app_guard_version()') < 3) su(['-f', f('0023_activity_events_sales_update.sql')]);
+  if (FIN_PG_WITH_FX && fxInstalled()) {
+    if (on) su(['-f', f('0030_fin_ledger_on.sql')]);
+    return;
+  }
   su(['-f', f('0029_fin_ledger.sql')]);
+  if (FIN_PG_WITH_FX) su(['-f', f('0036_fin_fx.sql')]);
   if (on) su(['-f', f('0030_fin_ledger_on.sql')]);
 }
 export function ledgerOn(): void { su(['-f', f('0030_fin_ledger_on.sql')]); }
 export function ledgerOff(): void { su(['-f', f('0030_fin_ledger_on.down.sql')]); }
 export function uninstallFin(): void {
   su(['-f', f('0030_fin_ledger_on.down.sql')]);
+  if (FIN_PG_WITH_FX && fxInstalled()) su(['-v', 'fin_drop_ok=1', '-f', f('0036_fin_fx.down.sql')]);
   su(['-v', 'fin_drop_ok=1', '-f', f('0029_fin_ledger.down.sql')]);
 }
+
+/**
+ * F5 (0036) durum sözleşmesi: her F5 PG dosyası beforeAll'da installFx(), afterAll'da uninstallFx() — 0036'yı ve 0029'u
+ * KALDIRIR (F1 dosyaları 0036'sız tabanda koşar). 0036 down F5 hareketi varken durur: uninstallFx önce süper kullanıcıyla
+ * bu dosyanın F5 hareketlerini siler (yalnız atılabilir küme; canlıda hareket silinmez), sonra 0036 down (fin_drop_ok=1).
+ */
+export function installFx(on = true): void {
+  if (suJson<number>('select public.app_guard_version()') < 3) su(['-f', f('0023_activity_events_sales_update.sql')]);
+  if (!fxInstalled()) {
+    if (suJson<boolean>(`select to_json(to_regclass('fin.movement') is not null)`) !== true) su(['-f', f('0029_fin_ledger.sql')]);
+    su(['-f', f('0036_fin_fx.sql')]);
+  }
+  if (on) su(['-f', f('0030_fin_ledger_on.sql')]);
+}
+export function uninstallFx(): void {
+  if (fxInstalled()) {
+    // atılabilir kümede: F5 satırları ve GBP/eklenen para birimli kayıtlar (yalnız bu kümenin test satırları)
+    su(['-c', `alter table fin.movement disable trigger user;
+      delete from fin.movement where reverses_id is not null;
+      delete from fin.movement;
+      alter table fin.movement enable trigger user;
+      delete from public.channel_settlements where currency not in ('TRY','EUR','USD');
+      delete from public.expenses where currency not in ('TRY','EUR','USD');
+      update public.bookings set currency = 'EUR' where currency not in ('TRY','EUR','USD');`]);
+    su(['-v', 'fin_drop_ok=1', '-f', f('0036_fin_fx.down.sql')]);
+  }
+  su(['-f', f('0030_fin_ledger_on.down.sql')]);
+  su(['-v', 'fin_drop_ok=1', '-f', f('0029_fin_ledger.down.sql')]);
+}
+
+/** Örnek TCMB dosyası (3 Ara 01:32'de bir kez çekilen 2 Ara bülteni; testler ağa çıkmaz). */
+export const TCMB_FIXTURE = path.join(__dirname, 'fixtures', 'tcmb', 'today-2026-12-02.xml');
+
+/**
+ * Bülteni claim'siz (cron gibi) fin.fx_ingest ile yazar. `rows` verilmezse örnek dosyanın satırları; `date` bülten tarihi.
+ * `override`: kod → alan değerleri (ör. ertesi günün farklı kuru).
+ */
+export async function ingestBulletin(sql: postgres.Sql, o: { date: string; no?: string; override?: Record<string, Partial<Record<string, string | null>>>; only?: string[] }): Promise<any> {
+  const { parseTcmbXml } = await import('../fin/fx-parse.js');
+  const fs = await import('node:fs');
+  const p = parseTcmbXml(fs.readFileSync(TCMB_FIXTURE, 'utf8'), '2999-12-31');
+  if (!p.ok) throw new Error('örnek dosya ayrıştırılamadı');
+  const rows = p.rows.filter((r) => !o.only || o.only.includes(r.code)).map((r) => ({ ...r, ...(o.override?.[r.code] ?? {}) }));
+  const [x] = await sql`select fin.fx_ingest(${JSON.stringify({ ok: true, trigger: 'cron', http_status: 200, bulletin_date: o.date,
+    bulletin_no: o.no ?? p.bulletinNo, rows })}::text::jsonb) as r`;
+  return x!.r;
+}
+
+/** fx_fetch_log satırı (süper kullanıcıyla; bayatlık testleri için belirli zamanda deneme). */
+export function logFetch(o: { at: string; ok: boolean; bulletin_date?: string | null; error_code?: string | null }): void {
+  su(['-c', `insert into fin.fx_fetch_log(attempted_at, trigger, ok, error_code, bulletin_date)
+    values ('${o.at}'::timestamptz, 'cron', ${o.ok}, ${o.ok ? 'null' : `'${o.error_code ?? 'timeout'}'`},
+            ${o.bulletin_date ? `'${o.bulletin_date}'::date` : 'null'})`]);
+}
+
+/** Koşu başına rastgele uzak gelecek yılı (F3 farDay deseni): bülten/çekim kayıtları başka testlerle karışmasın. */
+const FAR_YEAR = 2200 + Math.floor(Math.random() * 500);
+export function farYear(): number { return FAR_YEAR; }
 
 /**
  * F6 (0037) durum sözleşmesi: her F6 PG dosyası beforeAll'da installPartnership(), afterAll'da uninstallPartnership()
