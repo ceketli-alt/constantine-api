@@ -1,6 +1,14 @@
--- KVKK silme talebi: bir kaydın DEĞİŞİKLİK GEÇMİŞİNDEKİ kişisel değerlerini "[silindi]" yapar (SPEC-OWNER Sürüm 5 §19 S5).
+-- KVKK silme talebi: bir kaydın DEĞİŞİKLİK GEÇMİŞİNDEKİ kişisel değerlerini "[silindi]" yapar (SPEC-OWNER §19 S5, §21 Sürüm 7).
 -- Satırlar kalır, değerler gider; işlem audit.kvkk_redaction'a yazılır (kişi değil: "server", zaman, kayıt, satır sayısı).
--- Yalnız sunucuda, postgres olarak (API, crm_rest ve constantine_user çağıramaz):
+-- Yalnız sunucuda, postgres olarak (API, crm_rest ve constantine_user çağıramaz).
+--
+-- SIRA (Sürüm 7, S7-3): ÖNCE canlı kaydı uygulamadan silin ya da kişisel alanlarını boşaltın, SONRA bu komutu çalıştırın.
+--   Ters sırada (önce komut, sonra silme) silme, geçmişe kişisel verinin tamamıyla yeni bir D satırı yazar; o zaman komutu
+--   yeniden çalıştırın. Kök ya da ona ait bağlı kayıt canlıda kişisel veriyle duruyorsa çıktıda "canli_kayit_var"
+--   (tablo → satır sayısı) ve "uyari" görünür, psql ayrıca WARNING basar. Kuru çalıştırmada canli_kayit_var yoksa sıra doğrudur.
+--   Not: e-posta gönderim olayları (email_sent / email_send_failed) lead silinince silinmez; canli_kayit_var'da
+--   activity_events görünürse önce onları silin (postgres: delete from activity_events where metadata->>'lead_id' = '<id>';
+--   silme geçmişe D satırı yazar) ve komutu yeniden çalıştırın.
 --
 --   1) Kuru çalıştırma (varsayılan; hiçbir şey yazmaz, yalnız sayar):
 --      sudo -u postgres psql -d constantine -v ON_ERROR_STOP=1 -v tablo=leads -v id=<kayıt uuid> \
@@ -8,22 +16,28 @@
 --   2) Uygula:
 --      sudo -u postgres psql -d constantine -v ON_ERROR_STOP=1 -v tablo=leads -v id=<kayıt uuid> -v uygula=1 \
 --           [-v arsiv=0] [-v ref=TALEP-2026-001] -f migrations/constantine/ops/kvkk-redact.sql
+--   3) Yeniden kuru çalıştırma: change_values = 0 ve canli_kayit_var yok olmalı.
 --
 -- tablo : leads | bookings | agency_requests | boat_owners
 --         leads    → + fırsatları (deals), yazışmaları (email_threads, email_messages), kampanya hedefleri, olayları
+--                    (hedefi lead ya da fırsatı olan + Sürüm 7: metadata.lead_id'si lead olan e-posta gönderim olayları)
 --         bookings → + ekstraları (booking_extras), dönüştüğü acente talebi (agency_requests), olayları
---         Bağlar geçmişten, silinen kayıt arşivinden ve canlı tablodan bulunur (Sürüm 6, S5-1: 0025'ten önce oluşmuş
---         bağlı kayıtlar ve kökü yerinde boşaltılmış kayıtlar dahil).
--- arsiv : 1 (varsayılan) → silinen kayıt arşivindeki kopya da (deleted_records.row_data; bookings / booking_extras).
---         0 → yalnız geçmiş. Gerekçe: arşiv restore_deleted_record'un kaynağıdır; kayıt "geri yüklenebilir" kalsın
---         isteniyorsa (ör. talep yalnız geçmişi kapsıyorsa) 0 verilir. Arşiv redakte edilmese de sahibin geri alması
---         KVKK ile silinmiş değeri geri yazmaz.
+--         Adaylar geçmişten, silinen kayıt arşivinden ve canlı tablodan bulunur (Sürüm 6, S5-1).
+-- Başkasının verisi silinmez (Sürüm 7, S7-1): bağlı kayıt başka bir köke taşındıysa (ör. fırsat Alice'ten Bob'a) yalnız
+--         hedef köke bağlı olduğu DÖNEMDE yazılmış değerler silinir; Bob'un yazdıkları kalır. Hep aynı köke bağlı kalmış
+--         kaydın tüm değerleri o köke aittir. Dönemi belirlenemeyen değer (ör. 0025 öncesi yazılmış ve kayıt sonra taşınmış)
+--         SİLİNMEZ: çıktıda "belirsiz" sayılır (tablo başına + belirsiz.change_ids). Operatör bu satırlara bakar
+--         (select id, table_name, op, old_values, new_values from audit.change where id in (...)) ve kişiye aitse elle
+--         redakte eder (CANLIYA-ALMA-SAHIP §6).
+-- arsiv : 1 (varsayılan) → silinen kayıt arşivindeki kopya da (deleted_records.row_data; bookings / booking_extras),
+--         yalnız hedef köke ait değerler (aynı silmenin geçmiş satırına göre). 0 → yalnız geçmiş. Gerekçe: arşiv
+--         restore_deleted_record'un kaynağıdır; kayıt "geri yüklenebilir" kalsın isteniyorsa 0 verilir. Arşiv redakte
+--         edilmese de sahibin geri alması KVKK ile silinmiş değeri geri yazmaz.
 -- ref   : talep numarası (isteğe bağlı). Kişisel veri YAZMAYIN: yalnız [A-Za-z0-9._:/-], en çok 64.
 --
--- Canlı tablodaki kaydı silmek bu komutun işi değildir (uygulamadan ya da ayrı bakım komutuyla); bu komut geçmişi temizler.
 -- Kişisel alan listesi: select * from audit.kvkk_pii_cols();   Kayıtlar: select * from audit.kvkk_redaction order by id;
--- Kapsam dışı (Sürüm 6): canlı bağı kopmuş (ör. lead_id'si sonradan NULL yapılmış) ve geçmişinde bağ sütunu hiç
--- yazılmamış bağlı kayıt bulunamaz; kuru çalıştırmadaki tablo başına keys sayısı beklenenle karşılaştırılır.
+-- Kapsam dışı: canlı bağı kopmuş (ör. lead_id'si sonradan NULL yapılmış) ve geçmişinde bağ sütunu hiç yazılmamış bağlı
+-- kayıt bulunamaz; kuru çalıştırmadaki tablo başına keys sayısı beklenenle karşılaştırılır.
 \set ON_ERROR_STOP on
 \if :{?tablo}
 \else

@@ -85,6 +85,8 @@ do $$ begin
     execute 'revoke select (id, booking_id) on public.booking_extras from crm_audit';
     execute 'revoke select (id, converted_booking_id) on public.agency_requests from crm_audit';
     execute 'revoke select (id, target_id) on public.activity_events from crm_audit';
+    -- Sürüm 7 (S7-1); audit._kvkk_live / _kvkk_live_events (constantine_user'a ait) şemayla birlikte düşer.
+    execute 'revoke select (created_at) on public.activity_events from crm_audit';
   end if;
 end $$;
 
