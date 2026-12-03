@@ -699,6 +699,15 @@ begin
                  and fin._kasa_role(a) is not null
                group by 1, 2, 3) t
         left join public.profiles hp on hp.id = t.holder left join public.boats bo on bo.id = t.boat), '[]'::jsonb),
+    -- "Avans ver" hedefleri (inceleme R5): avans verebilenin (yönetici, ortak, kaptan) teknelerindeki aktif kaptan/tayfa atamaları;
+    -- hesabı olmasa da (avans hesabı transferde sunucuda açılır, to_advance_holder_id).
+    'staff', coalesce((
+      select jsonb_agg(jsonb_build_object('holder_id', x.user_id, 'holder_name', x.full_name, 'boat_id', x.boat_id, 'boat_name', x.boat_name)
+                       order by x.boat_name, x.full_name)
+        from (select distinct ba.user_id, pr.full_name, ba.boat_id, bo.name as boat_name
+                from public.boat_assignments ba join public.profiles pr on pr.id = ba.user_id join public.boats bo on bo.id = ba.boat_id
+               where ba.role::text in ('captain','crew') and pr.active is not false and (v_boat is null or ba.boat_id = v_boat)
+                 and coalesce(fin._kasa_boat_role(ba.boat_id) in ('admin','partner','captain'), false)) x), '[]'::jsonb),
     'pending', jsonb_build_object(
       'handover', (select count(*) from fin.handover h where h.status = 'pending' and h.requested_by <> v_uid
                      and (v_boat is null or h.boat_id = v_boat)
