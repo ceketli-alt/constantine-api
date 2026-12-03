@@ -706,7 +706,9 @@ begin
                        order by x.boat_name, x.full_name)
         from (select distinct ba.user_id, pr.full_name, ba.boat_id, bo.name as boat_name
                 from public.boat_assignments ba join public.profiles pr on pr.id = ba.user_id join public.boats bo on bo.id = ba.boat_id
-               where ba.role::text in ('captain','crew') and pr.active is not false and (v_boat is null or ba.boat_id = v_boat)
+               where ba.role::text in ('captain','crew') and (v_boat is null or ba.boat_id = v_boat)
+                 -- oturum açabilen kişi (public.app_role() koşulu: aktif + CRM rolü)
+                 and pr.active is true and pr.role::text in ('super_admin','partner','accountant','captain','crew')
                  and coalesce(fin._kasa_boat_role(ba.boat_id) in ('admin','partner','captain'), false)) x), '[]'::jsonb),
     'pending', jsonb_build_object(
       'handover', (select count(*) from fin.handover h where h.status = 'pending' and h.requested_by <> v_uid
