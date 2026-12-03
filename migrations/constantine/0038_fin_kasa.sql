@@ -1670,6 +1670,25 @@ begin
     'kasa', case when v_before then 'before_milat' when v.id is not null then 'paid' else 'unpaid' end);
 end $$;
 
+-- Merkez dağıtımını giderle tutarlı tutar (inceleme R2): gider tekneye atandıysa, para birimi değiştiyse ya da dağıtım toplamı
+-- yeni tutarı aşıyorsa satırlar silinir (dağıtım yeniden yapılır). Silinen satır sayısını döner. fin.expense_amend ve
+-- 0039 fin.expenses_kasa_sync (geri alma / sistem / REST yolları) çağırır. F4 iptali (status) satırlara dokunmaz ("Geri al" için).
+create or replace function fin._kasa_alloc_prune(p_old_currency text, n public.expenses) returns int
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+declare v_n int := 0; v_prev text;
+begin
+  if not exists (select 1 from fin.merkez_allocation ma where ma.expense_id = n.id) then return 0; end if;
+  if n.boat_id is not null or n.currency is distinct from p_old_currency
+     or (select sum(ma.amount_minor) from fin.merkez_allocation ma where ma.expense_id = n.id)
+        > round(n.amount * power(10::numeric, fin._cur_exp(n.currency)))::bigint then
+    v_prev := fin._kasa_with(true);
+    delete from fin.merkez_allocation ma where ma.expense_id = n.id;
+    get diagnostics v_n = row_count;
+    perform fin._kasa_with(v_prev = '1');
+  end if;
+  return v_n;
+end $$;
+
 -- POST fin/expense/:id/amend {expense_id, amount?, currency?, exchange_rate?, boat_id? | merkez?, account_id?, reason,
 -- allow_negative?, client_key}: yalnız onaylı gider; canlı ödeme ters kaydedilir, yeni tutarla yeniden yazılır (A1).
 create or replace function fin.expense_amend(p jsonb) returns jsonb
@@ -1680,6 +1699,7 @@ declare
   v_allow boolean := coalesce((p ->> 'allow_negative')::boolean, false);
   e public.expenses; n public.expenses; live fin.movement; v fin.movement; a fin.account; o fin.account;
   v_cur text; v_rate numeric; v_amount numeric; v_boat uuid; v_acct uuid; v_err text; v_neg boolean; v_out jsonb := '[]'; v_prev text;
+  v_cleared int;
 begin
   select q.uid, q.is_admin into v_uid, v_admin from fin._actor() q;
   if v_key is null then perform fin._fail('bad_request', '{"field":"client_key"}'); end if;
@@ -1737,6 +1757,7 @@ begin
          boat_id = v_boat
    where x.id = e.id returning * into n;
   perform set_config('cy.fin_expense', coalesce(v_prev, ''), true);
+  v_cleared := fin._kasa_alloc_prune(e.currency, n);
   if live.id is not null then
     v := fin._kasa_insert(fin._kasa_rev_row(live, v_uid, public.uuid_generate_v5(fin._ns(), 'exp-amend-rev:' || v_key::text),
                           'Gider düzeltildi: ' || v_reason));
@@ -1747,7 +1768,7 @@ begin
     v := fin._expense_pay(n, v_acct, v_uid, v_key, v_neg);
     if v.id is not null then v_out := v_out || jsonb_build_array(fin._kasa_row_json(v)); end if;
   end if;
-  return jsonb_build_object('ok', true, 'expense', to_jsonb(n), 'movements', v_out);
+  return jsonb_build_object('ok', true, 'expense', to_jsonb(n), 'movements', v_out, 'allocations_cleared', v_cleared);
 end $$;
 
 -- Kur dizesi (en çok 6 ondalık, > 0).
@@ -1778,7 +1799,8 @@ begin
                                         'account_label', (select fin._kasa_label(a) from fin.account a where a.id = lv.account_id),
                                         'live_movement_id', lv.id, 'planned_account_id', s.account_id,
                                         'planned_label', (select fin._kasa_label(a) from fin.account a where a.id = s.account_id),
-                                        'allocated_minor', (select sum(ma.amount_minor) from fin.merkez_allocation ma where ma.expense_id = e.id)))
+                                        'allocated_minor', (select sum(ma.amount_minor) from fin.merkez_allocation ma
+                                                             where ma.expense_id = e.id and e.status::text = 'approved' and e.boat_id is null)))
       from public.expenses e
       left join lateral (select m.id, m.account_id from fin.movement m
                           where m.expense_id = e.id and m.kind = 'expense_payment'
@@ -1869,7 +1891,7 @@ begin
                                         'amount_minor', a.amount_minor, 'currency', e.currency, 'date', e.date)
                      order by e.date, a.expense_id, b.name)
       from fin.merkez_allocation a join public.expenses e on e.id = a.expense_id join public.boats b on b.id = a.boat_id
-     where e.date between v_from and v_to), '[]'::jsonb));
+     where e.date between v_from and v_to and e.status::text = 'approved' and e.boat_id is null), '[]'::jsonb));
 end $$;
 
 -- ─────────────────────────────────────────────────────────────────────────────

@@ -12,7 +12,8 @@
 --      - INSERT status='approved' → crm_guard_fin_expense (S-10; istisna S-24: otomatik onaylı tekrarlayan gider şablonu)
 --      - UPDATE pending/rejected → approved, ya da onaylı giderde tutar / para birimi / tekne değişikliği → crm_guard_fin_expense
 --      - teknesiz (Merkez) gider yalnız yönetici → crm_guard_fin_merkez
---   3  fin_expenses_kasa_sync (public.expenses, AFTER UPDATE) → fin.expenses_kasa_sync(): onay kalkarsa (F4 iptali, sahip
+--   3  fin_expenses_kasa_sync (public.expenses, AFTER UPDATE) → fin.expenses_kasa_sync(): Merkez dağıtımı geçersizleşirse
+--      (tekneye atama, para birimi, Σ > tutar) silinir (fin._kasa_alloc_prune, inceleme R2); onay kalkarsa (F4 iptali, sahip
 --      geri alması, 0035'siz REST reddi) canlı ödeme ters kaydedilir; yeniden onaylanırsa (F4 "Geri al") son ödemenin hesabından
 --      yeniden yazılır; onaylıyken tutar/para birimi değişirse (yalnız geri alma / sistem) ters + yeniden yazım.
 --   4  fin_movement_kasa_stamp (fin.movement, BEFORE INSERT; ad sırası bütün bekçilerden SONRA) → fin.movement_kasa_stamp():
@@ -27,7 +28,8 @@ set local lock_timeout = '3s';
 set local statement_timeout = '60s';
 do $$ begin
   if to_regclass('fin.account') is null or to_regprocedure('fin._kasa_pocket(fin.movement)') is null
-     or to_regprocedure('fin._expense_unpay(public.expenses,uuid,text,text)') is null then
+     or to_regprocedure('fin._expense_unpay(public.expenses,uuid,text,text)') is null
+     or to_regprocedure('fin._kasa_alloc_prune(text,public.expenses)') is null then
     raise exception '0039: önce 0038';
   end if;
   if to_regclass('fin.movement') is null then raise exception '0039: önce 0029'; end if;
@@ -88,7 +90,8 @@ declare
   v_uid uuid := public.app_active_uid(); v_pg boolean := session_user = 'postgres';
   live fin.movement; prev fin.movement; o fin.account; v_acct uuid;
 begin
-  if coalesce(current_setting('cy.fin_expense', true), '') = '1' then return null; end if;
+  if coalesce(current_setting('cy.fin_expense', true), '') = '1' then return null; end if;   -- fin uçları kendi eşitler
+  perform fin._kasa_alloc_prune(old.currency, new);   -- Merkez dağıtımı giderle tutarlı (inceleme R2)
   live := fin._expense_live(new.id);
   if old.status::text = 'approved' and new.status::text <> 'approved' then
     if live.id is null then return null; end if;
