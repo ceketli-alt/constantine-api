@@ -28,6 +28,11 @@ export function createFinServerMock() {
     fxInstalled: true,
     /** F5: fin/fx/refresh ön kontrolü (yönetici mi, son deneme < 2 dk mı) */
     fxRefresh: { admin: true, recent: false } as { admin: boolean; recent: boolean },
+    /** F7: 0038 kurulu mu / 0039 (damga tetikleyicisi) var mı (fin/status ek sorgusu ve açılış kontrolü, FIN_KASA açıkken) */
+    kasaInstalled: true,
+    kasaOn: true,
+    /** F7: açılıştaki fin.kasa_drift() sonucu */
+    kasaDrift: 0,
   };
   function fakeTx(ctx: any, trace: Rec[]) {
     const tag: any = (strings: TemplateStringsArray, ...values: unknown[]) => {
@@ -39,6 +44,11 @@ export function createFinServerMock() {
       }
       if (/app_is_owner\(\) AS is_owner/.test(text)) return Promise.resolve([{ ...state.owner }]);
       if (/AS fx_installed/.test(text)) return Promise.resolve([{ fx_installed: state.fxInstalled }]);
+      if (/AS kasa_installed/.test(text)) return Promise.resolve([{ kasa_installed: state.kasaInstalled, kasa_on: state.kasaOn }]);
+      if (/fin\.kasa_reconcile/.test(text)) {
+        if (state.finThrow) return Promise.reject(state.finThrow);
+        return Promise.resolve([{ r: state.finResult }]);
+      }
       if (/app_is_admin\(\) AS admin/.test(text)) return Promise.resolve([{ ...state.fxRefresh }]);
       if (/fin\.partnership_list/.test(text)) {
         if (state.finThrow) return Promise.reject(state.finThrow);
@@ -81,6 +91,8 @@ export function createFinServerMock() {
     if (/to_regclass\('fin\.partnership'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.pinstalled }]);
     if (/to_regclass\('fin\.cancel_request'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.cinstalled }]);
     if (/to_regclass\('fin\.currency'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.fxInstalled }]);
+    if (/to_regclass\('fin\.account'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.kasaInstalled }]);
+    if (/fin\.kasa_drift\(\)/.test(text)) return Promise.resolve([{ n: state.kasaDrift }]);
     if (/boat_assignments/.test(text)) return Promise.resolve(u ? [{ role: u.role, active: u.active, sva: false, asg: [] }] : []);
     if (/FROM profiles/.test(text)) return Promise.resolve(u ? [{ role: u.role }] : []);
     return Promise.resolve([]);
