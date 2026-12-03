@@ -28,6 +28,8 @@
  */
 import type { Context, MiddlewareHandler, Next } from 'hono';
 import { sql } from './db.js';
+import { ownerFlagOn, UUID_RE } from './owner/flag.js';
+import { finAny, finPartnership } from './fin/flags.js';
 import { getRlsConfig, isEnforcedTable, reportGate, resetGateState } from './rls.js';
 import {
   getIdentity, identityErrorOutcome, reportIdentityError, ROLE_UNAVAILABLE_BODY, type Identity,
@@ -79,7 +81,7 @@ export type FnRule =
   | 'open' | 'sales' | 'admin' | 'activeKnown' | 'push' | 'import' | 'settlement' | 'settlementDel';
 
 /** Tablodaki ham kural: 'oauth' istek başına activeKnown/open'a, settlement-transfer DELETE settlementDel'e çözülür. */
-type RawRule = FnRule | 'oauth';
+export type RawRule = FnRule | 'oauth';
 
 const FN_PREFIX = '/functions/v1/';
 
@@ -100,10 +102,22 @@ const RULE_GROUPS: Array<[RawRule, string[]]> = [
   ['settlement', ['settlement-snapshot', 'settlement-transfer']],
 ];
 
+/**
+ * SPEC-OWNER §4.4 (R10): `owner` anahtarı YALNIZ OWNER_LAYER=on iken `admin` kuralıyla eklenir (kapı SA'yı geçirir,
+ * sahip kontrolü işleyicide). Kapalıyken tabloda yok: resolveFnRule `open` döner, kimlik sorgusu / [rls-shadow] satırı
+ * yok; enforce'ta da yakalayıcının 404 function_not_found'u (403 forbidden_fn değil). Modül yüklenirken bir kez kurulur.
+ */
+export function buildFnRules(env: Record<string, string | undefined> = process.env): ReadonlyMap<string, RawRule> {
+  const groups: Array<[RawRule, string[]]> = ownerFlagOn(env) ? [...RULE_GROUPS, ['admin', ['owner']]] : [...RULE_GROUPS];
+  // SPEC-FIN §2.3: `fin` anahtarı YALNIZ en az bir FIN_* dilimi açıkken (owner deseni); alt rotanın rol kuralı işleyicide/DB'de.
+  if (finAny(env)) groups.push(['activeKnown', ['fin']]);
+  return new Map(groups.flatMap(([rule, names]) => names.map((n) => [n, rule] as [string, RawRule])));
+}
+
 /** Map: `__proto__` / `constructor` gibi adlar prototipe düşmez. Tabloda olmayan ad = open (işleyici 404). */
-export const FN_RULES: ReadonlyMap<string, RawRule> = new Map(
-  RULE_GROUPS.flatMap(([rule, names]) => names.map((n) => [n, rule] as [string, RawRule])),
-);
+export const FN_RULES: ReadonlyMap<string, RawRule> = buildFnRules();
+/** F6 (PARCA-F6 §4.7): FIN_PARTNERSHIP açıkken hesaplaşma kapısı ?boat= ile istenen tekneye bakar. Modül yüklenirken bir kez. */
+const PARTNERSHIP = finPartnership();
 
 /** `c.req.path` → kural anahtarı (/functions/v1/ sonrası ilk parça). Önek yoksa null. */
 export function fnKeyFromPath(path: string): string | null {
@@ -162,6 +176,8 @@ export interface FnInput {
   agencyVerified?: boolean;
   /** push: booking_id dize değil (dizi/sayı/nesne) → satır okunmaz, red. */
   badBookingId?: boolean;
+  /** settlement, FIN_PARTNERSHIP=on: ?boat= (küçük harf uuid; yoksa CONSTANTINE). */
+  settlementBoat?: string;
 }
 
 export interface FnDecision {
@@ -189,6 +205,16 @@ export function normalizeUuid(v: unknown): string | null {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
+/**
+ * F6 (FIN_PARTNERSHIP=on) hesaplaşma kapısının girdisi, saf: gövde okunmaz; ?boat= yoksa {} (bugünkü karar = CONSTANTINE),
+ * uuid değilse 'skip' (kapı karar vermez, işleyici 400 verir), uuid ise küçük harfli tekne.
+ */
+export function settlementGateInput(raw: string | null): FnInput | 'skip' {
+  if (raw === null) return {};
+  if (!UUID_RE.test(raw)) return 'skip';
+  return { settlementBoat: raw.toLowerCase() };
+}
+
 /** Kural × kimlik (× push satırı / import tekneleri) → karar. DB'ye ve isteğe dokunmaz. */
 export function decideFn(rule: FnRule, identity: Identity, input: FnInput = {}): FnDecision {
   if (identity.isSA || rule === 'open') return { allow: true };
@@ -201,10 +227,13 @@ export function decideFn(rule: FnRule, identity: Identity, input: FnInput = {}):
       return { allow: false, constraint: 'crm_gate_fn_role' };
     case 'activeKnown':
       return { allow: true };
-    case 'settlement':
+    case 'settlement': {
       if (identity.sva !== true) return { allow: false, constraint: 'crm_gate_fn_settlement_flag' };
-      if (!asg.some((a) => lc(a.boat_id) === CONSTANTINE_BOAT_ID)) return { allow: false, constraint: 'crm_gate_fn_settlement_boat' };
+      // F6 (PARCA-F6 §4.7): istenen tekne (girdi yoksa CONSTANTINE = bugünkü karar).
+      const boat = input.settlementBoat ?? CONSTANTINE_BOAT_ID;
+      if (!asg.some((a) => lc(a.boat_id) === boat)) return { allow: false, constraint: 'crm_gate_fn_settlement_boat' };
       return { allow: true };
+    }
     case 'settlementDel':
       return { allow: false, constraint: 'crm_gate_fn_settlement_delete' };
     case 'import': {
@@ -380,6 +409,11 @@ export const fnAuthz: MiddlewareHandler = async (c: Context, next: Next) => {
   // push/import girdisi tek kez hazırlanır (taze okumada yeniden kullanılır).
   let prep: Prep | null = null;
   const evaluate = async (id: Identity): Promise<Outcome> => {
+    if (rule === 'settlement' && PARTNERSHIP && !id.isSA && id.known) {
+      const i = settlementGateInput(new URL(c.req.url).searchParams.get('boat'));
+      if (i === 'skip') return { kind: 'skip' };
+      return { kind: 'decision', d: decideFn(rule, id, i) };
+    }
     if (id.isSA || !id.known || (rule !== 'push' && rule !== 'import')) return { kind: 'decision', d: decideFn(rule, id) };
     if (!prep) prep = await buildInput(c, rule, auth.userId);
     if (prep.kind !== 'input') return prep;

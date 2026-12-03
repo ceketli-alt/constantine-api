@@ -13,6 +13,24 @@
  * sikayet VE oran > %0,3 (Google'in toplu gonderici sert siniri). Gunde 100'de 2 sikayet = %2 →
  * durur; gunde 1.000'de 2 sikayet = %0,2 → durmaz, 4 gerekir. Durdurma suresi 24 saat (Mert 21 Eki: 3 gun degil 1 gun).
  */
+/**
+ * Freni hangi bounce'lar tetikler — Mert karari 2 Ara 2026: yalniz KALICI bounce sayilir.
+ * 1 Ara'da yilbasi kampanyasi 88 gonderimde 6 bounce ile (%6,8) durdu; 6'nin 5'i Resend
+ * 'Transient' idi (kutu dolu, icerik reddi, gecici hata). Gecici bounce adresin olu oldugunu
+ * gostermez, freni tetiklemez. 'Permanent' ve 'Undetermined' (turu belirsiz) sayilir; tur
+ * bilgisi hic yoksa (eski/baska kaynakli kayit) temkinli davranilir ve SAYILIR.
+ * Girdi: email_events.raw_payload (Resend webhook govdesi: data.bounce.type).
+ */
+export function frenBounceSayilirMi(rawPayload: unknown): boolean {
+  let govde = rawPayload;
+  if (typeof govde === 'string') {
+    try { govde = JSON.parse(govde); } catch { return true; } // okunamayan kayit: temkinli, say
+  }
+  const tip = (govde as { data?: { bounce?: { type?: unknown } } } | null | undefined)
+    ?.data?.bounce?.type;
+  return !(typeof tip === 'string' && tip.trim().toLowerCase() === 'transient');
+}
+
 export const BOUNCE_RATE_THRESHOLD = 0.05;
 export const COMPLAINT_RATE_THRESHOLD = 0.003;
 /** Durdurma icin gereken asgari sikayet sayisi — tek sikayet gurultu sayilir. */

@@ -1,0 +1,731 @@
+-- 0025 — Değişiklik geçmişi çekirdeği (2 Ara 2026)
+-- Dayanak: /root/crystall-erp-uyarlama/sahip/SPEC-OWNER.md Sürüm 2 §5.1–§5.6, §11 (K4, K2a istisnaları).
+-- Önkoşul: 0024 (crm_audit, app_claim_state).
+--
+-- NE YAPAR
+--   1  audit şeması (sahibi crm_audit; public'e hiçbir yetki yok; constantine_user'a yalnız USAGE =
+--      fonksiyon çağrısı). Tablolar: tracked_table, guarded_object, change, undo_batch, undo_calendar,
+--      denied_attempt, alert. Hiçbirine tablo grant'i yok; okuma/yazma yalnız SECURITY DEFINER fonksiyonlarla.
+--   2  audit.log_change(): izlenen her tabloda AFTER satır tetikleyicisi (zz_audit_change). Aktör (claim sub /
+--      rol / sistem / dış köken), txid, değişen sütunlar (UPDATE), tüm satır (INSERT/DELETE). Sırlar DEĞERSİZ
+--      (redacted_cols). Değer boyu sınırı (8 KB, satır 64 KB; truncated_cols + sha256). Sistem yazmasında
+--      gürültü süzgeci (system_noise_cols / system_noise_key_regex / system_noise_row); kullanıcı yazmasında
+--      süzgeç YOK. app_config.value varsayılan gizli (izin listesi config_value_allow_regex). İşlem başına
+--      2 000 satır / 20 MB aşılınca bir audit.alert (audit_burst). Gövdede EXCEPTION bloğu yok (§5.2 hata tasarımı).
+--   3  Değişmezlik (K2a istisnası): audit tablolarında UPDATE/DELETE/TRUNCATE herkese kapalı (tracked_table ve
+--      guarded_object yazması yalnız session_user = postgres). İzlenen tablolarda TRUNCATE yalnız postgres.
+--   4  DDL bekçisi (audit_ddl_guard, ddl_command_end + sql_drop): guarded_object'teki tetikleyici kapatılır /
+--      silinir, fonksiyon gövdesi değişir ya da tablo düşerse ve session_user postgres değilse DDL geri alınır.
+--      Sürüm 4 (OWN-P2): yalnız DDL'in DOKUNDUĞU korunan nesnelere bakar; ilgisiz DDL (CREATE TEMP TABLE …) geçer.
+--   5  audit.log_denied(): reddedilen sahip işlemleri (API, OWNER_LAYER=on) yalnız ekleme.
+--   6  (Sürüm 10) KVKK bakım komutu bu dosyada DEĞİL: 0028_kvkk.sql (açılışa dahil değil; ilk KVKK talebinde ayrı
+--      inceleme ve onayla uygulanır). Burada yalnız audit.change.pii_redacted_cols sütunu var (0028 yokken hep '{}'):
+--      0028 bir değeri "[silindi]" yaparsa işaretler; 0027 geri alması bu sütuna bakar. Sütun 0028 down'da kalır, böylece
+--      0028 geri alınsa da daha önce silinmiş değerler geri yazılmaz. trg_deleted_records_guard 0016'daki gibi kalır.
+--      0028 kuruluyken yeniden çalıştırılırsa forbid_mutation'ın KVKK gövdesine ve korunan nesne satırına dokunmaz.
+--
+-- NE ZAMAN DEVREYE GİRER: uygulandığı anda kayıt başlar (sahip satırından bağımsız, K4). Hiçbir kullanıcının
+-- yetkisi değişmez. Veri değişmez.
+--
+-- UYGULAMA (postgres olarak, set role YOK: şema sahipliği ve olay tetikleyicisi süper kullanıcı ister):
+--   sudo -u postgres psql -d constantine -v ON_ERROR_STOP=1 -f /var/www/api/migrations/constantine/0025_audit_core.sql
+-- Geri alma: 0025_audit_core.down.sql (audit.change doluysa -v audit_drop_ok=1 ve önce dışa aktarma).
+begin;
+set local lock_timeout = '3s';
+set local statement_timeout = '120s';
+
+do $$ begin
+  if to_regprocedure('public.app_claim_state()') is null or to_regclass('public.crm_owner') is null then
+    raise exception '0025: önkoşul yok (0024)';
+  end if;
+end $$;
+
+-- Sürüm 10 düzeltmesi: 0028 (KVKK) kuruluyken 0025 yeniden çalışırsa audit.forbid_mutation'ın KVKK gövdesine ve
+-- korunan nesne satırına ('0028') dokunmaz (eskiden deliksiz gövde yazılıp satır '0025' oluyordu; _guard_broken
+-- bunu görmüyordu, KVKK silmesi de düşüyordu). Ölçüt 0025 down'daki ile aynı.
+do $$ begin
+  perform set_config('cy.kvkk_kurulu',
+    case when to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') is not null
+           or to_regclass('audit.kvkk_redaction') is not null
+           or to_regprocedure('audit._only_redacted(jsonb,jsonb)') is not null
+           or exists (select 1 from pg_proc p where p.oid = to_regprocedure('audit.forbid_mutation()') and p.prosrc ~ 'kvkk_redacting')
+         then '1' else '0' end, true);
+end $$;
+
+create schema if not exists audit authorization crm_audit;
+alter schema audit owner to crm_audit;
+revoke all on schema audit from public;
+grant usage on schema audit to constantine_user;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Tablolar
+-- ─────────────────────────────────────────────────────────────────────────────
+create table if not exists audit.tracked_table (
+  table_schema text not null,
+  table_name   text not null,
+  pk_cols      text[] not null,
+  ops          text not null check (ops ~ '^(I?U?D?)$' and ops <> ''),
+  system_noise_cols text[] not null default '{}',
+  ignore_cols  text[] not null default '{}',
+  secret_cols  text[] not null default '{}',
+  not_secret_cols text[] not null default '{}',
+  delta_cols   text[] not null default '{}',
+  config_value_allow_regex text,
+  system_noise_key_regex text,
+  system_noise_row jsonb,
+  value_cap_bytes int not null default 8192,
+  archive_table boolean not null default false,
+  undoable     boolean not null default true,
+  enabled      boolean not null default true,
+  primary key (table_schema, table_name)
+);
+
+create table if not exists audit.guarded_object (
+  kind        text not null check (kind in ('trigger','function','table')),
+  schema_name text not null,
+  name        text not null,
+  fingerprint text,
+  added_by    text not null,
+  -- Sürüm 4 (OWN-P2): DDL bekçisinin "bu DDL korunan nesneye dokundu mu" eşlemesi için kayıt anındaki oid'ler
+  -- (function/trigger: nesnenin kendisi; trigger/table: tablo). Ad değişse ya da nesne düşse de eşleşir.
+  obj_oid     oid,
+  rel_oid     oid,
+  primary key (kind, schema_name, name)
+);
+alter table audit.guarded_object add column if not exists obj_oid oid, add column if not exists rel_oid oid;
+
+create table if not exists audit.undo_batch (
+  id          bigint generated always as identity primary key,
+  txid        bigint not null,
+  created_at  timestamptz not null default now(),
+  actor_id    uuid not null,
+  kind        text not null check (kind in ('change','tx','txs','client_batch')),
+  target_ids  bigint[] not null,
+  forced      boolean not null,
+  accept_loss boolean not null default false,
+  reason      text,
+  preview_token text not null,
+  side_effects jsonb not null default '{}'
+);
+
+create table if not exists audit.undo_calendar (
+  id bigint generated always as identity primary key,
+  batch_id bigint not null,
+  at timestamptz not null default now(),
+  results jsonb not null
+);
+
+create table if not exists audit.change (
+  id            bigint generated always as identity primary key,
+  txid          bigint not null,
+  tx_time       timestamptz not null,
+  stmt_time     timestamptz not null,
+  table_schema  text not null,
+  table_name    text not null,
+  op            char(1) not null,
+  row_key       text not null,
+  pk            jsonb not null,
+  old_values    jsonb,
+  new_values    jsonb,
+  changed_cols  text[] not null default '{}',
+  redacted_cols text[] not null default '{}',
+  truncated_cols text[] not null default '{}',
+  actor_id      uuid,
+  actor_claim   text,
+  actor_role    text,
+  actor_kind    text not null,
+  db_user       text not null,
+  origin        text,
+  origin_actor  uuid,
+  client_batch  uuid,
+  undo_batch_id bigint,
+  undo_of       bigint,
+  config_missing boolean not null default false,
+  -- Sürüm 5 (S5): KVKK redaksiyonuyla değeri "[silindi]" yapılan kişisel sütunlar (audit.kvkk_redact, Sürüm 10'dan beri
+  -- 0028'de). Geri alma bu sütunların "[silindi]" tarafını geri yazmaz (0027: redacted_values + accept_loss). 0028 yokken '{}'.
+  pii_redacted_cols text[] not null default '{}'
+);
+alter table audit.change add column if not exists pii_redacted_cols text[] not null default '{}';
+create index if not exists change_row   on audit.change (table_name, row_key, id desc);
+create index if not exists change_tx    on audit.change (txid);
+create index if not exists change_actor on audit.change (actor_id, id desc) where actor_id is not null;
+create index if not exists change_undo  on audit.change (undo_of) where undo_of is not null;
+create index if not exists change_cb    on audit.change (client_batch) where client_batch is not null;
+create index if not exists change_origin_actor on audit.change (origin_actor, id desc) where origin_actor is not null;  -- F13
+create index if not exists change_time  on audit.change using brin (tx_time);
+
+create table if not exists audit.denied_attempt (
+  id bigint generated always as identity primary key,
+  at timestamptz not null default now(),
+  actor_id uuid, actor_role text,
+  kind text not null,
+  target text not null,
+  constraint_name text not null,
+  repeat int not null default 1
+);
+
+create table if not exists audit.alert (
+  id bigint generated always as identity primary key,
+  at timestamptz not null default now(),
+  kind text not null,
+  txid bigint,
+  actor_id uuid,
+  detail jsonb not null
+);
+
+do $$
+declare t text;
+begin
+  foreach t in array array['tracked_table','guarded_object','undo_batch','undo_calendar','change','denied_attempt','alert'] loop
+    execute format('alter table audit.%I owner to crm_audit', t);
+    execute format('revoke all on audit.%I from public, constantine_user, crm_rest', t);
+  end loop;
+end $$;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- İç yardımcılar (hepsi crm_audit'e ait; search_path = pg_catalog, pg_temp; adlar şemalı)
+-- ─────────────────────────────────────────────────────────────────────────────
+
+-- GUC okuma kalıbı (R2): özel GUC transaction sonunda NULL'a değil ''ye döner; hiçbir GUC doğrudan cast edilmez.
+create or replace function audit._guc_bigint(p_name text) returns bigint
+language sql stable set search_path = pg_catalog, pg_temp as $$
+  select case when v ~ '^[0-9]{1,18}$' then v::bigint end
+    from (select nullif(current_setting(p_name, true), '') as v) s
+$$;
+
+create or replace function audit._guc_uuid(p_name text) returns uuid
+language sql stable set search_path = pg_catalog, pg_temp as $$
+  select case when v ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then v::uuid end
+    from (select nullif(current_setting(p_name, true), '') as v) s
+$$;
+
+create or replace function audit._guc_label(p_name text) returns text
+language sql stable set search_path = pg_catalog, pg_temp as $$
+  select case when v is null then null when v ~ '^[a-z0-9:_.-]{1,200}$' then v else 'invalid' end
+    from (select nullif(current_setting(p_name, true), '') as v) s
+$$;
+
+-- p_new'deki anahtarlardan değeri p_old'dakinden farklı olanlar, p_allowed dışındakiler.
+create or replace function audit._changed_cols(p_old jsonb, p_new jsonb, p_allowed text[]) returns text[]
+language sql immutable set search_path = pg_catalog, pg_temp as $$
+  select coalesce(array_agg(n.key order by n.key), '{}'::text[])
+    from jsonb_each(p_new) n
+   where n.value is distinct from (p_old -> n.key)
+     and not (n.key = any(coalesce(p_allowed, '{}'::text[])))
+$$;
+
+create or replace function audit._trunc_marker(p_v jsonb) returns jsonb
+language sql immutable set search_path = pg_catalog, pg_temp as $$
+  select jsonb_build_object('_truncated', true, 'len', octet_length(p_v::text),
+                            'sha256', encode(sha256(convert_to(p_v::text, 'UTF8')), 'hex'))
+$$;
+
+-- Fonksiyon parmak izi (§5.6).
+create or replace function audit._fp(p_oid oid) returns text
+language sql stable set search_path = pg_catalog, pg_temp as $$
+  select md5(p.prosrc || coalesce(p.proconfig::text, '') || p.prosecdef::text || p.proowner::regrole::text)
+    from pg_proc p where p.oid = p_oid
+$$;
+
+-- Tetikleyici parmak izi (Sürüm 3, F10/B-1): tanımın tamamı (olaylar, zamanlama, WHEN, sütunlar) + çağrılan
+-- fonksiyon + tgtype. `CREATE OR REPLACE TRIGGER` aynı adla başka fonksiyona bağlarsa iz değişir.
+-- search_path = pg_catalog → pg_get_triggerdef adları hep şemalı üretir (_guard_put ve _guard_broken aynı biçim).
+create or replace function audit._tfp(p_tg oid) returns text
+language sql stable set search_path = pg_catalog, pg_temp as $$
+  select md5(pg_get_triggerdef(t.oid) || '|' || t.tgfoid::regprocedure::text || '|' || t.tgtype::text)
+    from pg_trigger t where t.oid = p_tg
+$$;
+
+-- guarded_object'e ekle / parmak izini güncelle (yalnız migration'lar; postgres oturumu).
+create or replace function audit._guard_put(p_kind text, p_schema text, p_name text, p_added_by text) returns void
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+declare v_name text := p_name; v_fp text; v_obj oid; v_rel oid;
+begin
+  if p_kind = 'function' then
+    v_name := to_regprocedure(p_name)::text;
+    if v_name is null then raise exception 'guard_put: fonksiyon yok: %', p_name; end if;
+    v_fp := audit._fp(to_regprocedure(p_name));
+    v_obj := to_regprocedure(p_name)::oid;
+  elsif p_kind = 'trigger' then
+    select audit._tfp(t.oid), t.oid, t.tgrelid into v_fp, v_obj, v_rel
+      from pg_trigger t
+      join pg_class c on c.oid = t.tgrelid
+      join pg_namespace s on s.oid = c.relnamespace
+     where s.nspname = p_schema and c.relname = split_part(p_name, '.', 1) and t.tgname = split_part(p_name, '.', 2);
+    if v_fp is null then raise exception 'guard_put: tetikleyici yok: %.%', p_schema, p_name; end if;
+  else
+    v_rel := to_regclass(quote_ident(p_schema) || '.' || quote_ident(p_name))::oid;
+    v_obj := v_rel;
+  end if;
+  insert into audit.guarded_object(kind, schema_name, name, fingerprint, added_by, obj_oid, rel_oid)
+  values (p_kind, p_schema, v_name, v_fp, p_added_by, v_obj, v_rel)
+  on conflict (kind, schema_name, name) do update
+    set fingerprint = excluded.fingerprint, added_by = excluded.added_by, obj_oid = excluded.obj_oid, rel_oid = excluded.rel_oid
+    where audit.guarded_object.fingerprint is distinct from excluded.fingerprint
+       or audit.guarded_object.added_by is distinct from excluded.added_by
+       or audit.guarded_object.obj_oid is distinct from excluded.obj_oid
+       or audit.guarded_object.rel_oid is distinct from excluded.rel_oid;
+end $$;
+
+-- Tek korunan nesne bozuk mu (yok / kapalı / parmak izi farklı).
+create or replace function audit._guard_is_broken(g audit.guarded_object) returns boolean
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select case g.kind
+     when 'table' then to_regclass(quote_ident(g.schema_name) || '.' || quote_ident(g.name)) is null
+     when 'function' then coalesce(audit._fp(to_regprocedure(g.name)) is distinct from g.fingerprint, true)
+     else not exists (
+       select 1 from pg_trigger t
+         join pg_class c on c.oid = t.tgrelid
+         join pg_namespace s on s.oid = c.relnamespace
+        where s.nspname = g.schema_name and c.relname = split_part(g.name, '.', 1)
+          and t.tgname = split_part(g.name, '.', 2) and t.tgenabled in ('O', 'A')
+          and audit._tfp(t.oid) = g.fingerprint)
+   end
+$$;
+
+-- Bozuk korunan nesne (ilk) ya da NULL. İzleme sorgusu: select audit._guard_broken();
+create or replace function audit._guard_broken() returns text
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select g.kind || ':' || g.schema_name || '.' || g.name
+    from audit.guarded_object g
+   where audit._guard_is_broken(g)
+   order by 1 limit 1
+$$;
+
+-- Sürüm 4 (OWN-P2): yalnız bu DDL'in dokunduğu korunan nesnelerden bozuk olan (ilk) ya da NULL.
+-- p_all = true → tümü (şema düzeyi DDL). Eşleme: kayıttaki oid'ler (ad değişse / nesne düşse de) + şimdiki addan çözülen oid.
+create or replace function audit._guard_broken_touching(p_all boolean, p_rel oid[], p_proc oid[], p_trg oid[]) returns text
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select g.kind || ':' || g.schema_name || '.' || g.name
+    from audit.guarded_object g
+   where (p_all or case g.kind
+            when 'table' then g.rel_oid = any(p_rel)
+                           or to_regclass(quote_ident(g.schema_name) || '.' || quote_ident(g.name))::oid = any(p_rel)
+            when 'function' then g.obj_oid = any(p_proc) or to_regprocedure(g.name)::oid = any(p_proc)
+            else g.obj_oid = any(p_trg) or g.rel_oid = any(p_rel)
+                 or exists (select 1 from pg_class c join pg_namespace s on s.oid = c.relnamespace
+                             where s.nspname = g.schema_name and c.relname = split_part(g.name, '.', 1) and c.oid = any(p_rel))
+          end)
+     and audit._guard_is_broken(g)
+   order by 1 limit 1
+$$;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Değişmezlik
+-- ─────────────────────────────────────────────────────────────────────────────
+-- 0028 kuruluysa atlanır (gövde 0028'in; 0028 down bu gövdeyi aynen geri yazar).
+do $do$ begin
+  if current_setting('cy.kvkk_kurulu') = '1' then
+    raise notice '0025: 0028 (KVKK) kurulu; audit.forbid_mutation KVKK gövdesiyle bırakıldı';
+    return;
+  end if;
+  execute $f$
+create or replace function audit.forbid_mutation() returns trigger
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+begin
+  if tg_table_name in ('tracked_table', 'guarded_object') and session_user = 'postgres' then
+    if tg_level = 'ROW' then return coalesce(new, old); end if;
+    return null;
+  end if;
+  raise exception 'Değişiklik geçmişi değiştirilemez (%).', tg_table_name
+    using errcode = '42501', constraint = 'crm_guard_owner_audit';
+end $$
+$f$;
+end $do$;
+
+create or replace function audit.forbid_truncate() returns trigger
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+begin
+  if session_user <> 'postgres' then
+    raise exception 'İzlenen tabloda TRUNCATE yapılamaz (%).', tg_table_name
+      using errcode = '42501', constraint = 'crm_guard_owner_truncate';
+  end if;
+  return null;
+end $$;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Kayıt tetikleyicisi (§5.2)
+-- ─────────────────────────────────────────────────────────────────────────────
+create or replace function audit.log_change() returns trigger
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+declare
+  cfg          audit.tracked_table%rowtype;
+  v_missing    boolean := false;
+  v_op         text := left(tg_op, 1);
+  o            jsonb;
+  n            jsonb;
+  v_claim      text := public.app_claim_state();
+  v_role       text := left(nullif(current_setting('request.jwt.claim.role', true), ''), 64);
+  v_origin     text := audit._guc_label('audit.origin');
+  v_origin_act uuid := audit._guc_uuid('audit.origin_actor');
+  v_cb         uuid := audit._guc_uuid('audit.client_batch');
+  v_txid       bigint := pg_current_xact_id()::text::bigint;
+  v_actor      uuid;
+  v_actor_cl   text;
+  v_kind       text;
+  v_is_system  boolean;
+  v_secret     text[];
+  v_key        text;
+  v_old        jsonb;
+  v_new        jsonb;
+  v_changed    text[] := '{}';
+  v_redacted   text[] := '{}';
+  v_trunc      text[] := '{}';
+  v_cap        int;
+  v_pkj        jsonb := '{}';
+  v_row_key    text := '';
+  v_src        jsonb;
+  v_batch      bigint;
+  v_undo_of    bigint;
+  v_rows       bigint;
+  v_bytes      bigint;
+  v_side       text;
+begin
+  select * into cfg from audit.tracked_table t
+   where t.table_schema = tg_table_schema and t.table_name = tg_table_name;
+  if not found then
+    -- Yapılandırma yok: kayıt ATLANMAZ; tüm satır, config_missing = true.
+    v_missing := true;
+    cfg.ops := 'IUD'; cfg.system_noise_cols := '{}'; cfg.ignore_cols := '{}'; cfg.secret_cols := '{}';
+    cfg.not_secret_cols := '{}'; cfg.value_cap_bytes := 8192; cfg.enabled := true;
+    select array_agg(a.attname::text order by k.ord) into cfg.pk_cols
+      from pg_index i
+      cross join unnest(i.indkey) with ordinality k(attnum, ord)
+      join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum
+     where i.indrelid = tg_relid and i.indisprimary;
+  elsif not cfg.enabled or strpos(cfg.ops, v_op) = 0 then
+    return null;
+  end if;
+
+  if tg_op <> 'INSERT' then o := to_jsonb(old); end if;
+  if tg_op <> 'DELETE' then n := to_jsonb(new); end if;
+
+  -- Aktör (adım 7)
+  if v_claim = 'uuid' then
+    v_actor := current_setting('request.jwt.claim.sub', true)::uuid;
+    v_kind := case when v_role = 'service_role' then 'service' else 'user' end;
+  elsif v_claim = 'invalid' then
+    v_actor_cl := left(current_setting('request.jwt.claim.sub', true), 64);
+    v_kind := 'user';
+  else
+    v_kind := case when v_origin like 'ext:%' then 'external' else 'system' end;
+  end if;
+  v_is_system := v_kind in ('system', 'external');
+
+  -- Sistem gürültüsü (yalnız sistem/dış yazmada; OWN-SEC-3)
+  if v_is_system and not v_missing then
+    if cfg.system_noise_row is not null
+       and ((o is not null and o @> cfg.system_noise_row) or (n is not null and n @> cfg.system_noise_row)) then
+      return null;
+    end if;
+    if cfg.system_noise_key_regex is not null
+       and (o is null or coalesce(o ->> 'key', '') ~ cfg.system_noise_key_regex)
+       and (n is null or coalesce(n ->> 'key', '') ~ cfg.system_noise_key_regex) then
+      return null;
+    end if;
+  end if;
+
+  -- Gizli küme (adım 3, 6)
+  select coalesce(array_agg(a.attname::text), '{}') into v_secret
+    from pg_attribute a
+   where a.attrelid = tg_relid and a.attnum > 0 and not a.attisdropped
+     and not (a.attname::text = any(cfg.not_secret_cols))
+     and (a.attname::text = any(cfg.secret_cols)
+          or (a.attname::text ~* '(password|passwd|token|secret|api_?key|credential)'
+              and a.atttypid not in ('bool'::regtype, 'date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype)));
+  if cfg.config_value_allow_regex is not null
+     and not ((o is null or coalesce(o ->> 'key', '') ~ cfg.config_value_allow_regex)
+              and (n is null or coalesce(n ->> 'key', '') ~ cfg.config_value_allow_regex)) then
+    v_secret := v_secret || 'value'::text;
+  end if;
+
+  if tg_op = 'UPDATE' then
+    for v_key in select k from jsonb_object_keys(n) k loop
+      continue when (n -> v_key) is not distinct from (o -> v_key);
+      continue when v_key = any(cfg.ignore_cols);
+      continue when v_is_system and v_key = any(cfg.system_noise_cols);
+      if v_key = any(v_secret) then
+        v_redacted := v_redacted || v_key;
+      else
+        v_changed := v_changed || v_key;
+      end if;
+    end loop;
+    if cardinality(v_changed) = 0 and cardinality(v_redacted) = 0 then return null; end if;
+    if v_missing then
+      v_old := o - v_secret; v_new := n - v_secret;
+    else
+      select coalesce(jsonb_object_agg(k, o -> k), '{}'), coalesce(jsonb_object_agg(k, n -> k), '{}')
+        into v_old, v_new from unnest(v_changed) k;
+    end if;
+  elsif tg_op = 'INSERT' then
+    v_new := n - v_secret;
+    select coalesce(array_agg(k order by k), '{}') into v_redacted from jsonb_object_keys(n) k where k = any(v_secret);
+  else
+    v_old := o - v_secret;
+    select coalesce(array_agg(k order by k), '{}') into v_redacted from jsonb_object_keys(o) k where k = any(v_secret);
+  end if;
+
+  -- Değer boyu sınırı (adım 5): değer başına, sonra kayıt başına 64 KB
+  v_cap := greatest(coalesce(cfg.value_cap_bytes, 8192), 256);
+  if v_old is not null then
+    for v_key in select k from jsonb_object_keys(v_old) k loop
+      if octet_length((v_old -> v_key)::text) > v_cap then
+        v_old := jsonb_set(v_old, array[v_key], audit._trunc_marker(v_old -> v_key));
+        if not (v_key = any(v_trunc)) then v_trunc := v_trunc || v_key; end if;
+      end if;
+    end loop;
+  end if;
+  if v_new is not null then
+    for v_key in select k from jsonb_object_keys(v_new) k loop
+      if octet_length((v_new -> v_key)::text) > v_cap then
+        v_new := jsonb_set(v_new, array[v_key], audit._trunc_marker(v_new -> v_key));
+        if not (v_key = any(v_trunc)) then v_trunc := v_trunc || v_key; end if;
+      end if;
+    end loop;
+  end if;
+  loop
+    exit when coalesce(octet_length(v_old::text), 0) + coalesce(octet_length(v_new::text), 0) <= greatest(65536, v_cap * 2 + 4096);
+    select s.side, s.k into v_side, v_key from (
+      select 'o' as side, k, octet_length((v_old -> k)::text) as len from jsonb_object_keys(coalesce(v_old, '{}')) k
+      union all
+      select 'n', k, octet_length((v_new -> k)::text) from jsonb_object_keys(coalesce(v_new, '{}')) k
+    ) s where s.len > 256 order by s.len desc, s.side, s.k limit 1;
+    exit when v_key is null;
+    if v_side = 'o' then v_old := jsonb_set(v_old, array[v_key], audit._trunc_marker(v_old -> v_key));
+    else v_new := jsonb_set(v_new, array[v_key], audit._trunc_marker(v_new -> v_key)); end if;
+    if not (v_key = any(v_trunc)) then v_trunc := v_trunc || v_key; end if;
+    v_key := null;
+  end loop;
+
+  -- Birincil anahtar
+  v_src := coalesce(n, o);
+  if cfg.pk_cols is not null and cardinality(cfg.pk_cols) > 0 then
+    select jsonb_object_agg(k, v_src -> k) into v_pkj from unnest(cfg.pk_cols) k;
+    if cardinality(cfg.pk_cols) = 1 then
+      v_row_key := coalesce(v_src ->> cfg.pk_cols[1], '');
+    else
+      select jsonb_agg(v_src -> k order by ord)::text into v_row_key from unnest(cfg.pk_cols) with ordinality u(k, ord);
+    end if;
+  end if;
+
+  -- Geri alma bağlamı (adım 8): batch bu txid'de açılmış olmalı
+  v_batch := audit._guc_bigint('audit.undo_batch');
+  -- txid + başlangıç zamanı (F12): mantıksal geri yüklemeden sonra xid sayacı yeniden başlasa da eski batch tutmaz.
+  if v_batch is not null and not exists (select 1 from audit.undo_batch b where b.id = v_batch and b.txid = v_txid and b.created_at = now()) then
+    v_batch := null;
+  end if;
+  if v_batch is not null then v_undo_of := audit._guc_bigint('audit.undo_of'); end if;
+
+  -- Patlama uyarısı (adım 9)
+  v_rows := coalesce(audit._guc_bigint('audit.tx_rows'), 0) + 1;
+  v_bytes := coalesce(audit._guc_bigint('audit.tx_bytes'), 0)
+           + coalesce(octet_length(v_old::text), 0) + coalesce(octet_length(v_new::text), 0);
+  perform set_config('audit.tx_rows', v_rows::text, true);
+  perform set_config('audit.tx_bytes', v_bytes::text, true);
+  if (v_rows > 2000 or v_bytes > 20971520) and coalesce(current_setting('audit.tx_alerted', true), '') <> '1' then
+    perform set_config('audit.tx_alerted', '1', true);
+    insert into audit.alert(kind, txid, actor_id, detail)
+    values ('audit_burst', v_txid, v_actor, jsonb_build_object('rows', v_rows, 'bytes', v_bytes, 'table', tg_table_name));
+  end if;
+
+  insert into audit.change(txid, tx_time, stmt_time, table_schema, table_name, op, row_key, pk,
+                           old_values, new_values, changed_cols, redacted_cols, truncated_cols,
+                           actor_id, actor_claim, actor_role, actor_kind, db_user, origin, origin_actor,
+                           client_batch, undo_batch_id, undo_of, config_missing)
+  values (v_txid, now(), statement_timestamp(), tg_table_schema, tg_table_name, v_op, v_row_key, v_pkj,
+          v_old, v_new, v_changed, v_redacted, v_trunc,
+          v_actor, v_actor_cl, v_role, v_kind, coalesce(nullif(current_setting('role', true), 'none'), session_user::text), v_origin, v_origin_act,
+          v_cb, v_batch, v_undo_of, v_missing);
+  return null;
+end $$;
+
+-- Reddedilen sahip işlemi (API; yalnız ekleme).
+create or replace function audit.log_denied(p_actor uuid, p_role text, p_kind text, p_target text,
+                                            p_constraint text, p_repeat int default 1) returns void
+language sql security definer set search_path = pg_catalog, pg_temp as $$
+  insert into audit.denied_attempt(actor_id, actor_role, kind, target, constraint_name, repeat)
+  values (p_actor, left(p_role, 64), left(coalesce(p_kind, '?'), 16), left(coalesce(p_target, '?'), 128),
+          left(coalesce(p_constraint, '?'), 128), greatest(coalesce(p_repeat, 1), 1))
+$$;
+
+-- DDL bekçisi (§5.6). Sürüm 4 (OWN-P2): yalnız bu DDL'in dokunduğu nesnelere bakar (pg_event_trigger_ddl_commands /
+-- pg_event_trigger_dropped_objects ∩ guarded_object). postgres'in daha önce bozduğu bir korunan nesne, ona dokunmayan
+-- DDL'i (ör. CREATE TEMP TABLE r (LIKE public.bookings)) düşürmez; o nesneye (ya da tablosuna) dokunan DDL yine düşer.
+create or replace function audit.ddl_guard() returns event_trigger
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+declare
+  v_bad text;
+  v_all boolean := false;
+  v_rel oid[] := '{}';
+  v_proc oid[] := '{}';
+  v_trg oid[] := '{}';
+  r record;
+begin
+  if session_user = 'postgres' then return; end if;
+  if tg_event = 'sql_drop' then
+    for r in select d.classid, d.objid from pg_event_trigger_dropped_objects() d loop
+      if r.classid = 'pg_class'::regclass then v_rel := v_rel || r.objid;
+      elsif r.classid = 'pg_proc'::regclass then v_proc := v_proc || r.objid;
+      elsif r.classid = 'pg_trigger'::regclass then v_trg := v_trg || r.objid;
+      elsif r.classid = 'pg_namespace'::regclass then v_all := true;
+      end if;
+    end loop;
+  else
+    for r in select d.classid, d.objid from pg_event_trigger_ddl_commands() d loop
+      if r.classid = 'pg_class'::regclass then v_rel := v_rel || r.objid;
+      elsif r.classid = 'pg_proc'::regclass then v_proc := v_proc || r.objid;
+      elsif r.classid = 'pg_trigger'::regclass then
+        v_trg := v_trg || r.objid;
+        v_rel := v_rel || coalesce((select t.tgrelid from pg_trigger t where t.oid = r.objid), 0::oid);
+      elsif r.classid = 'pg_namespace'::regclass then v_all := true;
+      end if;
+    end loop;
+  end if;
+  if not v_all and cardinality(v_rel) + cardinality(v_proc) + cardinality(v_trg) = 0 then return; end if;
+  v_bad := audit._guard_broken_touching(v_all, v_rel, v_proc, v_trg);
+  if v_bad is not null then
+    raise exception 'DDL bekçisi: korunan nesne bozuldu ya da kapatıldı: %', v_bad
+      using errcode = '42501', constraint = 'crm_guard_owner_ddl';
+  end if;
+end $$;
+
+do $$
+declare f text;
+begin
+  foreach f in array array[
+    'audit._guc_bigint(text)', 'audit._guc_uuid(text)', 'audit._guc_label(text)',
+    'audit._changed_cols(jsonb,jsonb,text[])', 'audit._trunc_marker(jsonb)', 'audit._fp(oid)', 'audit._tfp(oid)',
+    'audit._guard_put(text,text,text,text)', 'audit._guard_is_broken(audit.guarded_object)', 'audit._guard_broken()',
+    'audit._guard_broken_touching(boolean,oid[],oid[],oid[])', 'audit.forbid_mutation()',
+    'audit.forbid_truncate()', 'audit.log_change()', 'audit.log_denied(uuid,text,text,text,text,integer)',
+    'audit.ddl_guard()'] loop
+    execute format('alter function %s owner to crm_audit', f);
+    execute format('revoke all on function %s from public', f);
+  end loop;
+end $$;
+grant execute on function audit.log_denied(uuid, text, text, text, text, integer) to constantine_user;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Kapsam tohumu (§5.3)
+-- ─────────────────────────────────────────────────────────────────────────────
+insert into audit.tracked_table(table_schema, table_name, pk_cols, ops) values
+  ('public','profiles','{id}','IUD'), ('public','boat_assignments','{id}','IUD'),
+  ('public','bookings','{id}','IUD'), ('public','booking_extras','{id}','IUD'),
+  ('public','expenses','{id}','IUD'), ('public','partner_transactions','{id}','IUD'),
+  ('public','channel_settlements','{id}','IUD'), ('public','boats','{id}','IUD'),
+  ('public','extras','{id}','IUD'), ('public','boat_pricing_rows','{id}','IUD'),
+  ('public','packages','{id}','IUD'), ('public','products','{id}','IUD'),
+  ('public','channels','{id}','IUD'), ('public','agencies','{id}','IUD'),
+  ('public','boat_owners','{id}','IUD'), ('public','boat_photos','{id}','IUD'),
+  ('public','deals','{id}','IUD'), ('public','leads','{id}','IUD'),
+  ('public','tasks','{id}','IUD'), ('public','breakdowns','{id}','IUD'),
+  ('public','maintenance_records','{id}','IUD'), ('public','time_off','{id}','IUD'),
+  ('public','recurring_expense_templates','{id}','IUD'), ('public','recurring_task_templates','{id}','IUD'),
+  ('public','agency_requests','{id}','IUD'), ('public','agency_tokens','{id}','IUD'),
+  ('public','campaigns','{id}','IUD'), ('public','email_templates','{id}','IUD'),
+  ('public','wp_templates','{id}','IUD'), ('public','deal_stages','{id}','IUD'),
+  ('public','sales_goals','{id}','IUD'), ('public','unsubscribes','{id}','IUD'),
+  ('public','app_config','{key}','IUD'), ('public','activity_weights','{event_type}','IUD'),
+  ('public','badge_definitions','{code}','IUD'), ('public','system_email_credentials','{id}','IUD'),
+  ('public','boat_google_credentials','{boat_id}','IUD'), ('public','activity_events','{id}','UD'),
+  ('public','email_threads','{id}','D'), ('public','email_messages','{id}','D'),
+  ('public','campaign_targets','{id}','D'), ('public','campaign_warmup_state','{id}','D'),
+  ('public','stock_movements','{id}','D'), ('public','boat_busy_slots','{id}','D'),
+  ('auth','users','{id}','IUD'), ('public','crm_owner','{singleton}','IUD'),
+  ('audit','tracked_table','{table_schema,table_name}','IUD'), ('audit','guarded_object','{kind,schema_name,name}','IUD')
+on conflict (table_schema, table_name) do nothing;
+
+update audit.tracked_table set system_noise_cols = '{google_event_id,google_calendar_id,google_synced_at,google_sync_source}',
+       archive_table = true where table_schema = 'public' and table_name = 'bookings';
+update audit.tracked_table set archive_table = true
+ where table_schema = 'public' and table_name in ('booking_extras','expenses','partner_transactions','channel_settlements');
+update audit.tracked_table set system_noise_cols = '{google_last_sync_at,sync_last_run_at,last_engine_hours_update}'
+ where table_schema = 'public' and table_name = 'boats';
+update audit.tracked_table set delta_cols = '{stock_qty}' where table_schema = 'public' and table_name = 'extras';
+update audit.tracked_table set system_noise_cols = '{score,score_breakdown,score_computed_at,last_score_event_at,last_contacted_at}'
+ where table_schema = 'public' and table_name = 'leads';
+update audit.tracked_table set not_secret_cols = '{token_id}' where table_schema = 'public' and table_name = 'agency_requests';
+update audit.tracked_table set system_noise_cols = '{view_count,last_seen_at}', secret_cols = '{token}'
+ where table_schema = 'public' and table_name = 'agency_tokens';
+update audit.tracked_table set system_noise_cols = '{last_processed_at}' where table_schema = 'public' and table_name = 'campaigns';
+update audit.tracked_table set
+  config_value_allow_regex = '^(sales\.cron_enabled|sales\.campaign_defaults|sales\.daily_digest_enabled|sales\.agency_panel_url|sales\.rep_phone|onesignal_app_id|reply_poller_heartbeat:.*|sales\.imap_poll\..*|sicak_liste:son_calisma|((sales|ops|partner|constantine)\.)?cron\..*)$',
+  system_noise_key_regex = '^(reply_poller_heartbeat:|sales\.imap_poll\.|sicak_liste:son_calisma$|(sales|ops|partner|constantine)\.cron\.|cron\.)'
+ where table_schema = 'public' and table_name = 'app_config';
+update audit.tracked_table set system_noise_cols = '{access_token,access_token_expires_at}', secret_cols = '{refresh_token,access_token}',
+       undoable = false where table_schema = 'public' and table_name in ('system_email_credentials','boat_google_credentials');
+update audit.tracked_table set value_cap_bytes = 262144 where table_schema = 'public' and table_name = 'email_messages';
+update audit.tracked_table set system_noise_row = '{"source":"google"}' where table_schema = 'public' and table_name = 'boat_busy_slots';
+update audit.tracked_table set system_noise_cols = '{last_sign_in_at}', secret_cols = '{password_hash,encrypted_password}'
+ where table_schema = 'auth' and table_name = 'users';
+update audit.tracked_table set undoable = false
+ where (table_schema = 'public' and table_name = 'crm_owner') or table_schema = 'audit';
+-- ignore_cols: yalnız tetikleyicinin / yazanın kendiliğinden yazdığı updated_at (olanlarda)
+update audit.tracked_table t set ignore_cols = '{updated_at}'
+ where (t.table_schema, t.table_name) in (('public','deals'),('public','leads'),('public','email_templates'),('public','wp_templates'),
+        ('public','deal_stages'),('public','sales_goals'),('public','unsubscribes'),('public','app_config'),('public','activity_weights'),
+        ('public','badge_definitions'),('public','system_email_credentials'),('public','boat_google_credentials'),('auth','users'))
+   and exists (select 1 from pg_attribute a where a.attrelid = (quote_ident(t.table_schema) || '.' || quote_ident(t.table_name))::regclass
+                and a.attname = 'updated_at' and not a.attisdropped);
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Tetikleyicilerin takılması + değişmezlik + korunan nesne listesi
+-- ─────────────────────────────────────────────────────────────────────────────
+do $$
+declare r record; v_ev text;
+begin
+  for r in select * from audit.tracked_table order by table_schema, table_name loop
+    if to_regclass(quote_ident(r.table_schema) || '.' || quote_ident(r.table_name)) is null then
+      raise exception '0025: izlenen tablo yok: %.%', r.table_schema, r.table_name;
+    end if;
+    v_ev := concat_ws(' or ',
+      case when strpos(r.ops, 'I') > 0 then 'insert' end,
+      case when strpos(r.ops, 'U') > 0 then 'update' end,
+      case when strpos(r.ops, 'D') > 0 then 'delete' end);
+    execute format('drop trigger if exists zz_audit_change on %I.%I', r.table_schema, r.table_name);
+    execute format('create trigger zz_audit_change after %s on %I.%I for each row execute function audit.log_change()',
+                   v_ev, r.table_schema, r.table_name);
+    perform audit._guard_put('trigger', r.table_schema, r.table_name || '.zz_audit_change', '0025');
+    if r.table_schema <> 'audit' then
+      execute format('drop trigger if exists zz_audit_truncate on %I.%I', r.table_schema, r.table_name);
+      execute format('create trigger zz_audit_truncate before truncate on %I.%I for each statement execute function audit.forbid_truncate()',
+                     r.table_schema, r.table_name);
+      perform audit._guard_put('trigger', r.table_schema, r.table_name || '.zz_audit_truncate', '0025');
+    end if;
+  end loop;
+
+  foreach v_ev in array array['tracked_table','guarded_object','undo_batch','undo_calendar','change','denied_attempt','alert'] loop
+    execute format('drop trigger if exists audit_immutable on audit.%I', v_ev);
+    execute format('drop trigger if exists audit_immutable_truncate on audit.%I', v_ev);
+    execute format('create trigger audit_immutable before %s on audit.%I for each row execute function audit.forbid_mutation()',
+                   case when v_ev in ('tracked_table','guarded_object') then 'insert or update or delete' else 'update or delete' end, v_ev);
+    execute format('create trigger audit_immutable_truncate before truncate on audit.%I for each statement execute function audit.forbid_mutation()', v_ev);
+    perform audit._guard_put('trigger', 'audit', v_ev || '.audit_immutable', '0025');
+    perform audit._guard_put('trigger', 'audit', v_ev || '.audit_immutable_truncate', '0025');
+    perform audit._guard_put('table', 'audit', v_ev, '0025');
+  end loop;
+
+  perform audit._guard_put('table', 'public', 'crm_owner', '0024');
+  perform audit._guard_put('trigger', 'public', 'crm_owner.crm_owner_guard', '0024');
+  foreach v_ev in array array['public.app_claim_state()', 'public.app_owner_id()', 'public.app_is_owner()', 'public.crm_owner_guard()'] loop
+    perform audit._guard_put('function', 'public', v_ev, '0024');
+  end loop;
+  foreach v_ev in array array[
+    'audit._guc_bigint(text)', 'audit._guc_uuid(text)', 'audit._guc_label(text)',
+    'audit._changed_cols(jsonb,jsonb,text[])', 'audit._trunc_marker(jsonb)', 'audit._fp(oid)', 'audit._tfp(oid)',
+    'audit._guard_put(text,text,text,text)', 'audit._guard_is_broken(audit.guarded_object)', 'audit._guard_broken()',
+    'audit._guard_broken_touching(boolean,oid[],oid[],oid[])', 'audit.forbid_mutation()',
+    'audit.forbid_truncate()', 'audit.log_change()', 'audit.log_denied(uuid,text,text,text,text,integer)',
+    'audit.ddl_guard()'] loop
+    -- 0028 kuruluysa forbid_mutation satırı 0028'in (iz ve etiket aynen kalır)
+    continue when v_ev = 'audit.forbid_mutation()' and current_setting('cy.kvkk_kurulu') = '1';
+    perform audit._guard_put('function', 'audit', v_ev, '0025');
+  end loop;
+end $$;
+
+drop event trigger if exists audit_ddl_guard;
+drop event trigger if exists audit_ddl_guard_drop;
+create event trigger audit_ddl_guard on ddl_command_end execute function audit.ddl_guard();
+create event trigger audit_ddl_guard_drop on sql_drop execute function audit.ddl_guard();
+
+commit;

@@ -21,6 +21,7 @@ import crypto from 'node:crypto';
 import { writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { sql } from './db.js';
+import { asOrigin, tagTx } from './owner/origin.js';
 import { requireAuth } from './middleware.js';
 
 const STORAGE_DIR = process.env.STORAGE_DIR || '/var/www/storage';
@@ -160,6 +161,7 @@ async function handleSubmit(token: string | null, raw: unknown) {
   let boatId = inv.boat_id;
   if (boatId) {
     await sql.begin(async (tx) => {
+      await tagTx(tx, { origin: `ext:boat-onboarding:${inv.id}` }); // SPEC-OWNER §4.4 Sınıf C (yalnız OWNER_LAYER=on)
       const ownerRows = await tx<Array<{ owner_id: string | null }>>`
         SELECT owner_id FROM boats WHERE id = ${boatId}
       `;
@@ -177,6 +179,7 @@ async function handleSubmit(token: string | null, raw: unknown) {
     });
   } else {
     await sql.begin(async (tx) => {
+      await tagTx(tx, { origin: `ext:boat-onboarding:${inv.id}` }); // SPEC-OWNER §4.4 Sınıf C
       const ownerRows = await tx<Array<{ id: string }>>`
         INSERT INTO boat_owners (name, phone, email, active)
         VALUES (${contactName}, ${contactPhone}, ${contactEmail}, true)
@@ -234,12 +237,14 @@ async function handleUploadPhoto(c: Context, token: string | null) {
   const orderRows = await sql<Array<{ next: number }>>`
     SELECT COALESCE(MAX(sort_order), -1) + 1 AS next FROM boat_photos WHERE boat_id = ${boatId}
   `;
-  await sql`
+  // SPEC-OWNER §4.4 Sınıf C: OWNER_LAYER=on iken köken 'ext:boat-onboarding:<davet id>' (token değil); kapalıyken global sql.
+  await asOrigin(`ext:boat-onboarding:${inv.id}`, null, (db) => db`
     INSERT INTO boat_photos (boat_id, url, sort_order)
     VALUES (${boatId}::uuid, ${url}, ${orderRows[0]?.next ?? 0})
-  `;
+  `);
   // İlk foto → kapak
-  await sql`UPDATE boats SET image_url = ${url} WHERE id = ${boatId} AND (image_url IS NULL OR image_url = '')`;
+  await asOrigin(`ext:boat-onboarding:${inv.id}`, null, (db) =>
+    db`UPDATE boats SET image_url = ${url} WHERE id = ${boatId} AND (image_url IS NULL OR image_url = '')`);
 
   return { status: 200, body: { ok: true, url } };
 }
@@ -259,6 +264,8 @@ async function handlePublish(c: Context, raw: unknown) {
     return { status: 400, body: { error: 'boat not in pending_review' } };
   }
   await sql.begin(async (tx) => {
+    // SPEC-OWNER §4.4 Sınıf A: yöneticinin yayınlaması (OWNER_LAYER=on iken claim + köken)
+    await tagTx(tx, { origin: 'fn:boat-onboarding-publish', userId: adminId, role: requireAuth(c)?.role });
     await tx`UPDATE boats SET active = true, onboarding_status = 'published' WHERE id = ${b.boat_id as string}`;
     await tx`UPDATE boat_onboarding_invites SET status = 'published' WHERE boat_id = ${b.boat_id as string}::uuid`;
   });

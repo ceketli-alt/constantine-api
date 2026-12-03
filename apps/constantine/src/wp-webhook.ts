@@ -17,6 +17,7 @@
 import type { Context } from 'hono';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { sql } from './db.js';
+import { asOrigin } from './owner/origin.js';
 
 const VERIFY_TOKEN = process.env.META_WP_WEBHOOK_VERIFY_TOKEN ?? '';
 const APP_SECRET = process.env.META_WP_APP_SECRET ?? '';
@@ -179,11 +180,12 @@ async function handleAgreedLink(phone: string): Promise<void> {
   }
 
   if (lead.status === 'new' || lead.status === 'contacted') {
-    await sql`
+    // SPEC-OWNER §4.4 Sınıf C (OWNER_LAYER=on: köken 'ext:wp-webhook'; kapalıyken global sql, bit-aynı)
+    await asOrigin('ext:wp-webhook', null, (db) => db`
       UPDATE leads
       SET status = 'qualified', temperature = 'hot'
       WHERE id = ${lead.id}
-    `;
+    `);
   }
 
   const systemUserId = await getSystemUserId();
@@ -233,12 +235,12 @@ async function handleOptOut(phone: string): Promise<void> {
 
   // Unsubscribes registry upsert (lead bulunsa da bulunmasa da)
   try {
-    await sql`
+    await asOrigin('ext:wp-webhook', null, (db) => db`
       INSERT INTO unsubscribes (channel, identifier, reason, source)
       VALUES ('whatsapp', ${phone}, 'whatsapp_quick_reply', 'wp_webhook')
       ON CONFLICT (channel, identifier) DO UPDATE
         SET reason = EXCLUDED.reason, source = EXCLUDED.source
-    `;
+    `);
   } catch (e: any) {
     console.warn('[wp-webhook] unsubscribes upsert skipped:', e?.message);
   }
@@ -250,14 +252,14 @@ async function handleOptOut(phone: string): Promise<void> {
 
   // Lead status update + opted_out
   try {
-    await sql`
+    await asOrigin('ext:wp-webhook', null, (db) => db`
       UPDATE leads
       SET status = 'opted_out',
           opted_out_at = ${new Date().toISOString()},
           opted_out_channel = 'whatsapp',
           opted_out_reason = 'wp_quick_reply'
       WHERE id = ${lead.id}
-    `;
+    `);
   } catch (e: any) {
     console.warn('[wp-webhook] lead status update failed:', e?.message);
   }

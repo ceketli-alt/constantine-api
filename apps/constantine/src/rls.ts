@@ -124,51 +124,113 @@ export const GUARDED_TABLES: ReadonlySet<string> = new Set([
   'bookings', 'expenses', 'tasks', 'boat_assignments', 'breakdowns', 'notifications', 'profiles',
   // 0020 (guard v2): acente masası sütun guard'ı + izin geri çekme / approved_by := ben
   'agency_requests', 'time_off',
+  // 0023 (guard v3): partner satış olayı UPDATE'i (yalnız metadata.completed_at / lead'e target_id)
+  'activity_events',
 ]);
 /**
  * 0020: guard v2. DB sürümü bundan küçükse (0020 uygulanmamış) GUARDED_TABLES enforce'ta shadow'a
- * düşer (güvenli taraf). Sıra: önce 0020 DB'ye, sonra bu kod.
+ * düşer (güvenli taraf). Sıra: önce 0020 DB'ye, sonra bu kod. Belge deposu hazırlığı da bunu kullanır
+ * (docs/config.ts); 0023 bunu DEĞİŞTİRMEZ.
  */
 export const REQUIRED_GUARD_VERSION = 2;
+/**
+ * Tablo başına daha yüksek guard sürümü isteyenler (SPEC-P7 v4 §2.3). activity_events'in partner
+ * UPDATE policy'si + sütun guard'ı 0023'te (sürüm 3); DB 3'ten küçükse bu tablo enforce'ta shadow'a
+ * düşer (0019 policy'si partner UPDATE'ini sessizce 0 satır yapardı).
+ */
+export const GUARD_MIN_VERSION: Readonly<Record<string, number>> = { activity_events: 3 };
 const GUARD_CACHE_MS = 60_000;
 
-let guardCache: { at: number; ok: boolean } | null = null;
+/**
+ * Önbellekteki sürüm: yok/null = -Infinity. `known: false` = hiç okunamadı (soğuk başlangıçta geçici
+ * hata; v = +Infinity, enforce sürer). Bilinmeyen durumda tablo başına yüksek sürüm isteyen tablonun
+ * YAZMASI reddedilir (GuardStateUnknownError → 503; 2 Ara inceleme REG-2).
+ */
+let guardCache: { at: number; v: number; known: boolean } | null = null;
 
 /** Test için önbelleği sıfırlar. */
 export function resetGuardCache(): void { guardCache = null; }
 
+function guardStateLine(v: number): string {
+  if (!(v >= REQUIRED_GUARD_VERSION)) return `HAZIR DEĞİL (app_guard_version < ${REQUIRED_GUARD_VERSION})`;
+  const lag = Object.entries(GUARD_MIN_VERSION).filter(([, min]) => !(v >= min));
+  if (lag.length === 0) return 'hazır';
+  return `hazır; ${lag.map(([t, min]) => `${t} HAZIR DEĞİL (app_guard_version < ${min})`).join(', ')}`;
+}
+
 /**
  * DB'deki guard sürümünü (constantine_user olarak) okur ve 60 sn önbelleğe alır.
  * probe: `select public.app_guard_version()` döndüren fonksiyon. Asla fırlatmaz.
+ * `required` (varsayılan REQUIRED_GUARD_VERSION): bu çağrının istediği en küçük sürüm.
  *
  * Kapalı başarısızlık (2026-11-30 doğrulama bulgusu): sorgu HATA verirse (havuz beklemesi,
  * zaman aşımı) tablolar shadow'a DÜŞMEZ — shadow tam veriyi döndürdüğü için bu, kısıtları
  * 60 sn kaldırmak olurdu. Hata halinde son bilinen durum korunur; hiç bilinmiyorsa enforce
  * sürer (satır kuralları yine çalışır, yalnız sütun guard'ı eksik kalabilir). Yalnız sürüm
- * gerçekten okunup REQUIRED_GUARD_VERSION'dan küçük çıkarsa (ya da fonksiyon yoksa: 42883)
+ * gerçekten okunup `required`'dan küçük çıkarsa (ya da fonksiyon yoksa: 42883)
  * shadow'a düşülür. Durum her değiştiğinde log yazılır.
  */
-export async function guardsReady(probe: () => Promise<number | null>, now = Date.now()): Promise<boolean> {
-  if (guardCache && now - guardCache.at < GUARD_CACHE_MS) return guardCache.ok;
-  let ok: boolean;
+export async function guardsReady(
+  probe: () => Promise<number | null>,
+  now = Date.now(),
+  required: number = REQUIRED_GUARD_VERSION,
+): Promise<boolean> {
+  return (await guardState(probe, now, required)) !== 'not_ready';
+}
+
+/**
+ * guardsReady'nin üç durumlu hali: 'ready' | 'not_ready' | 'unknown'. 'unknown' = sürüm hiç
+ * okunamadı (önbellek yok + geçici hata, 5 sn yeniden deneme penceresi dahil). guardsReady bunu
+ * hazır sayar (kapalı başarısızlık, yukarıda); resolveRlsDecision yazmada ayrıca ele alır.
+ */
+export async function guardState(
+  probe: () => Promise<number | null>,
+  now = Date.now(),
+  required: number = REQUIRED_GUARD_VERSION,
+): Promise<'ready' | 'not_ready' | 'unknown'> {
+  const verdict = (c: { v: number; known: boolean }) => (!c.known ? 'unknown' : c.v >= required ? 'ready' : 'not_ready');
+  if (guardCache && now - guardCache.at < GUARD_CACHE_MS) return verdict(guardCache);
+  let v: number;
   try {
-    const v = await probe();
-    ok = typeof v === 'number' && Number.isFinite(v) && v >= REQUIRED_GUARD_VERSION;
+    const r = await probe();
+    v = typeof r === 'number' && Number.isFinite(r) ? r : Number.NEGATIVE_INFINITY;
   } catch (e: any) {
     if (e?.code === '42883') {
-      ok = false; // fonksiyon yok (ör. guard'sız DB): gerçekten hazır değil
+      v = Number.NEGATIVE_INFINITY; // fonksiyon yok (ör. guard'sız DB): gerçekten hazır değil
     } else {
-      ok = guardCache ? guardCache.ok : true; // geçici hata: son durum, yoksa enforce
-      guardCache = { at: now - GUARD_CACHE_MS + 5_000, ok }; // 5 sn sonra yeniden dene
-      return ok;
+      // geçici hata: son durum, yoksa bilinmiyor (enforce sürer); 5 sn sonra yeniden dene
+      guardCache = guardCache && guardCache.known
+        ? { at: now - GUARD_CACHE_MS + 5_000, v: guardCache.v, known: true }
+        : { at: now - GUARD_CACHE_MS + 5_000, v: Number.POSITIVE_INFINITY, known: false };
+      return verdict(guardCache);
     }
   }
-  if (!guardCache || guardCache.ok !== ok) {
-    console.warn(`[rls] guard durumu: ${ok ? 'hazır' : `HAZIR DEĞİL (app_guard_version < ${REQUIRED_GUARD_VERSION})`}`);
+  if (!guardCache || !guardCache.known || guardStateLine(guardCache.v) !== guardStateLine(v)) {
+    console.warn(`[rls] guard durumu: ${guardStateLine(v)}`);
   }
-  guardCache = { at: now, ok };
-  return ok;
+  guardCache = { at: now, v, known: true };
+  return verdict(guardCache);
 }
+
+/**
+ * Guard sürümü bilinmezken (soğuk başlangıç + geçici yoklama hatası) GUARD_MIN_VERSION'daki bir tabloya
+ * enforce YAZMASI. Enforce'ta sürüm eksikse yazma sessizce 0 satır olabilirdi (0023'süz DB'de
+ * activity_events UPDATE'i), shadow'a düşmek de sütun guard'ını atlar → istek 503 ile reddedilir
+ * (tekrar denenebilir). Okuma enforce'ta kalır.
+ */
+export class GuardStateUnknownError extends Error {
+  readonly table: string;
+  constructor(table: string) {
+    super(`guard sürümü okunamadı: ${table} yazması bekletildi`);
+    this.name = 'GuardStateUnknownError';
+    this.table = table;
+  }
+}
+
+export const GUARD_UNAVAILABLE_BODY = Object.freeze({
+  code: 'guard_unavailable',
+  message: 'Yetki durumu şu an doğrulanamıyor, birkaç saniye sonra tekrar dene.',
+});
 
 /** Örnekleme: shadow kararının bu istekte uygulanıp uygulanmayacağı. */
 export function sampleShadow(cfg: RlsConfig, rand: () => number = Math.random): boolean {
@@ -187,10 +249,15 @@ export async function resolveRlsDecision(
   auth: AuthContext | undefined,
   guardProbe: () => Promise<number | null>,
   rand: () => number = Math.random,
+  op: 'read' | 'write' = 'read',
 ): Promise<RlsDecision> {
   let d = decideRls(cfg, table, auth);
-  if (d === 'enforce' && GUARDED_TABLES.has(table) && !(await guardsReady(guardProbe))) {
-    d = auth?.role === 'super_admin' ? 'off' : 'shadow';
+  if (d === 'enforce' && GUARDED_TABLES.has(table)) {
+    const perTable = Object.hasOwn(GUARD_MIN_VERSION, table);
+    const st = await guardState(guardProbe, Date.now(), perTable ? GUARD_MIN_VERSION[table] : REQUIRED_GUARD_VERSION);
+    if (st === 'not_ready') d = auth?.role === 'super_admin' ? 'off' : 'shadow';
+    // REG-2: bilinmeyen sürümde tablo başına sürüm isteyen tabloya yazma yok (SA dahil değil: SA crm_rest'e düşmez)
+    else if (st === 'unknown' && perTable && op === 'write' && auth?.role !== 'super_admin') throw new GuardStateUnknownError(table);
   }
   if (d === 'shadow' && !sampleShadow(cfg, rand)) d = 'off';
   return d;

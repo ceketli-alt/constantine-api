@@ -47,7 +47,9 @@ import { handleDailyDigest } from './daily-digest.js';
 import { handleWpSend } from './wp-send.js';
 import { handleWpWebhook } from './wp-webhook.js';
 import { handleMailMetrics, handleMailHealth, handleMailEvents } from './mail-metrics.js';
-import { handleSettlementSnapshot, handleSettlementTransfer, handleSettlementTransferDelete } from './settlement.js';
+import {
+  handleSettlementSnapshot, handleSettlementTransfer, handleSettlementTransferDelete, handlePartnershipSnapshot, handlePartnershipTransfer,
+} from './settlement.js';
 import { handleGoogleOAuthCallback } from './google-oauth.js';
 import { handleCalendarPull, handleCalendarPush, handleCalendarImport, handleCalendarBackfill } from './google-calendar.js';
 import { handlePartnerCalendarSync } from './partner-calendar-sync.js';
@@ -71,6 +73,14 @@ import { parseRpcAllowlist, isRpcAllowed, mapRpcError } from './rpc-allowlist.js
 import { applyRpcChecks, getRpcCheckMode, getRlsConfig } from './rls.js';
 import { docsFlagOn, registerDocsRoutes } from './docs/routes.js';
 import { mfaFlagOn, createMfa } from './mfa/index.js';
+import { ownerFlagOn, UUID_RE } from './owner/flag.js';
+import { registerOwnerRoutes } from './owner/routes.js';
+import { logDenied, ownerGuardConstraint } from './owner/denied.js';
+import { parseFinFlags } from './fin/flags.js';
+import { registerFinRoutes } from './fin/routes.js';
+import { UUID_RE as FIN_UUID_RE } from './owner/flag.js';
+import { clientBatchHeader } from './rest.js';
+import { writePasswordHash } from './auth.js';
 
 // Var olmayan hesapta da Argon2 doğrulaması yapılsın diye (süre farkı olmasın).
 const DUMMY_HASH: Promise<string> = hashPassword('login-guard-dummy-' + Math.random());
@@ -82,6 +92,10 @@ const CORS_ORIGINS = (process.env.CORS_ORIGINS ?? '*').split(',').map((s) => s.t
 export const app = new Hono();
 // SPEC-2FA §2.2: AUTH_2FA tanımsız/off → null (rota, sorgu, timer, log yok); tanınmayan değer → throw.
 const MFA = mfaFlagOn(process.env) ? createMfa({ env: process.env, sql, buildUser: buildSupabaseUser }) : null;
+// SPEC-OWNER §2: OWNER_LAYER tanımsız/off → false (rota, FN_RULES anahtarı, sorgu, log, başlık yok); tanınmayan değer → throw.
+const OWNER = ownerFlagOn(process.env);
+// SPEC-FIN §2.2: FIN_* tanımsız/off → hepsi false (rota, FN_RULES anahtarı, sorgu, log yok); tanınmayan değer → throw.
+const FIN = parseFinFlags(process.env);
 app.use('*', logger());
 app.use('*', secureHeaders());
 app.use('*', cors({
@@ -92,6 +106,7 @@ app.use('*', cors({
     'X-Client-Info', 'X-Supabase-Api-Version', 'X-Supabase-Auth',
     'Prefer', 'Range', 'Range-Unit',
     'accept-profile', 'content-profile',
+    ...(OWNER ? ['X-Client-Batch'] : []), // SPEC-OWNER §7.3 (kapalıyken liste bugünküyle aynı)
   ],
   exposeHeaders: ['Content-Range'],
   credentials: true,
@@ -380,9 +395,24 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
       return c.json({ message: `invalid rpc arg name: ${n}`, code: 'bad_request' }, 400);
     }
   }
+  // SPEC-FIN §4.9, PARCA-1 §4.4: hareket kaydı açıkken eski tahsilat yazma RPC'leri durur (DB bekçisi ikinci kez durdurur).
+  // "Takibe al" (skip_collection follow_up) ve undo_skip_collection geçer. Bayrak kapalıyken bu blok hiç çalışmaz.
+  if (FIN.ledger && (fn === 'record_collection' || (fn === 'skip_collection' && params.p_reason === 'agency'))) {
+    console.warn(`[fin] rpc blocked fn=${fn}`);
+    return c.json({ message: 'Tahsilatlar artık hareket kaydında. Sayfayı yenileyin.', code: 'fin_ledger_active' }, 409);
+  }
+  // SPEC-FIN F3 (PARCA-F3 §5.4): onaylanan acente talebi, kendi rezervasyon INSERT'inde "bekleyen talep" olarak sayılmasın
+  // (0020 RPC'si booking'i talep hâlâ pending iken yazar). Bayrak kapalıyken null: ek sorgu yok.
+  const conflictReq = FIN.conflict && fn === 'approve_agency_request' && typeof params.p_request_id === 'string'
+    && FIN_UUID_RE.test(params.p_request_id) ? params.p_request_id.toLowerCase() : null;
   const argList = argNames.map((n, i) => `"${n}" => $${i + 1}`).join(', ');
   const sqlText = `SELECT public."${fn}"(${argList}) AS result`;
-  const ctx = { userId: auth?.userId, role: auth?.role ?? 'anon', email: auth?.email, jwt: auth?.raw };
+  const ctx: { userId?: string; role: string; email?: string; jwt?: string; clientBatch?: string } =
+    { userId: auth?.userId, role: auth?.role ?? 'anon', email: auth?.email, jwt: auth?.raw };
+  if (OWNER) { // SPEC-OWNER §7.3
+    const cb = clientBatchHeader(c.req.header('X-Client-Batch'));
+    if (cb) ctx.clientBatch = cb;
+  }
   // 0020 §6.3: RPC iç kontrolleri (RLS_RPC_CHECKS; tanımsız = off = ek sorgu yok, api-vayo).
   const rpcChecks = getRpcCheckMode();
   try {
@@ -390,6 +420,7 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
       if (rpcChecks !== 'off') {
         await applyRpcChecks(tx as any, rpcChecks, rlsCfg, auth, fn, params, rpcIsSA);
       }
+      if (conflictReq) await (tx as any)`SELECT set_config('cy.fin_conflict_request', ${conflictReq}, true)`;
       const rows = await (tx as any).unsafe(sqlText, argNames.map((n) => params[n]));
       const result = rows[0]?.result;
       // PostgREST: skaler ya da array dönebilir
@@ -397,6 +428,10 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
     });
   } catch (e: any) {
     console.error(`[rpc] ${fn}:`, e.message);
+    if (OWNER) { // SPEC-OWNER §4.4: reddedilen sahip işlemi kaydı (ret yanıtı değişmez)
+      const oc = ownerGuardConstraint(e);
+      if (oc) await logDenied(auth.userId, auth.role, 'rpc', `rpc:${fn}`, oc);
+    }
     // 42501 + crm_rpc_* (0020) → 403 forbidden; diğerleri bugünkü gibi 400 rpc_error.
     const { status, body: errBody } = mapRpcError(e);
     return c.json(errBody, status);
@@ -443,7 +478,7 @@ app.post('/functions/v1/admin-set-password', async (c) => {
 
   let body: any;
   try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
-  const userId: string | undefined = body?.user_id;
+  let userId: string | undefined = body?.user_id;
   const newPassword: string | undefined = body?.new_password;
   if (!userId || typeof userId !== 'string') {
     return c.json({ error: 'invalid_request', detail: 'user_id gerekli' }, 400);
@@ -451,11 +486,20 @@ app.post('/functions/v1/admin-set-password', async (c) => {
   if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 6) {
     return c.json({ error: 'invalid_request', detail: 'new_password en az 6 karakter olmalı' }, 400);
   }
+  if (OWNER) { // SPEC-OWNER Sürüm 3 (OWN-R2, F9): yalnız kanonik uuid (PG'nin büyük harf / {..} / tiresiz biçimleri kapıyı atlatmasın)
+    if (!UUID_RE.test(userId)) return c.json({ error: 'invalid_request', detail: 'user_id geçersiz' }, 400);
+    userId = userId.toLowerCase();
+  }
 
   const target = await sql<Array<{ id: string; email: string }>>`
     SELECT id, email FROM auth.users WHERE id = ${userId} LIMIT 1
   `;
   if (!target[0]) return c.json({ error: 'user_not_found' }, 404);
+  if (OWNER) { // SPEC-OWNER §4.2 madde 7, §4.4: çağıran DB'de aktif; yetkili kişi (SA/ortak/muhasebeci, tekne ataması dahil) ya da sahip hedefi yalnız sahibe
+    userId = String(target[0].id); // kapıya ve yazmaya DB'nin kanonik id'si
+    const g = await ownerTargetGate(auth, userId, 'admin-set-password', 'Bu hesabın şifresini yalnız sahip sıfırlayabilir.');
+    if (g) return c.json(g.body, g.status);
+  }
   let mfaCommit: ((pw: string) => Promise<Response | null>) | undefined;
   if (MFA) { // SPEC-2FA §6.7 (v3): yeniden doğrulama; şifre + iki kişi kuralı + gen bump tek transaction'da
     const g = await MFA.adminSetPasswordGate(c, auth.userId, target[0], body);
@@ -467,6 +511,13 @@ app.post('/functions/v1/admin-set-password', async (c) => {
     if (mfaCommit) {
       const r = await mfaCommit(newPassword);
       if (r) return r;
+    } else if (OWNER) {
+      // SPEC-OWNER §4.4 Sınıf A: yazma istek bağlamında (claim = çağıran) → crm_owner_guard_auth_users ve geçmiş çağıranı görür.
+      const hash = await hashPassword(newPassword);
+      await withRequestContext({ userId: auth.userId, role: auth.role, email: auth.email, jwt: auth.raw }, async (tx) => {
+        await tx`SELECT set_config('audit.origin', 'fn:admin-set-password', true)`;
+        await writePasswordHash(tx, userId, hash);
+      });
     } else {
       await setUserPassword(userId, newPassword);
     }
@@ -498,16 +549,29 @@ app.post('/functions/v1/admin-unlock-login', async (c) => {
   if (callerProf[0]?.role !== 'super_admin') {
     return c.json({ error: 'forbidden', detail: 'Sadece super_admin giriş kilidi açabilir' }, 403);
   }
+  // SPEC-OWNER §4.2 madde 8: çağıran DB'de aktif olmalı. Sürüm 3 (OWN-R7): hedef sahip ya da yetkili kişi ise yalnız sahip.
+  if (OWNER && !(await callerActive(auth.userId))) {
+    return c.json({ error: 'forbidden', detail: 'Hesap pasif' }, 403);
+  }
   let body: any;
   try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
-  const userId: string | undefined = body?.user_id;
+  let userId: string | undefined = body?.user_id;
   if (!userId || typeof userId !== 'string') {
     return c.json({ error: 'invalid_request', detail: 'user_id gerekli' }, 400);
+  }
+  if (OWNER) {
+    if (!UUID_RE.test(userId)) return c.json({ error: 'invalid_request', detail: 'user_id geçersiz' }, 400);
+    userId = userId.toLowerCase();
   }
   const target = await sql<Array<{ id: string; email: string }>>`
     SELECT id, email FROM auth.users WHERE id = ${userId} LIMIT 1
   `;
   if (!target[0]) return c.json({ error: 'user_not_found' }, 404);
+  if (OWNER) {
+    userId = String(target[0].id);
+    const g = await ownerTargetGate(auth, userId, 'admin-unlock-login', 'Bu hesabın giriş kilidini yalnız sahip açabilir.');
+    if (g) return c.json(g.body, g.status);
+  }
   const wasLocked = unlockAccount(target[0].email);
   if (MFA) await MFA.softUnlock(userId); // SPEC-2FA §6.7: yalnız yumuşak ikinci faktör kilidi
   try {
@@ -523,6 +587,44 @@ app.post('/functions/v1/admin-unlock-login', async (c) => {
   }
   return c.json({ ok: true, user_id: userId, was_locked: wasLocked });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SPEC-OWNER yardımcıları (yalnız OWNER_LAYER=on iken çağrılır)
+// ─────────────────────────────────────────────────────────────────────────────
+async function callerActive(userId: string): Promise<boolean> {
+  const r = await sql`SELECT active FROM profiles WHERE id = ${userId} LIMIT 1`;
+  return r[0]?.active === true;
+}
+
+/**
+ * admin-set-password / admin-unlock-login sahip kapısı (§4.4). null = geç. `targetId` DB'den okunmuş kanonik id
+ * (Sürüm 3, OWN-R2). Tek istek bağlamlı sorgu: çağıranın aktifliği, hedef yetkili kişi mi
+ * (audit.is_privileged_person: profil rolü SA/ortak/muhasebeci ya da tekne ataması ortak/muhasebeci; OWN-R1),
+ * hedef sahip mi (uuid karşılaştırması) ve çağıran için app_is_owner(). crm_owner boşsa bugünkü davranış (yalnız aktiflik).
+ */
+async function ownerTargetGate(
+  auth: { userId: string; role: string; email: string; raw: string },
+  targetId: string,
+  fnName: 'admin-set-password' | 'admin-unlock-login',
+  denyDetail: string,
+): Promise<{ status: 403; body: Record<string, string> } | null> {
+  const rows = await withRequestContext({ userId: auth.userId, role: auth.role, email: auth.email, jwt: auth.raw }, (tx) => tx`
+    SELECT (SELECT p.active FROM profiles p WHERE p.id::text = ${auth.userId}) AS caller_active,
+           audit.is_privileged_person(${targetId}::uuid) AS target_privileged,
+           public.app_owner_id() IS NOT NULL AS configured,
+           public.app_owner_id() = ${targetId}::uuid AS target_is_owner,
+           public.app_is_owner() AS is_owner`);
+  const s = (rows[0] ?? {}) as { caller_active?: boolean | null; target_privileged?: boolean | null; configured?: boolean; target_is_owner?: boolean | null; is_owner?: boolean };
+  if (s.caller_active !== true) return { status: 403, body: { error: 'forbidden', detail: 'Hesap pasif' } };
+  if (!s.configured) return null;
+  const sensitive = s.target_privileged === true || s.target_is_owner === true;
+  if (sensitive && s.is_owner !== true) {
+    console.warn(`[owner] deny code=owner_only target=fn:${fnName}`);
+    await logDenied(auth.userId, auth.role, 'fn', `fn:${fnName}`, 'owner_only');
+    return { status: 403, body: { error: 'forbidden', code: 'owner_only', detail: denyDetail } };
+  }
+  return null;
+}
 
 // Rol kapısı: girişsiz → 401, rol dışı → 403. Rol, giriş anındaki token'dan gelir.
 // SPEC-P7 §6 adım 5: RLS_FN_CHECKS=enforce iken fnAuthz isteği DB kimliğiyle onayladıysa (fnGateOk)
@@ -616,8 +718,14 @@ app.post('/functions/v1/constantine-sync-provision', (c) => handleConstantineSyn
 app.post('/functions/v1/constantine-sync-run', (c) => handleConstantineSyncRun(c));
 
 // Settlement (Hesaplaşma) — CONSTANTINE teknesi için ortak hesap kitap
-app.post('/functions/v1/settlement-snapshot', (c) => handleSettlementSnapshot(c));
-app.post('/functions/v1/settlement-transfer', (c) => handleSettlementTransfer(c));
+// SPEC-FIN §9 / PARCA-F6 §4.8: FIN_PARTNERSHIP açıkken aynı yollar tekne parametreli işleyicilere bağlanır (rota listesi aynı).
+if (FIN.partnership) {
+  app.post('/functions/v1/settlement-snapshot', (c) => handlePartnershipSnapshot(c));
+  app.post('/functions/v1/settlement-transfer', (c) => handlePartnershipTransfer(c));
+} else {
+  app.post('/functions/v1/settlement-snapshot', (c) => handleSettlementSnapshot(c));
+  app.post('/functions/v1/settlement-transfer', (c) => handleSettlementTransfer(c));
+}
 app.delete('/functions/v1/settlement-transfer/:id', (c) => handleSettlementTransferDelete(c));
 
 // Test mail at — auth'la korumalı, sadece super_admin
@@ -630,6 +738,29 @@ app.post('/functions/v1/email-test', async (c) => {
   const result = await sendTestEmail(to);
   return c.json(result, result.status === 'queued' ? 200 : 500);
 });
+
+// SPEC-OWNER §4.4 "kayıt sırası": owner rotaları yakalayıcılardan ÖNCE (sonra kaydedilirse 404 function_not_found).
+if (OWNER) registerOwnerRoutes(app);
+// SPEC-FIN §2.3: fin rotaları da yakalayıcılardan ÖNCE ve yalnız en az bir FIN_* açıkken.
+if (FIN.any) registerFinRoutes(app, { flags: FIN, owner: OWNER });
+// SPEC-FIN §2.7 / PARCA-1 §4.5: açılışta bir kez drift sayısı (beklemeden; süreç durmaz).
+if (FIN.ledger) {
+  void Promise.resolve(sql`SELECT count(*)::int AS n FROM fin.drift()`).then(
+    (r) => {
+      const n = Number(r[0]?.n ?? 0);
+      if (n > 0) console.error(`[fin] drift=${n} (fin/reconcile; bu rezervasyonlarda collect/reverse 409 reconcile_required)`);
+      else console.log('[fin] drift=0');
+    },
+    () => console.error('[fin] 0029 uygulanmamış; fin uçları 503 döner'),
+  );
+}
+// PARCA-F6 §4.8: açılışta bir kez 0037 kontrolü (beklemeden; kapalıyken sorgu yok).
+if (FIN.partnership) {
+  void Promise.resolve(sql`SELECT to_regclass('fin.partnership') IS NOT NULL AS ok`).then(
+    (r) => (r[0]?.ok === true ? console.log('[fin] partnership=on') : console.error('[fin] FIN_PARTNERSHIP=on ama 0037 uygulanmamış → sabit kod yolu')),
+    () => console.error('[fin] partnership kontrolü başarısız'),
+  );
+}
 
 // Bilinmeyen /functions/v1/<fn> → temiz 404
 app.all('/functions/v1/:fn', (c) => c.json({

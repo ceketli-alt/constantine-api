@@ -51,7 +51,7 @@ export const GATE_TABLE: Readonly<Record<string, GateRow>> = {
   profiles:            { cls: 'P', cells: ALL4('RU') },
   notifications:       { cls: 'P', cells: ALL4('RU') },   // I yalnız tetik/sunucu
   time_off:            { cls: 'P', cells: ALL4('RIU') },
-  activity_events:     { cls: 'P', cells: { partner: 'RI', accountant: 'R', captain: 'R', crew: 'R' } },
+  activity_events:     { cls: 'P', cells: { partner: 'RIU', accountant: 'R', captain: 'R', crew: 'R' } }, // U: 0023 (yalnız satış olayı; metadata.completed_at / lead'e target_id, guard v3)
   user_badges:         { cls: 'P', cells: ALL4('R') },
   user_active_minutes: { cls: 'P', cells: ALL4('R') },
   // [P] ortak, acente, ayar (10)
@@ -77,6 +77,8 @@ export const GATE_TABLE: Readonly<Record<string, GateRow>> = {
     'partner_transactions', 'digest_send_log', 'wp_webhook_log',
   ].map((t) => [t, { cls: 'SA', cells: {} } as GateRow])),
   deleted_records: { cls: 'SA', cells: {} }, // eski checkTableAccess önce çalışır: SA R, yazma kimseye yok (bugünkü davranış, M)
+  activity_event_transfers: { cls: 'SA', cells: {} }, // 0023 (2 Ara, SEC-1): partner lead aktarımı denetim kaydı; crm_rest grant'i yok
+  crm_owner: { cls: 'SA', cells: {} }, // SPEC-OWNER 0024: sahip kaydı; SA kapıdan geçer, DB'de kimsenin grant'i yok (400/403)
   // View'lar (14). Non-SA için yalnız R; SA'ya IUD kapıda açık, DB reddeder
   public_boats:            { cls: 'P', cells: { ...ALL4('R'), other: 'R' } },
   bookings_cross_calendar: { cls: 'P', cells: ALL4('R') },  // SA'ya 0 satır döner (beklenen)
@@ -104,7 +106,7 @@ export const GATE_VIEWS: ReadonlySet<string> = new Set([
 export const GATE_TRANSITION: Readonly<Record<string, Partial<Record<GateRole, 'D' | 'U'>>>> = {
   leads: { partner: 'D' }, deals: { partner: 'D' }, campaigns: { partner: 'D' }, email_templates: { partner: 'D' },
   unsubscribes: { partner: 'D' }, sales_goals: { partner: 'D' }, user_saved_filters: { partner: 'D' },
-  activity_events: { partner: 'U' },   // sales/lib/activityLog.ts:504 (takip tamamlama), leads.ts:611 (birleştirme)
+  // activity_events partner U: SPEC-P7 v4 — Mert 1 Ara 2026 soru 1 "ok" → kalıcı hücre (GATE_TABLE) + 0023.
 };
 
 let warnedTransition = '';

@@ -18,6 +18,7 @@
 import type { Context } from 'hono';
 import crypto from 'node:crypto';
 import { sql } from './db.js';
+import { asOrigin } from './owner/origin.js';
 
 // Her Resend hesabının KENDİ svix imza secret'ı var (cy.online + boat + yacht warmup hesapları).
 // Gelen webhook'ta hangi hesaptan geldiği bilgisi yok → imza tüm secret'lara karşı denenir.
@@ -184,23 +185,24 @@ export async function handleResendWebhook(c: Context): Promise<Response> {
         const suppressIdentifier: string = leadRows[0]?.primary_contact_email ?? recipientEmail;
 
         // 1. Suppression registry (idempotent — UNIQUE(channel, identifier))
-        await sql`
+        // SPEC-OWNER §4.4 Sınıf C (OWNER_LAYER=on: köken 'ext:email-webhook'; kapalıyken global sql, bit-aynı)
+        await asOrigin('ext:email-webhook', null, (db) => db`
           INSERT INTO unsubscribes (channel, identifier, reason, source)
           VALUES ('email', ${suppressIdentifier}, ${reason}, 'resend_webhook')
           ON CONFLICT (channel, identifier) DO NOTHING
-        `;
+        `);
 
         // 2. Lead'i opt-out işaretle (bir daha campaign'e enroll olmasın) + 3. takipleri durdur
         if (leadRows[0]?.id) {
           const leadId: string = leadRows[0].id;
-          await sql`
+          await asOrigin('ext:email-webhook', null, (db) => db`
             UPDATE leads
             SET status = 'opted_out',
                 opted_out_at = COALESCE(opted_out_at, now()),
                 opted_out_channel = 'email',
                 opted_out_reason = ${reason}
             WHERE id = ${leadId}
-          `;
+          `);
           await sql`
             UPDATE campaign_targets
             SET status = 'opted_out', next_followup_at = NULL

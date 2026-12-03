@@ -18,9 +18,13 @@
 #     çalışır: PG root'u reddeder, ayrı bir OS kullanıcısı da açılmaz. Dosyalar diskte root'a ait kalır.
 #   - Canlıdan YALNIZ şema alınır: `sudo -u postgres pg_dump --schema-only -d constantine`
 #     (veri yok, PII yok; salt okuma). Dosya: $RLS_TESTDB_DIR/schema.sql. 0019 ve 0020 canlıda
-#     uygulandığı için dökümde vardır; kurulum sonunda app_guard_version() = 2 ve 0020 nesneleri doğrulanır.
+#     uygulandığı için dökümde vardır; kurulum sonunda app_guard_version() = 2 (0023 testleri sonrası 3) ve 0020 nesneleri doğrulanır.
 #   - Roller: constantine_user (LOGIN, BYPASSRLS, DB sahibi, rastgele parola), crm_rest (NOLOGIN,
-#     constantine_user üyesi), authenticated / anon / service_role (NOLOGIN; dökümdeki GRANT'ler için).
+#     constantine_user üyesi), authenticated / anon / service_role (NOLOGIN; dökümdeki GRANT'ler için),
+#     crm_audit (NOLOGIN, NOINHERIT, BYPASSRLS, üyesiz; SPEC-OWNER 0024).
+#   - Sahip katmanı (SPEC-OWNER 0024–0027) her kurulumda fikstürlerden sonra uygulanır (dökümde nesneler olsa da yapılandırma
+#     satırları yoktur); 0028 KVKK yoksa uygulanır; crm_owner BOŞ kalır
+#     (testler kendi sahip satırını ekler/siler).
 #   - Sentetik fikstürler (rastgele uuid, sahte ad, @example.invalid): SA, partner (2 tekne: CONSTANTINE +
 #     FX-ALPHA), accountant, captain, crew, profili captain + partner ataması (FX-BETA), pasif kişi, member.
 #     CONSTANTINE teknesinin id'si settlement.ts'teki sabittir. Testler kişileri e-postayla bulur.
@@ -122,6 +126,8 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
+  -- SPEC-OWNER §10 (R11): 0024 canlıya alınınca döküm crm_audit sahipliği içerir; rol yoksa yükleme durur.
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'crm_audit') THEN CREATE ROLE crm_audit NOLOGIN NOINHERIT BYPASSRLS; END IF;
 END $$;
 ALTER ROLE constantine_user LOGIN BYPASSRLS PASSWORD :'pw';
 GRANT crm_rest TO constantine_user;
@@ -187,6 +193,45 @@ COMMIT;
 EOF
 }
 
+# SPEC-OWNER §11: sahip katmanı migration'ları (0024–0027) dökümde yoksa süper kullanıcıyla uygulanır
+# (rol, şema sahipliği ve olay tetikleyicisi süper kullanıcı ister). Fikstürlerden SONRA: fikstür yazmaları geçmişe girmez.
+# Sürüm 10: 0028 (KVKK) açılışa dahil değil ama testler onu da sınar: 0027'den sonra ayrıca uygulanır.
+apply_owner_migrations() {
+  local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
+  # 2 Ara 2026: sahip katmanı canlıda → şema dökümü nesneleri taşır ama yapılandırma SATIRLARINI (audit.tracked_table,
+  # audit.guarded_object, ...) taşımaz (--schema-only). Bu yüzden 0024–0027 her kurulumda yeniden uygulanır (tekrar
+  # çalıştırılabilir; up×2 testli). Veri dökümü alınmaz: audit.change kişisel veri içerir.
+  echo "[testdb] sahip katmanı migration'ları (0024–0027; yapılandırma satırları için her kurulumda)"
+  for f in 0024_owner_identity 0025_audit_core 0026_owner_guards 0027_owner_undo; do
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/$f.sql" >/dev/null
+  done
+  # 3 Ara 2026: finans F1 (0029/0030) canlıda → dökümde fin nesneleri var ama yapılandırma satırları yok (tracked_table,
+  # guarded_object). Testler fin katmanını KENDİSİ kurar/kaldırır (fin-pg-helpers) ve fin'siz tabana göre yazıldı:
+  # döküm fin taşıyorsa önce 0030 down, sonra 0029 down ile fin'siz tabana dönülür (şema dökümünde satır yok → güvenli).
+  # F6 (0037) canlıya alınınca döküm ortaklık tablolarını / partner_transactions.boat_id'yi taşır: 0029 down 0037'yi
+  # görünce durduğu için ÖNCE 0037 down (fin_drop_ok=1: dökümde satır yok). F1'den bağımsız (F6 F1'siz de kurulabilir).
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.partnership') IS NOT NULL OR to_regclass('fin.settlement_rule') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.partner_transactions'::regclass AND attname = 'boat_id' AND NOT attisdropped)")" = t ]; then
+    echo "[testdb] dökümde ortaklık katmanı (0037) var → ortaklıksız tabana dönülüyor (0037 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0037_fin_partnership.down.sql" >/dev/null
+  fi
+  # F3 (0032/0033) canlıya çıkınca döküm fin.conflict_* de taşır: önce 0033 down + 0032 down (döküm yalnız şema, satır yok →
+  # fin_drop_ok güvenli), sonra F1 dalı. 0029 down F3 kuruluyken durur (PARCA-F3 §9 S-17).
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.conflict_setting') IS NOT NULL")" = t ]; then
+    echo "[testdb] dökümde F3 çakışma katmanı var → kaldırılıyor (0033 down, 0032 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0033_fin_conflict_on.down.sql" >/dev/null
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0032_fin_conflict.down.sql" >/dev/null
+  fi
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.movement') IS NOT NULL")" = t ]; then
+    echo "[testdb] dökümde fin katmanı var → fin'siz tabana dönülüyor (0030 down, 0029 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0030_fin_ledger_on.down.sql" >/dev/null
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0029_fin_ledger.down.sql" >/dev/null
+  fi
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') IS NOT NULL")" != t ]; then
+    echo "[testdb] KVKK migration'ı (0028; açılışa dahil değil)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0028_kvkk.sql" >/dev/null
+  fi
+}
+
 verify_schema() {
   local out
   out=$(psql_su -d "$DB" -At <<'EOF'
@@ -196,11 +241,15 @@ SELECT 'rpc_check_fn=' || count(*) FROM pg_proc WHERE proname = 'app_rpc_check';
 SELECT 'crm_rest_policies=' || count(*) FROM pg_policies WHERE 'crm_rest' = ANY(roles);
 SELECT 'fixture_users=' || count(*) FROM auth.users WHERE email LIKE 'fx-%@example.invalid';
 SELECT 'constantine_boat=' || count(*) FROM public.boats WHERE id = '222a10f8-6d66-41ec-9162-198d26d84cde';
+SELECT 'audit_triggers=' || count(*) FROM pg_trigger WHERE tgname = 'zz_audit_change';
+SELECT 'owner_rows=' || count(*) FROM public.crm_owner;
+SELECT 'kvkk_0028=' || (to_regprocedure('audit.kvkk_redact(text,uuid,boolean,boolean,text)') IS NOT NULL);
 EOF
 )
   echo "$out" | sed 's/^/[testdb]   /'
   if echo "$out" | grep -q "sysid=$LIVE_SYSID"; then echo "[testdb] HATA: canlı küme!" >&2; exit 1; fi
-  echo "$out" | grep -q '^guard_version=2$' || { echo "[testdb] HATA: 0019/0020 guard sürümü 2 değil" >&2; exit 1; }
+  # 2 = canlı döküm (0019+0020); 3 = testler 0023'ü uyguladıktan sonra (rls-0023-pg / rls-pg-integration)
+  echo "$out" | grep -qE '^guard_version=(2|3)$' || { echo "[testdb] HATA: 0019/0020 guard sürümü 2 (ya da 0023 ile 3) değil" >&2; exit 1; }
   echo "$out" | grep -q '^rpc_check_fn=1$' || { echo "[testdb] HATA: 0020 app_rpc_check yok" >&2; exit 1; }
 }
 
@@ -211,6 +260,7 @@ url() { echo "postgres://constantine_user:$(cat "$PWFILE")@127.0.0.1:$PORT/$DB";
 setup() {
   do_init; do_start; ensure_roles
   if ! db_exists; then create_db; load_fixtures; fi
+  apply_owner_migrations
   verify_schema
   echo "[testdb] hazır. URL: \$(src/__tests__/rls-testdb-setup.sh url)"
 }

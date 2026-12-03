@@ -94,7 +94,7 @@ vi.mock('../db.js', () => {
 
 import {
   fnAuthz, decideFn, resolveFnRule, fnKeyFromPath, FN_RULES, CONSTANTINE_BOAT_ID, parseFnCheckMode,
-  reportFnGate, resetFnGateState, fnGateBypassesJwt, normalizeUuid, getFnGateStats, type FnRule,
+  reportFnGate, resetFnGateState, fnGateBypassesJwt, normalizeUuid, getFnGateStats, settlementGateInput, type FnRule,
 } from '../fn-authz.js';
 import { getIdentity, reportIdentityError } from '../rls-identity.js';
 
@@ -934,5 +934,30 @@ describe('reportFnGate: biçim, PII, dedupe', () => {
     expect(raw).not.toContain('Gizli');
     expect(raw).not.toContain('@');
     expect(raw).not.toMatch(/çağrılamaz/);
+  });
+});
+
+describe('F6 hesaplaşma kapısı istenen tekneye bakar (PARCA-F6 §4.7, T-4)', () => {
+  const id = (u: string) => H.state.ids.get(u)!;
+  it('decideFn settlementBoat: teknede ataması yok → settlement_boat; var → allow; girdi yok → bugünkü karar', () => {
+    expect(decideFn('settlement', id(U.settle), { settlementBoat: BOAT_A })).toEqual({ allow: false, constraint: 'crm_gate_fn_settlement_boat' });
+    expect(decideFn('settlement', id(U.settleNoBoat), { settlementBoat: BOAT_A })).toEqual({ allow: true });
+    expect(decideFn('settlement', id(U.settle), { settlementBoat: CONSTANTINE_BOAT_ID })).toEqual({ allow: true });
+    expect(decideFn('settlement', id(U.settle), {})).toEqual(decideFn('settlement', id(U.settle)));
+    expect(decideFn('settlement', id(U.settleNoBoat), {})).toEqual({ allow: false, constraint: 'crm_gate_fn_settlement_boat' });
+    expect(decideFn('settlement', id(U.partner), { settlementBoat: BOAT_A })).toEqual({ allow: false, constraint: 'crm_gate_fn_settlement_flag' });
+    expect(decideFn('settlement', id(U.sa), { settlementBoat: BOAT_B }).allow).toBe(true);
+  });
+  it('settlementGateInput: yok → {}; bozuk → skip; uuid → küçük harf', () => {
+    expect(settlementGateInput(null)).toEqual({});
+    expect(settlementGateInput('xyz')).toBe('skip');
+    expect(settlementGateInput('')).toBe('skip');
+    expect(settlementGateInput(BOAT_A.toUpperCase())).toEqual({ settlementBoat: BOAT_A });
+  });
+  it('bayrak kapalıyken (bu dosyanın süreci) ?boat= kapı kararını değiştirmez: CONSTANTINE ataması esas', async () => {
+    setEnv({ RLS_FN_CHECKS: 'shadow' });
+    const { app } = buildApp();
+    expect((await call(app, 'POST', `/functions/v1/settlement-snapshot?boat=${BOAT_A}`, { user: U.settleNoBoat, body: {} })).status).toBe(200);
+    expect(shadowLines().map((l) => l.error.constraint)).toEqual(['crm_gate_fn_settlement_boat']);
   });
 });

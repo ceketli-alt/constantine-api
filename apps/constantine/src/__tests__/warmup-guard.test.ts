@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { duraklatmaKarari, MIN_ORAN_HACMI, MUTLAK_BOUNCE_SINIRI } from '../warmup-guard.js';
+import { duraklatmaKarari, frenBounceSayilirMi, MIN_ORAN_HACMI, MUTLAK_BOUNCE_SINIRI } from '../warmup-guard.js';
 
 describe('warmup duraklatma karari', () => {
   it('asgari hacmin ALTINDA tek bounce durdurmaz (26 Agu: 1C 5 gonderimde 1 bounce ile duruyordu)', () => {
@@ -56,5 +56,45 @@ describe('warmup duraklatma karari', () => {
   it('bounce ve sikayet birlikteyse bounce once degerlendirilir', () => {
     const k = duraklatmaKarari(40, 5, 1);
     expect(k.durdur && k.sebep).toBe('bounce_threshold');
+  });
+});
+
+describe('frene sayilan bounce (Mert 2 Ara 2026: yalniz kalici)', () => {
+  const resend = (type: unknown) => ({ type: 'email.bounced', data: { bounce: { type, message: 'x' } } });
+
+  it('Transient sayilmaz (kutu dolu, icerik reddi, gecici hata)', () => {
+    expect(frenBounceSayilirMi(resend('Transient'))).toBe(false);
+    expect(frenBounceSayilirMi(resend(' transient '))).toBe(false);
+  });
+
+  it('Permanent ve Undetermined sayilir', () => {
+    expect(frenBounceSayilirMi(resend('Permanent'))).toBe(true);
+    expect(frenBounceSayilirMi(resend('Undetermined'))).toBe(true);
+  });
+
+  it('tur bilgisi yoksa / okunamiyorsa temkinli davranip sayar', () => {
+    expect(frenBounceSayilirMi(null)).toBe(true);
+    expect(frenBounceSayilirMi(undefined)).toBe(true);
+    expect(frenBounceSayilirMi({})).toBe(true);
+    expect(frenBounceSayilirMi({ data: {} })).toBe(true);
+    expect(frenBounceSayilirMi(resend(42))).toBe(true);
+    expect(frenBounceSayilirMi('{bozuk')).toBe(true);
+  });
+
+  it('metin olarak saklanmis govdeyi de okur', () => {
+    expect(frenBounceSayilirMi(JSON.stringify(resend('Transient')))).toBe(false);
+    expect(frenBounceSayilirMi(JSON.stringify(resend('Permanent')))).toBe(true);
+  });
+
+  it('1 Ara vakasi: 88 gonderim, 1 kalici + 5 gecici → artik durdurmaz; eskiden 6/88 durdururdu', () => {
+    const olaylar = [resend('Permanent'), ...Array.from({ length: 5 }, () => resend('Transient'))];
+    const sayilan = olaylar.filter(frenBounceSayilirMi).length;
+    expect(sayilan).toBe(1);
+    expect(duraklatmaKarari(88, sayilan, 0)).toEqual({ durdur: false });
+    expect(duraklatmaKarari(88, olaylar.length, 0).durdur).toBe(true);
+  });
+
+  it('kalici bounce sayisi esigi asarsa fren yine calisir (5/88)', () => {
+    expect(duraklatmaKarari(88, 5, 0).durdur).toBe(true);
   });
 });

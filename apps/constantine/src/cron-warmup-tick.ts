@@ -7,7 +7,7 @@
  *  1. Aktif warmup_state'leri çek (campaigns.warmup_enabled=true, status='running')
  *  2. Her state için:
  *     a. sent_today = 0 reset
- *     b. bounce/complaint son 24h sayım
+ *     b. bounce/complaint son 24h sayım — bounce'ta yalnız kalıcı olanlar (Resend 'Transient' sayılmaz, Mert 2 Ara 2026)
  *     c. bounce: >=20 gönderimde oran >%5 → pause 24h; <20 gönderimde mutlak >=3 bounce → pause 24h
  *        (asgari hacim tabanı: 5 örnekten oran hesaplanmaz — Mert kararı 26 Ağu 2026)
  *     d. complaint: 24 saatte >=2 sikayet VE oran >%0,3 → pause 24h (Mert 21 Eki 2026)
@@ -19,7 +19,7 @@ import type { Context } from 'hono';
 import { sql } from './db.js';
 
 // Duraklatma karari saf fonksiyonda (test edilebilsin diye): src/warmup-guard.ts
-import { duraklatmaKarari } from './warmup-guard.js';
+import { duraklatmaKarari, frenBounceSayilirMi } from './warmup-guard.js';
 
 export function capForDay(day: number, mailboxes = 2): number {
   // COLD B2B OUTREACH ramp. Güvenli soğuk tavan KUTU BAŞINA ~25/gün; kampanya tavanı = kutu başı
@@ -82,8 +82,9 @@ export async function runWarmupTick(): Promise<WarmupTickResult> {
       const sentLast24h: number = Number(state.sent_today ?? 0);
 
       // 2b. Bounce + complaint sayım (email_events JOIN email_messages.campaign_id)
+      // Yalniz kalici bounce freni tetikler (Mert 2 Ara 2026) — ayrim saf fonksiyonda: frenBounceSayilirMi
       const bounceRows = await sql`
-        SELECT count(*)::int AS n
+        SELECT ev.raw_payload
         FROM email_events ev
         INNER JOIN email_messages m ON m.id = ev.message_id
         WHERE ev.event_type = 'bounced'
@@ -98,9 +99,15 @@ export async function runWarmupTick(): Promise<WarmupTickResult> {
           AND m.campaign_id = ${campaignId}
           AND ev.occurred_at >= ${since24hIso}
       `;
-      const bounceCount: number = bounceRows[0]?.n ?? 0;
+      // bounceCount = TUM bounce (pano/rapor alani bounce_count_24h eskisi gibi toplami tutar);
+      // frenBounce = yalniz kalici — duraklatma KARARI buna bakar.
+      const bounceCount: number = bounceRows.length;
+      const frenBounce: number = bounceRows.filter((r: any) => frenBounceSayilirMi(r.raw_payload)).length;
+      if (bounceCount > frenBounce) {
+        console.log(`[cron-warmup] ${campaignId}: son 24 saatte ${bounceCount - frenBounce} gecici bounce frene sayilmadi (kalici ${frenBounce}/${bounceCount})`);
+      }
       const complaintCount: number = complaintRows[0]?.n ?? 0;
-      const karar = duraklatmaKarari(sentLast24h, bounceCount, complaintCount);
+      const karar = duraklatmaKarari(sentLast24h, frenBounce, complaintCount);
       // loglama icin oranlar (karar artik saf fonksiyonda veriliyor)
       const bounceRate = sentLast24h > 0 ? bounceCount / sentLast24h : 0;
       const complaintRate = sentLast24h > 0 ? complaintCount / sentLast24h : 0;
@@ -181,6 +188,8 @@ export async function runWarmupTick(): Promise<WarmupTickResult> {
                 ${sql.json({
                   reason: newPausedReason,
                   bounce_rate: Number(bounceRate.toFixed(4)),
+                  kalici_bounce: frenBounce,
+                  toplam_bounce: bounceCount,
                   complaint_rate: Number(complaintRate.toFixed(4)),
                   paused_until: newPausedUntil?.toISOString() ?? null,
                 })}
