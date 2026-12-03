@@ -329,7 +329,51 @@ export async function runRecurringTick(): Promise<{ ok: true; tasks?: number; ex
   return { ok: true, tasks, expenses };
 }
 
-export function startCronScheduler(opts: { finFx?: boolean } = {}): void {
+// ─────────────────────────────────────────────────────────────────────────────
+// F8 (PARCA-F8 §5.9): hatırlatıcılar — yalnız FIN_CUTOVER_DATE açıkken. fin.remind_* (0040) kalan tutarı hareketten okur ve
+// YALNIZ uygulama içi bildirim yazar (public.notify_unique). Asla throw etmez; log yalnız sayı.
+// ─────────────────────────────────────────────────────────────────────────────
+let cutoverDailyTask: ScheduledTask | null = null;
+let cutoverAlertTask: ScheduledTask | null = null;
+let cutoverMissingLogged = false;
+
+async function cutoverInstalled(): Promise<boolean> {
+  const [r] = await sql`SELECT to_regprocedure('fin.remind_outstanding(date,boolean,date)') IS NOT NULL AS ok`;
+  if (r?.ok === true) return true;
+  if (!cutoverMissingLogged) { cutoverMissingLogged = true; console.error('[fin] reminders: 0040 uygulanmamış'); }
+  return false;
+}
+
+/** Günlük (09:00 İstanbul): kapora bekleniyor + tahsil edilmemiş kalan. */
+export async function runCutoverReminders(cutover: string): Promise<{ kapora: number; outstanding: number } | null> {
+  try {
+    if (!(await cutoverInstalled())) return null;
+    const [r] = await sql`SELECT fin.remind_unpaid_kapora(${cutover}::date, false) AS k, fin.remind_outstanding(${cutover}::date, false) AS o`;
+    const kapora = Number((r?.k as any)?.inserted ?? 0);
+    const outstanding = Number((r?.o as any)?.inserted ?? 0);
+    if (kapora + outstanding > 0) console.log(`[fin] reminders kapora=${kapora} outstanding=${outstanding}`);
+    return { kapora, outstanding };
+  } catch (e: any) {
+    console.error(`[fin] reminders error code=${String(e?.code ?? 'unknown').slice(0, 5)}`);
+    return null;
+  }
+}
+
+/** 5 dakikada bir: tur başı / bitişe yakın bakiye uyarısı. */
+export async function runCutoverAlerts(cutover: string): Promise<number | null> {
+  try {
+    if (!(await cutoverInstalled())) return null;
+    const [r] = await sql`SELECT fin.remind_collection_alerts(${cutover}::date, false) AS a`;
+    const n = Number((r?.a as any)?.inserted ?? 0);
+    if (n > 0) console.log(`[fin] reminders alerts=${n}`);
+    return n;
+  } catch (e: any) {
+    console.error(`[fin] reminders alerts error code=${String(e?.code ?? 'unknown').slice(0, 5)}`);
+    return null;
+  }
+}
+
+export function startCronScheduler(opts: { finFx?: boolean; finCutover?: string | null } = {}): void {
   if (warmupTask || scoresTask) {
     console.warn('[cron-scheduler] already started');
     return;
@@ -426,6 +470,21 @@ export function startCronScheduler(opts: { finFx?: boolean } = {}): void {
     console.log('  - fx-morning (TCMB kur): cron("0 10 * * *", Europe/Istanbul)');
     console.log('  - fx-afternoon (TCMB kur): cron("45 15 * * *", Europe/Istanbul)');
   }
+
+  // SPEC-FIN F8 (cutover-reminders): yalnız FIN_CUTOVER_DATE açık (kapalıyken bu blok yok: iş, log satırı yok).
+  // sales.cron_enabled'a bağlı değil (F5 TCMB işi deseni). Yalnız uygulama içi bildirim.
+  if (typeof opts.finCutover === 'string' && opts.finCutover !== '') {
+    const C = opts.finCutover;
+    cutoverDailyTask = cron.schedule('0 9 * * *', () => {
+      runCutoverReminders(C).catch(() => console.error('[fin] reminders unhandled'));
+    }, { timezone: 'Europe/Istanbul' });
+    cutoverAlertTask = cron.schedule('*/5 * * * *', () => {
+      runCutoverAlerts(C).catch(() => console.error('[fin] reminders alerts unhandled'));
+    }, { timezone: 'Europe/Istanbul' });
+    console.log('  - fin-reminders (kapora + kalan): cron("0 9 * * *", Europe/Istanbul)');
+    console.log('  - fin-reminders (tur uyarısı): cron("*/5 * * * *", Europe/Istanbul)');
+  }
+  // cutover-reminders sonu
 }
 
 export function stopCronScheduler(): void {
@@ -443,5 +502,7 @@ export function stopCronScheduler(): void {
   if (fxMorningTask) { fxMorningTask.stop(); fxMorningTask = null; }
   if (fxAfternoonTask) { fxAfternoonTask.stop(); fxAfternoonTask = null; }
   if (fxStartupTimer) { clearTimeout(fxStartupTimer); fxStartupTimer = null; }
+  if (cutoverDailyTask) { cutoverDailyTask.stop(); cutoverDailyTask = null; }
+  if (cutoverAlertTask) { cutoverAlertTask.stop(); cutoverAlertTask = null; }
   console.log('[cron-scheduler] stopped');
 }
