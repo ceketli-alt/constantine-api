@@ -1011,12 +1011,13 @@ begin
 end $$;
 
 -- Bekleyen eski düzeltmeyi "superseded" yapıp yeni talep açar (birikmez, A2).
+-- Talep eden = sayımı açan (iki taraflı sayımın onaylayanı düzeltmeyi onaylayabilsin); geçersiz kılan = sayımı onaylayan.
 create or replace function fin._kasa_adjust_new(p_account uuid, p_target bigint, p_base bigint, p_source text, p_count uuid,
-                                                p_reason text, p_uid uuid, p_key uuid, p_late int) returns fin.adjust_request
+                                                p_reason text, p_uid uuid, p_key uuid, p_late int, p_by uuid) returns fin.adjust_request
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare r fin.adjust_request;
 begin
-  update fin.adjust_request x set status = 'superseded', decided_by = p_uid, decided_at = now(),
+  update fin.adjust_request x set status = 'superseded', decided_by = p_by, decided_at = now(),
          decision_note = 'Yeni sayımla geçersiz'
    where x.account_id = p_account and x.status = 'pending';
   insert into fin.adjust_request(account_id, target_minor, base_balance_minor, delta_minor, source, count_id, reason, late_entries,
@@ -1089,9 +1090,9 @@ begin
     for k, l in select e.k, e.l from jsonb_each(c.lines) e(k, l) order by e.k loop
       if (l ->> 'counted')::bigint <> (l ->> 'expected')::bigint then
         r := fin._kasa_adjust_new((l ->> 'account_id')::uuid, (l ->> 'counted')::bigint, (l ->> 'expected')::bigint, 'count', c.id,
-               'Sayım farkı' || coalesce(' · ' || c.note, ''), v_uid,
+               'Sayım farkı' || coalesce(' · ' || c.note, ''), c.counted_by,
                public.uuid_generate_v5(fin._ns(), 'count-adj:' || c.id::text || ':' || k),
-               fin._kasa_late((l ->> 'account_id')::uuid, c.counted_at));
+               fin._kasa_late((l ->> 'account_id')::uuid, c.counted_at), v_uid);
         v_adj := v_adj || r.id;
         v_out := v_out || jsonb_build_array(to_jsonb(r));
       end if;
