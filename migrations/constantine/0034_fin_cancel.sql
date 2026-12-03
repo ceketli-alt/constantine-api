@@ -21,6 +21,13 @@
 --      sahip geri alması aynı iadeyi iki kez yazdırabilirdi. İş düzeyinde düzeltme "Geri al" ya da yeni talep);
 --      0034 nesneleri ADLA audit.guarded_object'e (0029/0032/0037 fonksiyonlarına '0034' basılmaz; yalnız
 --      fin._counted_kinds() damgası '0034' olur, down '0029'a döndürür).
+--   6  F5 (0036) ile birleşim (iki migration her iki sırada kurulur; PARCA-F5 §3.4 ortak sözleşme):
+--      tür listeleri kurulu listeden birleşir, movement_kind_rules açık biçim + movement_kind_rules_cancel;
+--      S_cash para üstünü ('change') düşer; TCMB / elle kurlu döviz tahsilatının iadesi tahsilatın PARA BİRİMİNDE ve ASIL
+--      KURUYLA yazılır (kur alanları kopya, tutar aslının oranıyla; fin._cx_src_amount) — F1 satırının iadesi rezervasyon
+--      para biriminde kalır; iadesiz kapora her zaman rezervasyon para birimi ve rezervasyon kuru (hesaplaşma kuru, spec §8.2);
+--      "kayıt hatası" ters kaydı 0036 kuruluysa fin.reverse_fx ile (bacaklı grup bütün olarak; dağıtılmış bahşişte
+--      escrow_would_go_negative). Kart farkı ve bahşiş bacakları iadeye girmez (S dışı).
 -- Hata: bekçi 42501 + constraint crm_guard_fin_*; iş kuralı P0001 + message = kod; bulunamadı P0002 (API mapFinDbError).
 -- Milat: iadesiz kapora hesaplaşmaya ve rapor kartına yalnız tur tarihi >= fin._cx_milat() (2026-12-01) olan
 --   rezervasyonlarda girer; milat öncesi paralı iptali yalnız yönetici onaylar.
