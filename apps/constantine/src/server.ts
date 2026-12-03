@@ -782,6 +782,25 @@ if (FIN.fx) {
   );
 }
 
+// PARCA-F7 §5.6: açılışta bir kez 0038 kontrolü + kasa eşitleme sayısı (beklemeden; kapalıyken sorgu ve log yok).
+if (FIN.kasa) {
+  void Promise.resolve(sql`SELECT to_regclass('fin.account') IS NOT NULL AS ok`).then(
+    (r) => {
+      if (r[0]?.ok !== true) { console.error('[fin] FIN_KASA=on ama 0038 uygulanmamış → kasa uçları 503'); return; }
+      console.log('[fin] kasa=on');
+      return Promise.resolve(sql`SELECT fin.kasa_drift() AS n`).then(
+        (d) => {
+          const n = Number(d[0]?.n ?? 0);
+          if (n > 0) console.error(`[fin] kasa_drift=${n} (fin/kasa/reconcile)`);
+          else console.log('[fin] kasa_drift=0');
+        },
+        () => console.error('[fin] kasa_drift kontrolü başarısız'),
+      );
+    },
+    () => console.error('[fin] kasa kontrolü başarısız'),
+  );
+}
+
 // Bilinmeyen /functions/v1/<fn> → temiz 404
 app.all('/functions/v1/:fn', (c) => c.json({
   error: 'function_not_found',

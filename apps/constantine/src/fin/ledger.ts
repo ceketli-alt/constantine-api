@@ -18,6 +18,9 @@ export const KINDS = ['collection', 'legacy_deposit', 'legacy_paid', 'legacy_adj
 export const CANCEL_KINDS = ['refund', 'forfeit'] as const;
 /** F5 (PARCA-F5 §5.5): FIN_FX açıkken Hareketler süzgecinde ek türler. */
 export const KINDS_FX = [...KINDS, 'tip', 'tip_payout', 'change', 'card_fee'] as const;
+/** F7 (PARCA-F7 §5.2): FIN_KASA açıkken (kasa ⇒ fx) Hareketler süzgecinde ek kasa türleri. */
+export const KASA_KINDS = ['transfer', 'exchange', 'handover', 'adjust', 'expense_payment'] as const;
+export const KINDS_KASA = [...KINDS_FX, ...KASA_KINDS] as const;
 /** F5: herhangi bir ISO kodu (hangi kodların açık olduğu DB'de: fin.currency). */
 export const CURRENCY_RE = /^[A-Z]{3}$/;
 const MANUAL_RATE_RE = /^\d{1,6}(\.\d{1,6})?$/;

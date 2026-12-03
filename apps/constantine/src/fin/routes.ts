@@ -16,7 +16,7 @@ import type { FinFlags } from './flags.js';
 import { mapFinDbError } from './errors.js';
 import { movementsCsv, type FinCsvRow } from './csv.js';
 import {
-  parseCollect, parseReverse, parseAgency, parseClose, parseAdopt, parseMovementsQuery, parseCollectFx, KINDS_FX, type Parsed,
+  parseCollect, parseReverse, parseAgency, parseClose, parseAdopt, parseMovementsQuery, parseCollectFx, KINDS_FX, KINDS_KASA, type Parsed,
 } from './ledger.js';
 import { parseCheck, parseOverride, parseSetting, parseConflictsQuery, parseResolve } from './conflict.js';
 import { UUID_RE } from '../owner/flag.js';
@@ -27,6 +27,7 @@ import {
 } from './cancel.js';
 import { syncBookingCalendar } from '../owner/calendar.js';
 import { registerFxRoutes } from './fx.js';
+import { registerKasaRoutes } from './kasa.js';
 
 export const FIN_PREFIX = '/functions/v1/fin';
 
@@ -147,11 +148,18 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
       // F1 metni bayraklar kapalıyken aynen; F3/F6 açıkken kendi kurulum sütunlarıyla (PARCA-F3 §5, PARCA-F6 §4.4).
       // F4: FIN_CANCEL açıkken tek ek dal (sabit parçalardan kurulan metin; kapalıyken 4 dal birebir aynı).
       // F5 (PARCA-F5 §5.4): FIN_FX açıkken AYRI ek sorgu (önce); ana metinler değişmez, kapalıyken ek sorgu yok.
+      // F7 (PARCA-F7 §5.2, S-19): FIN_KASA açıkken AYRI ek sorgu; kasa = bayrak ∧ 0038 ∧ 0039. Kapalıyken ek sorgu yok.
       let fxInstalled = false;
+      let kasaOn = false;
       const rows = await withRequestContext(ctxOf(c, auth, false), async (tx) => {
         if (opts.flags.fx) {
           const fr = await (tx as any)`SELECT to_regclass('fin.currency') IS NOT NULL AS fx_installed`;
           fxInstalled = fr[0]?.fx_installed === true;
+        }
+        if (opts.flags.kasa) {
+          const kr = await (tx as any)`SELECT to_regclass('fin.account') IS NOT NULL AS kasa_installed,
+            EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'fin_movement_kasa_stamp') AS kasa_on`;
+          kasaOn = kr[0]?.kasa_installed === true && kr[0]?.kasa_on === true;
         }
         return (opts.flags.cancel
         ? tx.unsafe(buildStatusSql(opts.flags))
@@ -177,7 +185,7 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
         ledger: opts.flags.ledger && s.installed === true,
         conflict: opts.flags.conflict && s.conflict_installed === true,
         cancel: opts.flags.cancel && s.cinstalled === true,
-        fx: opts.flags.fx && fxInstalled, partnership: opts.flags.partnership && s.pinstalled === true, kasa: false, cutover: null,
+        fx: opts.flags.fx && fxInstalled, partnership: opts.flags.partnership && s.pinstalled === true, kasa: opts.flags.kasa && kasaOn, cutover: null,
       });
     } catch (e) {
       const m = mapFinDbError(e);
@@ -232,7 +240,8 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
 
   app.get(`${P}/movements`, async (c) => {
     const q = queryOf(c);
-    const p = parseMovementsQuery(q, { cancel: opts.flags.cancel, ...(fx ? { kinds: KINDS_FX } : {}) });
+    const p = parseMovementsQuery(q, { cancel: opts.flags.cancel,
+      ...(opts.flags.kasa ? { kinds: KINDS_KASA } : fx ? { kinds: KINDS_FX } : {}) });
     if (!p.ok) return badRequest(c, p.field);
     const csv = q.format === 'csv';
     return run(c, csv ? 'movements.csv' : 'movements', opts, async (tx) => {
@@ -264,6 +273,8 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
 
   // F5: döviz uçları (FX ledger'sız açılamaz: bayrak grafiği FIN_FX → FIN_LEDGER).
   if (fx) registerFxRoutes(app, opts, { run, readJson, queryOf, badRequest });
+  // F7 (PARCA-F7 §5.2): kasa uçları döviz uçlarından sonra (kasa ⇒ fx ⇒ ledger).
+  if (opts.flags.kasa) registerKasaRoutes(app, opts, { run, readJson, queryOf, badRequest });
 }
 
 /**
