@@ -215,4 +215,18 @@ describe('FIN_CUTOVER_DATE açık: kablolama', () => {
       { sql: 'SELECT fin.cash_in($1::text::jsonb) AS r', arg: { from: '2026-11-01', to: '2026-12-31', cutover: '2026-12-01' } },
     ]);
   });
+
+  it('POST fin/partnership (sahip): partnership_set\'ten sonra aynı işlemde settlement_cutover_set apply; yanıtta cutover', async () => {
+    H.state.owner = { is_owner: true, configured: true };
+    H.state.finResult = { ok: true };
+    const r = await req('POST', `${P}/partnership`, U.sa, 'super_admin', { boat_id: B, valid_from: '2027-01-01', absorb_to_profile_id: K,
+      partners: [{ profile_id: K, pct: '100' }] });
+    expect(r.status).toBe(200);
+    expect(((await r.json()) as any).cutover).toEqual({ ok: true });
+    const calls = unsafeCalls();
+    expect(calls.map((x) => x.sql)).toEqual(['SELECT fin.partnership_set($1::text::jsonb) AS r', 'SELECT fin.settlement_cutover_set($1::text::jsonb) AS r']);
+    expect(calls[1]!.arg).toEqual({ boat_id: B, action: 'apply', cutover: '2026-12-01' });
+    expect(new Set(H.state.wrc.slice(-1).map((w) => w.trace.length)).size).toBe(1);
+    H.state.owner = { is_owner: false, configured: true };
+  });
 });
