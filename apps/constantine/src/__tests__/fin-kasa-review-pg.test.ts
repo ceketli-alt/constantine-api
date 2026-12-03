@@ -7,6 +7,8 @@
  *   R3 planlanan kaynak (fin.expense_source) sahip geri almasıyla geri alınır; merkez_allocation geri alınamaz (bileşik anahtar);
  *   R4 hesap dökümünde gider kategorisi / açıklaması yalnız gideri görebilene (P7 crm_expenses_sel ile aynı koşul);
  *   R5 fin/balances 'staff': avans verilebilecek tekne personeli (hesabı olmasa da).
+ *   R6 (FE'nin artık kullandığı sunucu yolları, kapsam) avans iadesi teslimi (source_kind 'advance'); ikinci Merkez banka
+ *      hesabının account_id ile sayımı.
  * Dosya sonunda F7, F4, F5 ve F1 KALDIRILMIŞ bırakılır.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -184,13 +186,39 @@ describe.skipIf(!FIN_PG_ENABLED)('F7 inceleme düzeltmeleri (gerçek PG)', () =>
   it('R5: fin/balances staff — ortak ve kaptan teknenin kaptan/tayfasını görür (hesabı olmasa da); tayfa ve muhasebeci boş liste', async () => {
     const staff = async (uid: string) => ((ok(await kc(sql, uid, 'kasa_balances', { boat_id: k.b1 })).staff ?? []) as any[])
       .map((s) => s.holder_id).sort();
-    // B1 kaptan/tayfa atamaları: fx-captain, fx-crew, fx-member (tayfa ataması); fx-inactive pasif → yok
-    const member = suJson<string>(`select to_json(id) from auth.users where email = 'fx-member@example.invalid'`);
-    const expected = [k.k, k.c, member].sort();
+    // B1 kaptan/tayfa atamaları: fx-captain, fx-crew; fx-inactive (pasif) ve fx-member (CRM rolü yok, oturum açamaz) → yok
+    const expected = [k.k, k.c].sort();
     expect(await staff(k.p)).toEqual(expected);
     expect(await staff(k.k)).toEqual(expected);
     expect(await staff(k.sa)).toEqual(expected);
     expect(await staff(k.c)).toEqual([]);
     expect(await staff(k.a)).toEqual([]);
+  });
+
+  it('R6: ilk avans (hesapsız kişi) → kısmi gider → kullanılmayan avans teslimle (source_kind advance) tekne nakdine döner', async () => {
+    const cash = cashOf(k.b1);
+    await setBal(cash, 2000);
+    const member = k.c;   // B1 tayfası; bu dosyada avans hesabı yok
+    expect(accountOf({ owner_kind: 'advance', boat: k.b1, holder: member })).toBeNull();
+    ok(await kc(sql, k.k, 'kasa_transfer', { from_account_id: cash, to_advance_holder_id: member, amount: '1000', client_key: key() }));
+    const adv = accountOf({ owner_kind: 'advance', boat: k.b1, holder: member })!;
+    expect(balanceOf(adv)).toBe(100000);
+    const g = await newExpense(sql, { boat: k.b1, amount: 600, created_by: member });
+    ok(await kc(sql, k.p, 'expense_approve', { expense_id: g, account_id: adv, client_key: key() }));
+    const h = ok(await kc(sql, member, 'kasa_handover_open', { boat_id: k.b1, holder_id: member, source_kind: 'advance',
+      lines: [{ currency: 'TRY', amount: '400' }], client_key: key() }));
+    ok(await kc(sql, k.k, 'kasa_handover_decide', { id: h.handover.id, action: 'confirm' }));
+    expect(balanceOf(adv)).toBe(0);
+    expect(balanceOf(cash)).toBe(200000 - 100000 + 40000);
+  });
+
+  it('R6: ikinci Merkez banka hesabı account_id ile sayılır (varsayılan hesap değil)', async () => {
+    const add = ok(await kc(sql, k.sa, 'kasa_account_set', { owner_kind: 'merkez', kind: 'bank', currency: 'TRY', label: 'FX Ziraat' }));
+    const second = add.account.id as string;
+    const c = ok(await kc(sql, k.sa2, 'kasa_count_open', { owner_kind: 'merkez', kind: 'bank', account_id: second,
+      lines: [{ currency: 'TRY', counted: '0' }], client_key: key() }));
+    expect(c.count.lines.TRY.account_id).toBe(second);
+    // varsayılan Merkez banka hesabının sayımı ayrı kapsam değil (count_one_pending kapsam başına) → açık madde; burada geri çekilir
+    ok(await kc(sql, k.sa2, 'kasa_count_decide', { id: c.count.id, action: 'withdraw' }));
   });
 });
