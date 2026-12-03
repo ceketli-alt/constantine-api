@@ -206,12 +206,15 @@ export function parseCountOpen(b: unknown): Parsed {
   return { ok: true, value };
 }
 
-/** POST fin/adjust: {account_id, target (>= 0), reason (1–500), client_key} */
+/** POST fin/adjust: {account_id, target (işaretli; "-100" emanet için), reason (1–500), client_key} */
 export function parseAdjustOpen(b: unknown): Parsed {
   if (!isObj(b)) return { ok: false, field: 'body' };
   if (!isUuid(b.account_id)) return { ok: false, field: 'account_id' };
-  const target = amount0String(b.target);
-  if (target === null) return { ok: false, field: 'target' };
+  const raw = typeof b.target === 'number' ? String(b.target) : typeof b.target === 'string' ? b.target.trim() : null;
+  const neg = raw !== null && raw.startsWith('-');
+  const abs = raw === null ? null : amount0String(neg ? raw.slice(1) : raw);
+  if (abs === null || (neg && Number(abs) === 0)) return { ok: false, field: 'target' };
+  const target = neg ? `-${abs}` : abs;
   if (typeof b.reason !== 'string' || b.reason.trim().length < 1 || b.reason.length > 500) return { ok: false, field: 'reason' };
   if (!isUuid(b.client_key)) return { ok: false, field: 'client_key' };
   return { ok: true, value: { account_id: lc(b.account_id), target, reason: b.reason.trim(), client_key: lc(b.client_key) } };

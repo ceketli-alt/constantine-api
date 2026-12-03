@@ -1159,7 +1159,10 @@ begin
   if exists (select 1 from fin.adjust_request x where x.account_id = a.id and x.status = 'pending') then
     perform fin._fail('adjust_pending');
   end if;
-  v_target := fin._kasa_minor0(p ->> 'target', 'target', fin._cur_exp(a.currency));
+  -- hedef işaretli olabilir (emanet hesabı para üstü/iade yüzünden eksi olabilir): "-100" → −100,00
+  v_target := case when left(btrim(coalesce(p ->> 'target', '')), 1) = '-'
+                   then -fin._kasa_minor0(substr(btrim(p ->> 'target'), 2), 'target', fin._cur_exp(a.currency))
+                   else fin._kasa_minor0(p ->> 'target', 'target', fin._cur_exp(a.currency)) end;
   v_base := fin._kasa_balance(a.id);
   if v_target = v_base then perform fin._fail('nothing_to_change'); end if;
   v_prev := fin._kasa_with(true);
