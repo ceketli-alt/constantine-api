@@ -4,7 +4,8 @@
  *   C-1 R-1…R-9 satır alanları; C-2 kur farkı (R-12, R-13); C-3 bahşiş S'ye ve rezervasyon sütunlarına girmez;
  *   C-4 para üstü; C-5 kart farkı; C-6 elle kur; C-7 expect → rate_changed; C-8 tekrar ve 10 dk uyarısı;
  *   C-9 grup ters kaydı (ertesi gün kuru farklıyken de toplamlar sıfır), F1 reverse grup bacağını reddeder;
- *   C-10 doğrudan yazma bekçisi; C-11 para birimi listesi; C-12 GBP rezervasyonda karışık tahsilatla paid.
+ *   C-10 doğrudan yazma bekçisi; C-11 para birimi listesi; C-12 GBP rezervasyonda karışık tahsilatla paid;
+ *   C-13 para üstü önerisi change_currency ipucuyla.
  * Dosya sonunda 0036 ve 0029 KALDIRILMIŞ bırakılır.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -346,5 +347,22 @@ describe.skipIf(!FIN_PG_ENABLED)('F5 döviz tahsilatı (gerçek PG)', () => {
     expect(s.payment_status).toBe('paid');
     expect(s.S).toBe(30000);
     expect((await cols(sql, b)).payment_status).toBe('paid');
+  });
+
+  // İnceleme düzeltmesi (4 Ara): para üstü tutarı yazılmadan seçilen para biriminde öneri (change_currency ipucu).
+  it('C-13: change_currency ipucu — €400 kalan, €500 nakit, para üstü EUR → öneri €100; bacak yazılmaz; pasif kod bad_currency', async () => {
+    const b = await nb({ price: 400, currency: 'EUR', rate: 54 });
+    const q = ok(await quote(fx.u.sa, b, '500', { change_currency: 'EUR' }));
+    expect(q.change_currency).toBe('EUR');
+    expect(q.change_suggest_minor).toBe(10000);
+    expect((q.legs as any[]).map((l) => l.kind)).toEqual(['collection']);
+    // ipucu yokken bugünkü davranış: TL önerisi
+    const qt = ok(await quote(fx.u.sa, b, '500'));
+    expect(qt.change_currency).toBe('TRY');
+    expect(qt.change_suggest_minor).toBe(Math.round(10000 * 54.554247));
+    // tutarlı para üstü verilirse onun para birimi geçer (ipucu yok sayılır)
+    const qc = ok(await quote(fx.u.sa, b, '500', { change_currency: 'USD', change: { amount: '100', currency: 'EUR' } }));
+    expect(qc.change_currency).toBe('EUR');
+    expectErr(await quote(fx.u.sa, b, '500', { change_currency: 'JPY' }), 'P0001', 'bad_currency', expect);
   });
 });

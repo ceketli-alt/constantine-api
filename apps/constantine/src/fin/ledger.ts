@@ -208,6 +208,11 @@ export function parseCollectFx(b: unknown, opts: { quote?: boolean } = {}): Pars
     }
     value[k] = { amount, ...(typeof t.currency === 'string' ? { currency: t.currency } : {}) };
   }
+  // Para üstü tutarı yazılmadan önce önerinin para birimi (yalnız öneri; bacak yazılmaz). `change` varsa onun para birimi geçer.
+  if (b.change_currency !== undefined && b.change_currency !== null) {
+    if (typeof b.change_currency !== 'string' || !CURRENCY_RE.test(b.change_currency)) return { ok: false, field: 'change_currency' };
+    value.change_currency = b.change_currency;
+  }
   if (b.card_fee !== undefined && b.card_fee !== null) {
     const cf = b.card_fee;
     if (!isObj(cf) || typeof cf.apply !== 'boolean') return { ok: false, field: 'card_fee' };

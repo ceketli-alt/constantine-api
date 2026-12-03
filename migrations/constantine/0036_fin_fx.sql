@@ -745,6 +745,10 @@ begin
     v_ccur := coalesce(nullif(v_chg ->> 'currency', ''), 'TRY');
     v_sugg_cur := v_ccur;
     if not exists (select 1 from fin.currency c where c.code = v_ccur and c.active) then perform fin._fail('bad_currency'); end if;
+  elsif nullif(p ->> 'change_currency', '') is not null then
+    -- para üstü tutarı yazılmadan önce öneri istenen para birimi (yalnız öneri; bacak yazılmaz)
+    v_sugg_cur := p ->> 'change_currency';
+    if not exists (select 1 from fin.currency c where c.code = v_sugg_cur and c.active) then perform fin._fail('bad_currency'); end if;
   end if;
   v_ccur := v_sugg_cur;
   if v_method = 'cash' then

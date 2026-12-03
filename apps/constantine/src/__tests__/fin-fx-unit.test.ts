@@ -185,6 +185,14 @@ describe('ayrıştırıcılar', () => {
     expect(parseCollectFx({ booking_id: B, amount: '1', method: 'cash' }, { quote: true })).toEqual({ ok: true, value: { booking_id: B, amount: '1', method: 'cash', dup_ok: false } });
   });
 
+  it('parseCollectFx: change_currency (para üstü tutarı yazılmadan önerinin para birimi) geçer; biçim denetlenir', () => {
+    const base = { booking_id: B, amount: '500', method: 'cash' };
+    expect(parseCollectFx({ ...base, change_currency: 'EUR' }, { quote: true }))
+      .toEqual({ ok: true, value: { booking_id: B, amount: '500', method: 'cash', dup_ok: false, change_currency: 'EUR' } });
+    expect(parseCollectFx({ ...base, change_currency: 'eur' }, { quote: true })).toEqual({ ok: false, field: 'change_currency' });
+    expect(parseCollectFx({ ...base, change_currency: 5 }, { quote: true })).toEqual({ ok: false, field: 'change_currency' });
+  });
+
   it('parseMovementsQuery: F1 listesi aynen; KINDS_FX ile yeni türler', () => {
     expect(parseMovementsQuery({ kind: 'tip' })).toEqual({ ok: false, field: 'kind' });
     for (const k of ['tip', 'tip_payout', 'change', 'card_fee', 'collection']) expect(parseMovementsQuery({ kind: k }, KINDS_FX)).toEqual({ ok: true, value: { kind: k } });
