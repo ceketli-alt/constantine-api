@@ -20,6 +20,13 @@ set local lock_timeout = '3s';
 set local statement_timeout = '60s';
 select set_config('cy.fin_drop_ok', :'fin_drop_ok', true) as fin_drop_ok \gset
 
+-- 3 Ara 2026 (F8): 0040 fin.settlement_rule.legacy_absorb_to, fin._cx_milat ve fin.account'a bağlı; önce 0040 down.
+do $$ begin
+  if to_regprocedure('fin._settlement_lines(uuid,date,date)') is not null then
+    raise exception '0037 down: F8 (0040) kurulu; önce 0040 down';
+  end if;
+end $$;
+
 do $$
 declare
   v_changed boolean := false;

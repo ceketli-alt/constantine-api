@@ -314,3 +314,31 @@ export function accountOf(o: { owner_kind: 'boat' | 'merkez' | 'escrow' | 'advan
   if (o.owner_kind === 'merkez') cond.push('is_default');
   return suJson<string | null>(`select to_json((select id from fin.account where ${cond.join(' and ')} limit 1))`);
 }
+
+/**
+ * F8 (0040) durum sözleşmesi (PARCA-F8 §9.5): F8 PG dosyaları installFin/Fx/Cancel/Partnership/Kasa'dan sonra installCutover(),
+ * sonda uninstallCutover() (boş-absorb satırı varsa önce postgres ile fin._cutover_unsplit her tekne; sonra 0040 down) ve ters
+ * sırayla diğerleri. Böylece F7 ve öncesi dosyalar 0040'sız tabanda koşar.
+ */
+export const cutoverInstalled = (): boolean =>
+  suJson<boolean>(`select to_json(to_regprocedure('fin._settlement_lines(uuid,date,date)') is not null)`) === true;
+export function installCutover(): void { su(['-f', f7('0040_fin_cutover.sql')]); }
+export function uninstallCutover(): void {
+  if (!cutoverInstalled()) return;
+  su(['-c', `select fin._cutover_unsplit(b.id) from public.boats b
+               where exists (select 1 from fin.settlement_rule r where r.boat_id = b.id and r.absorb_to_profile_id is null)`]);
+  su(['-f', f7('0040_fin_cutover.down.sql')]);
+}
+/** Sahip claim'iyle geçiş kuralı (fin.settlement_cutover_set). */
+export function cutoverApply(sql: postgres.Sql, ownerUid: string, o: { boat?: string; cutover?: string; action?: 'apply' | 'revert'; dry_run?: boolean } = {}): Promise<FinOut> {
+  return finCall(sql, ownerUid, 'settlement_cutover_set', {
+    cutover: o.cutover ?? '2026-12-01', action: o.action ?? 'apply', ...(o.boat ? { boat_id: o.boat } : {}),
+    ...(o.dry_run !== undefined ? { dry_run: o.dry_run } : {}),
+  });
+}
+/** fin._settlement_lines (süper kullanıcısız; constantine_user bağlantısıyla). */
+export async function settlementLines(sql: postgres.Sql, boat: string, from: string, to: string): Promise<any[]> {
+  return Array.from(await sql`select kind, ref_id::text as ref_id, booking_id::text as booking_id, line_date::text as line_date,
+      holder_id::text as holder_id, pool, amount_minor::bigint as amount_minor, base_minor::bigint as base_minor, meta
+    from fin._settlement_lines(${boat}::uuid, ${from}::date, ${to}::date) order by kind, line_date, amount_minor`);
+}

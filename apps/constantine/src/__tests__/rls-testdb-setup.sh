@@ -153,8 +153,21 @@ create_db() {
 # 3 Ara 2026 (F7): 0038/0039 canlıya alınınca döküm fin.account / fin.count / ... , fin.movement'ın kasa sütunlarını ve
 # public.expenses tetikleyicilerini (boat_id NULL olabilir) taşır. 0036 down 0038 kuruluyken durduğu için ÖNCE 0039 down,
 # 0038 down (fin_drop_ok=1: döküm yalnız şema; tohum hesapları dökümde yok). create_db'de fikstürlerden önce de koşar.
+# 3 Ara 2026 (F8): 0040 canlıya alınınca döküm fin._settlement_lines / geçiş fonksiyonlarını ve fin.settlement_rule.
+# legacy_absorb_to sütununu taşır. 0034/0037/0038 down 0040 kuruluyken durduğu için drop_kasa_layer'ın İLK adımı (create_db →
+# drop_fx_layer → drop_kasa_layer ve apply_owner_migrations → drop_kasa_layer yolları 0040'ı önce düşürür). Döküm yalnız şema:
+# boş-absorb satırı yok → 0040 down durmaz.
+drop_cutover_layer() {
+  local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('fin._settlement_lines(uuid,date,date)') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('fin.settlement_rule') AND attname = 'legacy_absorb_to' AND NOT attisdropped)")" = t ]; then
+    echo "[testdb] dökümde F8 geçiş katmanı var → kaldırılıyor (0040 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0040_fin_cutover.down.sql" >/dev/null
+  fi
+}
+
 drop_kasa_layer() {
   local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
+  drop_cutover_layer
   if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.account') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_trigger WHERE tgname IN ('fin_expenses_kasa_guard','fin_expenses_kasa_sync','fin_movement_kasa_stamp'))")" = t ]; then
     echo "[testdb] dökümde F7 kasa katmanı var → kaldırılıyor (0039 down, 0038 down)"
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0039_fin_kasa_on.down.sql" >/dev/null
