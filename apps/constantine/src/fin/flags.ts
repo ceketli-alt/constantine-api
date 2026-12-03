@@ -6,7 +6,9 @@
  * Tanınmayan FIN_* anahtarı → console.warn, yok sayılır.
  * Bağımlılık grafiği yalnız burada. F1: FIN_LEDGER; F3: FIN_CONFLICT; F6: FIN_PARTNERSHIP (ikisinin de bağımlılığı yok,
  * spec §2.2); F4: FIN_CANCEL (FIN_LEDGER ister); F5: FIN_FX (FIN_LEDGER'a bağlı); F7: FIN_KASA (FIN_LEDGER + FIN_FX;
- * FIN_FX'ten SONRA: çözücü öncekileri okur). Sonraki dilimler kendi satırını (ve FinFlags alanını) ekler.
+ * FIN_FX'ten SONRA: çözücü öncekileri okur); F8: FIN_CUTOVER_DATE (tarih türlü: tanımsız/`off` → kapalı, YYYY-AA-GG gerçek
+ * takvim günü → açık, başka her değer → throw; FIN_KASA + FIN_PARTNERSHIP + FIN_CANCEL ister; FIN_PARTNERSHIP'ten SONRA).
+ * Sonraki dilimler kendi satırını (ve FinFlags alanını) ekler.
  */
 
 export interface FinFlags {
@@ -22,6 +24,8 @@ export interface FinFlags {
   /** F7 kasa (PARCA-F7 §5.1; FIN_LEDGER + FIN_FX): fin/balances, fin/accounts, fin/handover, fin/count, fin/adjust,
    *  fin/transfer, fin/exchange, fin/kasa/*, fin/expense/*, fin/merkez/*. */
   kasa: boolean;
+  /** F8 geçiş günü (PARCA-F8 §5.1; FIN_KASA + FIN_PARTNERSHIP + FIN_CANCEL): açıksa 'YYYY-AA-GG', değilse null. */
+  cutover: string | null;
   /** En az bir dilim açık: /functions/v1/fin/* rotaları ve FN_RULES['fin'] yalnız bu durumda kaydedilir. */
   any: boolean;
 }
@@ -33,6 +37,8 @@ export interface FinSliceDef {
   slice: string;
   /** Açık olması gereken diğer anahtarlar (env adlarıyla) */
   deps: readonly string[];
+  /** F8: 'date' → değer on|off değil, YYYY-AA-GG tarihi (ya da tanımsız / `off`). */
+  type?: 'date';
 }
 
 /** SPEC-FIN §2.2 tablosu; sıra bağımlılık sırasıdır (bağımlılık her zaman önce gelir). */
@@ -43,7 +49,22 @@ export const FIN_SLICES: readonly FinSliceDef[] = [
   { env: 'FIN_FX', slice: 'fx', deps: ['FIN_LEDGER'] },
   { env: 'FIN_KASA', slice: 'kasa', deps: ['FIN_LEDGER', 'FIN_FX'] },
   { env: 'FIN_PARTNERSHIP', slice: 'partnership', deps: [] },
+  { env: 'FIN_CUTOVER_DATE', slice: 'cutover', deps: ['FIN_KASA', 'FIN_PARTNERSHIP', 'FIN_CANCEL'], type: 'date' },
 ];
+
+const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Tarih türlü dilimin ham değeri: tanımsız / `off` → null; gerçek takvim günü YYYY-AA-GG → dize; başka her şey → throw. */
+export function parseFinDate(name: string, v: string | undefined): string | null {
+  if (v === undefined || v === 'off') return null;
+  if (YMD_RE.test(v)) {
+    const [y, m, d] = v.split('-').map(Number) as [number, number, number];
+    const t = new Date(Date.UTC(y, m - 1, d));
+    const back = `${String(t.getUTCFullYear()).padStart(4, '0')}-${String(t.getUTCMonth() + 1).padStart(2, '0')}-${String(t.getUTCDate()).padStart(2, '0')}`;
+    if (back === v) return v;
+  }
+  throw new Error(`[fin] ${name} YYYY-AA-GG olmalı`);
+}
 
 type Env = Record<string, string | undefined>;
 type Log = Pick<Console, 'warn' | 'error'>;
@@ -62,7 +83,8 @@ export function resolveFinSlices(env: Env, graph: readonly FinSliceDef[] = FIN_S
   const raw: Record<string, boolean> = {};
   for (const d of graph) {
     const v = env[d.env];
-    if (v === undefined || v === 'off') raw[d.env] = false;
+    if (d.type === 'date') raw[d.env] = parseFinDate(d.env, v) !== null;
+    else if (v === undefined || v === 'off') raw[d.env] = false;
     else if (v === 'on') raw[d.env] = true;
     else throw new Error(`[fin] ${d.env} yalnız on|off olabilir`);
   }
@@ -88,7 +110,11 @@ export function parseFinFlags(env: Env = process.env, log: Log | null = console)
   const partnership = s.FIN_PARTNERSHIP === true;
   const fx = s.FIN_FX === true;
   const kasa = s.FIN_KASA === true;
-  return { ledger, conflict, cancel, partnership, fx, kasa, any: ledger || conflict || cancel || partnership || fx || kasa };
+  const cutover = s.FIN_CUTOVER_DATE === true ? parseFinDate('FIN_CUTOVER_DATE', env.FIN_CUTOVER_DATE) : null;
+  return {
+    ledger, conflict, cancel, partnership, fx, kasa, cutover,
+    any: ledger || conflict || cancel || partnership || fx || kasa || cutover !== null,
+  };
 }
 
 /** En az bir dilim açık mı (FN_RULES ve rota kaydı için). Log yazmaz; ayrıştırma hatası yine throw eder. */
@@ -119,4 +145,9 @@ export function finFx(env: Env = process.env): boolean {
 /** FIN_KASA açık mı (bağımlılıklar FIN_LEDGER + FIN_FX dahil; daily-digest Merkez süzgeci). Log yazmaz; ayrıştırma hatası yine throw eder. */
 export function finKasaOn(env: Env = process.env): boolean {
   return parseFinFlags(env, null).kasa;
+}
+
+/** F8 geçiş günü (bağımlılıkları çözülmüş): 'YYYY-AA-GG' ya da null. Log yazmaz; ayrıştırma hatası yine throw eder. */
+export function finCutover(env: Env = process.env): string | null {
+  return parseFinFlags(env, null).cutover;
 }
