@@ -1270,18 +1270,31 @@ begin
   end if;
 end $$;
 
--- POST fin/transfer {from_account_id, to_account_id, amount, note?, business_date?, allow_negative?, client_key}
+-- POST fin/transfer {from_account_id, to_account_id | to_advance_holder_id, amount, note?, business_date?, allow_negative?, client_key}
+-- to_advance_holder_id: kaynağın teknesinde o kişinin avans hesabı (yoksa açılır) — "Avans ver" ilk kez verilirken.
 create or replace function fin.kasa_transfer(p jsonb) returns jsonb
 language plpgsql security definer set search_path = pg_catalog, pg_temp set lock_timeout = '5s' as $$
 declare
   v_uid uuid; v_admin boolean; v_key uuid := (p ->> 'client_key')::uuid;
-  v_from uuid := (p ->> 'from_account_id')::uuid; v_to uuid := (p ->> 'to_account_id')::uuid;
+  v_from uuid := (p ->> 'from_account_id')::uuid; v_to uuid := nullif(p ->> 'to_account_id', '')::uuid;
+  v_adv uuid := nullif(p ->> 'to_advance_holder_id', '')::uuid;
   v_note text := nullif(btrim(coalesce(p ->> 'note', '')), '');
   f fin.account; t fin.account; v_amt bigint; v_date date; v_rate jsonb; v_try bigint; v_pair uuid; v_neg boolean;
   m1 fin.movement; m2 fin.movement; x fin.movement;
 begin
   select q.uid, q.is_admin into v_uid, v_admin from fin._actor() q;
-  if v_key is null or v_from is null or v_to is null then perform fin._fail('bad_request', '{"field":"body"}'); end if;
+  if v_key is null or v_from is null or (v_to is null and v_adv is null) then perform fin._fail('bad_request', '{"field":"body"}'); end if;
+  if v_to is null then
+    select * into f from fin.account a where a.id = v_from;
+    if not found then raise exception 'not_found' using errcode = 'P0002'; end if;
+    if f.owner_kind <> 'boat' or not exists (select 1 from public.profiles pr where pr.id = v_adv and pr.active is true) then
+      perform fin._fail('route_not_allowed');
+    end if;
+    if not coalesce(fin._kasa_boat_role(f.boat_id) in ('admin','partner','captain'), false) then
+      perform fin._deny('crm_guard_fin_role', 'Avans / emanet tamamlama yalnız yönetici, ortak ya da kaptan.');
+    end if;
+    v_to := fin._kasa_account('advance', f.boat_id, v_adv, f.currency, 'cash');
+  end if;
   select * into x from fin.movement m where m.client_key = v_key;
   if found then
     if x.created_by = v_uid and x.kind = 'transfer' and x.account_id = v_from then

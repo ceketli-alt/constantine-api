@@ -120,9 +120,12 @@ describe.skipIf(!FIN_PG_ENABLED)('F7 KF2–KF6 (gerçek PG)', () => {
     expect(err(await kc(sql, k.p, 'kasa_transfer', { from_account_id: c1, to_account_id: mz, amount: '10', client_key: key() })).constraint).toBe('crm_guard_fin_role');
     expect(err(await kc(sql, k.p2, 'kasa_transfer', { from_account_id: c1, to_account_id: c2, amount: '10', client_key: key() })).constraint).toBe('crm_guard_fin_role');
     expect(err(await kc(sql, k.k, 'kasa_transfer', { from_account_id: c1, to_account_id: bank1, amount: '10', client_key: key() })).constraint).toBe('crm_guard_fin_role');
-    const adv = suJson<string>(`select to_json(fin._kasa_account('advance', '${k.b1}', '${k.c}', 'TRY', 'cash'))`);
-    ok(await kc(sql, k.k, 'kasa_transfer', { from_account_id: c1, to_account_id: adv, amount: '50', client_key: key() }));
+    // "Avans ver" ilk kez: hedef kişi (hesap sunucuda açılır), kaptan
+    const t0 = ok(await kc(sql, k.k, 'kasa_transfer', { from_account_id: c1, to_advance_holder_id: k.c, amount: '50', client_key: key() }));
+    const adv = suJson<string>(`select to_json(id) from fin.account where owner_kind = 'advance' and holder_profile_id = '${k.c}' and boat_id = '${k.b1}' and currency = 'TRY'`);
+    expect(t0.movements[1].account_id).toBe(adv);
     expect(balanceOf(adv)).toBe(5000);
+    expect(err(await kc(sql, k.c, 'kasa_transfer', { from_account_id: c1, to_advance_holder_id: k.c, amount: '1', client_key: key() })).constraint).toBe('crm_guard_fin_role');
     // emanet kaynak olamaz (A4); avans kaynak yalnız teslimle
     const esc = suJson<string>(`select to_json(fin._kasa_account('escrow', '${k.b1}', '${k.c}', 'TRY', 'cash'))`);
     expect(err(await kc(sql, k.sa, 'kasa_transfer', { from_account_id: esc, to_account_id: c1, amount: '1', client_key: key() })).message).toBe('escrow_not_spendable');

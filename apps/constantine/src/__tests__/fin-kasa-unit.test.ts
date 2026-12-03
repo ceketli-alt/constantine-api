@@ -96,6 +96,9 @@ describe('ayrıştırıcılar', () => {
   it('parseTransfer / parseExchange / parseExchangeQuote / parseKasaReverse', () => {
     expect(parseTransfer({ from_account_id: A, to_account_id: B, amount: 1000, client_key: K })).toEqual({ ok: true, value: { from_account_id: A, to_account_id: B, amount: '1000', client_key: K } });
     expect(field(parseTransfer({ from_account_id: A, to_account_id: A, amount: 1, client_key: K }))).toBe('to_account_id');
+    expect(parseTransfer({ from_account_id: A, to_advance_holder_id: B, amount: '50', client_key: K }))
+      .toEqual({ ok: true, value: { from_account_id: A, to_advance_holder_id: B, amount: '50', client_key: K } });
+    expect(field(parseTransfer({ from_account_id: A, to_advance_holder_id: 'x', amount: '50', client_key: K }))).toBe('to_account_id');
     expect(field(parseTransfer({ from_account_id: A, to_account_id: B, amount: 0, client_key: K }))).toBe('amount');
     expect(field(parseTransfer({ from_account_id: A, to_account_id: B, amount: 1, allow_negative: 'yes', client_key: K }))).toBe('allow_negative');
     expect(field(parseTransfer({ from_account_id: A, to_account_id: B, amount: 1, business_date: '2026-02-30', client_key: K }))).toBe('business_date');

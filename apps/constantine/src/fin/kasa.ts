@@ -224,6 +224,13 @@ export function parseAdjustOpen(b: unknown): Parsed {
 export function parseTransfer(b: unknown): Parsed {
   if (!isObj(b)) return { ok: false, field: 'body' };
   if (!isUuid(b.from_account_id)) return { ok: false, field: 'from_account_id' };
+  // "Avans ver" (ilk kez): hedef hesap yerine kişi — kaynağın teknesinde o kişinin avans hesabı (sunucu açar)
+  if (b.to_account_id === undefined && isUuid(b.to_advance_holder_id)) {
+    const r = parseTransfer({ ...b, to_account_id: '00000000-0000-4000-8000-000000000000', to_advance_holder_id: undefined });
+    if (!r.ok) return r;
+    const { to_account_id: _t, ...rest } = r.value;
+    return { ok: true, value: { ...rest, to_advance_holder_id: lc(b.to_advance_holder_id) } };
+  }
   if (!isUuid(b.to_account_id)) return { ok: false, field: 'to_account_id' };
   if (lc(b.from_account_id) === lc(b.to_account_id)) return { ok: false, field: 'to_account_id' };
   const amount = amountString(b.amount);
