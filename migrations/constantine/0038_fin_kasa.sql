@@ -1041,7 +1041,7 @@ declare
   v_uid uuid; v_admin boolean; v_id uuid := (p ->> 'id')::uuid; v_action text := p ->> 'action';
   v_note text := nullif(btrim(coalesce(p ->> 'note', '')), '');
   c fin.count; k text; l jsonb; r fin.adjust_request; v_adj uuid[] := '{}'; v_out jsonb := '[]'; v_prev text;
-  v_owner uuid := public.app_owner_id(); a fin.account; v_approver boolean;
+  v_owner uuid := public.app_owner_id(); a fin.account; v_approver boolean; v_base bigint;
 begin
   select q.uid, q.is_admin into v_uid, v_admin from fin._actor() q;
   if v_id is null or v_action not in ('confirm','reject','withdraw') then perform fin._fail('bad_request', '{"field":"action"}'); end if;
@@ -1088,8 +1088,13 @@ begin
   v_prev := fin._kasa_with(true);
   if v_action = 'confirm' then
     for k, l in select e.k, e.l from jsonb_each(c.lines) e(k, l) order by e.k loop
-      if (l ->> 'counted')::bigint <> (l ->> 'expected')::bigint then
-        r := fin._kasa_adjust_new((l ->> 'account_id')::uuid, (l ->> 'counted')::bigint, (l ->> 'expected')::bigint, 'count', c.id,
+      -- Taban = sayım açılışındaki beklenen + o hesaba sayım AÇILDIKTAN sonra yazılan düzeltme ('adjust') hareketleri. Düzeltme
+      -- fiziksel para hareketi değil, aynı farkın kitaba işlenmesidir: arada onaylanan eski talep (ya da elle düzeltme) farkı zaten
+      -- kapattıysa yeniden açılmaz (A2 "birikmez"). Gerçek hareketler (tahsilat, gider, transfer) tabana girmez, korunur (S-12).
+      v_base := (l ->> 'expected')::bigint + coalesce((select sum(m.amount_minor) from fin.movement m
+                  where m.account_id = (l ->> 'account_id')::uuid and m.kind = 'adjust' and m.created_at > c.counted_at), 0)::bigint;
+      if (l ->> 'counted')::bigint <> v_base then
+        r := fin._kasa_adjust_new((l ->> 'account_id')::uuid, (l ->> 'counted')::bigint, v_base, 'count', c.id,
                'Sayım farkı' || coalesce(' · ' || c.note, ''), c.counted_by,
                public.uuid_generate_v5(fin._ns(), 'count-adj:' || c.id::text || ':' || k),
                fin._kasa_late((l ->> 'account_id')::uuid, c.counted_at), v_uid);
