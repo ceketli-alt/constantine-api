@@ -800,10 +800,11 @@ end $$;
 -- 125000, 'EUR' → '1.250,00 EUR' (binlik nokta, ondalık virgül, üs kadar hane).
 create or replace function fin._fmt_money(p_minor bigint, p_cur text) returns text
 language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
-declare v_exp int := fin._cur_exp(p_cur); v_abs numeric := abs(coalesce(p_minor, 0)); v_int numeric; v_frac numeric;
+declare v_exp int := fin._cur_exp(p_cur); v_abs bigint := abs(coalesce(p_minor, 0)); v_pow bigint; v_int bigint; v_frac bigint;
 begin
-  v_int := trunc(v_abs / power(10::numeric, v_exp));
-  v_frac := v_abs - v_int * power(10::numeric, v_exp);
+  v_pow := power(10::numeric, v_exp)::bigint;
+  v_int := v_abs / v_pow;
+  v_frac := v_abs % v_pow;
   return case when coalesce(p_minor, 0) < 0 then '-' else '' end
          || regexp_replace(v_int::text, '(\d)(?=(\d{3})+$)', '\1.', 'g')
          || case when v_exp > 0 then ',' || lpad(v_frac::text, v_exp, '0') else '' end || ' ' || p_cur;
