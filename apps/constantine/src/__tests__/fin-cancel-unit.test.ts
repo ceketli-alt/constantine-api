@@ -130,7 +130,7 @@ describe('mapFinDbError (F4)', () => {
 
 describe('fin/status metni (FIN_CANCEL açık)', () => {
   it('sabit parçalar; bayrak sırası', () => {
-    const f = { ledger: true, conflict: true, cancel: true, partnership: true, fx: false, any: true };
+    const f = { ledger: true, conflict: true, cancel: true, partnership: true, fx: false, kasa: false, any: true };
     expect(buildStatusSql(f)).toBe("SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed, "
       + "to_regclass('fin.conflict_setting') IS NOT NULL AS conflict_installed, to_regclass('fin.partnership') IS NOT NULL AS pinstalled, "
       + "to_regclass('fin.cancel_request') IS NOT NULL AS cinstalled");
