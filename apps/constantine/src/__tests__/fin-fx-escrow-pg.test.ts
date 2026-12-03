@@ -2,7 +2,8 @@
  * PARCA-F5 §4.8, §8.3 (fin-fx-escrow-pg) — bahşiş emaneti ve "bahşiş dağıtıldı" (gerçek PG).
  *   E-1 bakiye kişi × tekne × para birimi (F5 bahşiş + F1 sınıflandırılmış bahşiş); E-2 görünürlük; E-3 dağıtım rolleri;
  *   E-4 escrow_insufficient; E-5 dağıtımdan sonra bahşiş ters kaydı → escrow_would_go_negative, dağıtım ters kaydı (ortak)
- *   bakiyeyi geri getirir; E-6 iki eşzamanlı dağıtım bakiyeyi aşamaz.
+ *   bakiyeyi geri getirir; E-6 iki eşzamanlı dağıtım bakiyeyi aşamaz; E-7 "bahşiş" sınıflı fazla tahsilatın ters kaydı da
+ *   denetlenir (tek satır F1 ve grup); E-8 emanet yazıldığı teknede kalır (rezervasyon taşınınca ikinci dağıtım yok).
  * Dosya sonunda 0036 ve 0029 KALDIRILMIŞ bırakılır.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
@@ -124,5 +125,64 @@ describe.skipIf(!FIN_PG_ENABLED)('F5 emanet (gerçek PG)', () => {
     const bad = rs.find((r) => !r.ok)!;
     expect((bad as any).error?.message).toBe('escrow_insufficient');
     expect(await bal(fx.u.crew, fx.alpha, 'GBP')).toBe(300);
+  });
+
+  // İnceleme düzeltmesi (4 Ara): "bahşiş" sınıflı fazla tahsilat da emanettir; ters kaydı dağıtılmış bahşişi eksiye düşüremez.
+  // Kişi: BETA'nın ortağı (mixed) — önceki testlerin bakiyelerine karışmaz.
+  it('E-7: "bahşiş" sınıflı fazla tahsilat dağıtıldıktan sonra ters kaydı → escrow_would_go_negative (tek satır F1 ve grup)', async () => {
+    const m = fx.u.mixed;
+    // a) F1 tahsilatı (pair yok): ₺130, fiyat ₺100, fazla ₺30 "bahşiş"
+    const b1 = await newBooking(sql, { boat: fx.beta, price: 100 });
+    const c1 = ok(await finCall(sql, m, 'collect', { booking_id: b1, amount: '130', method: 'cash', client_key: key(), overpay_class: 'tip' }));
+    expect(await bal(m, fx.beta, 'TRY')).toBe(3000);
+    const p1 = ok(await payout(m, { boat: fx.beta, holder: m, currency: 'TRY', amount: '30' }));
+    expect(await bal(m, fx.beta, 'TRY')).toBe(0);
+    const x1 = await finCall(sql, m, 'reverse_fx', { movement_id: c1.movement.id, reason: 'yanlış tutar', client_key: key() });
+    expectErr(x1, 'P0001', 'escrow_would_go_negative', expect);
+    expect(await bal(m, fx.beta, 'TRY')).toBe(0);
+    // b) F5 grubu (tahsilat + para üstü): ₺150 − ₺20 para üstü = ₺130, fazla ₺30 "bahşiş"
+    const b2 = await newBooking(sql, { boat: fx.beta, price: 100 });
+    const c2 = ok(await finCall(sql, m, 'collect_fx', { booking_id: b2, amount: '150', method: 'cash', client_key: key(),
+      change: { amount: '20', currency: 'TRY' }, overpay_class: 'tip' }));
+    const coll2 = (c2.legs as any[]).find((x) => x.kind === 'collection');
+    expect(coll2).toMatchObject({ overpay_class: 'tip', overpay_minor: 3000, escrow_boat_id: fx.beta });
+    expect(coll2.pair_id).not.toBeNull();
+    const p2 = ok(await payout(m, { boat: fx.beta, holder: m, currency: 'TRY', amount: '30' }));
+    const x2 = await finCall(sql, m, 'reverse_fx', { movement_id: coll2.id, reason: 'yanlış tutar', client_key: key() });
+    expectErr(x2, 'P0001', 'escrow_would_go_negative', expect);
+    expect(await bal(m, fx.beta, 'TRY')).toBe(0);
+    // dağıtımlar ters kaydedilince ikisi de ters kaydedilir; bakiye 0'a iner, eksiye değil
+    ok(await finCall(sql, m, 'reverse_fx', { movement_id: p1.movement.id, reason: 'yanlış dağıtım', client_key: key() }));
+    ok(await finCall(sql, m, 'reverse_fx', { movement_id: p2.movement.id, reason: 'yanlış dağıtım', client_key: key() }));
+    expect(await bal(m, fx.beta, 'TRY')).toBe(6000);
+    ok(await finCall(sql, m, 'reverse_fx', { movement_id: c1.movement.id, reason: 'yanlış tutar', client_key: key() }));
+    ok(await finCall(sql, m, 'reverse_fx', { movement_id: coll2.id, reason: 'yanlış tutar', client_key: key() }));
+    expect(await bal(m, fx.beta, 'TRY')).toBe(0);
+  });
+
+  // İnceleme düzeltmesi (4 Ara): emanet bahşişin yazıldığı teknede kalır; rezervasyon sonra başka tekneye alınsa da aynı bahşiş
+  // ikinci kez dağıtılamaz. Kişi: ortak (ALPHA + CONSTANTINE).
+  it('E-8: rezervasyon başka tekneye alınınca emanet yer değiştirmez; ikinci dağıtım ve ters kayıt reddedilir', async () => {
+    const pt = fx.u.partner;
+    const b = await newBooking(sql, { boat: fx.alpha, price: 10000 });
+    const r = ok(await finCall(sql, pt, 'collect_fx', { booking_id: b, amount: '100', method: 'cash', client_key: key(), tip: { amount: '20', currency: 'EUR' } }));
+    const tip = (r.legs as any[]).find((x) => x.kind === 'tip');
+    expect(tip.escrow_boat_id).toBe(fx.alpha);
+    ok(await payout(pt, { boat: fx.alpha, holder: pt, currency: 'EUR', amount: '20' }));
+    await sql`update public.bookings set boat_id = ${fx.constantine}::uuid where id = ${b}::uuid`;
+    expect(await bal(pt, fx.alpha, 'EUR')).toBe(0);
+    expect(await bal(pt, fx.constantine, 'EUR')).toBe(0);
+    const again = await payout(pt, { boat: fx.constantine, holder: pt, currency: 'EUR', amount: '20' });
+    expectErr(again, 'P0001', 'escrow_insufficient', expect);
+    expectErr(await finCall(sql, pt, 'reverse_fx', { movement_id: tip.id, reason: 'yanlış bahşiş', client_key: key() }),
+      'P0001', 'escrow_would_go_negative', expect);
+    // F1'in tekneye sabitlenmemiş "bahşiş" sınıflı fazlası rezervasyonla taşınır; kişi toplamı aşılamaz (ikinci dağıtım yok)
+    const b3 = await newBooking(sql, { boat: fx.alpha, price: 100 });
+    ok(await finCall(sql, pt, 'collect', { booking_id: b3, amount: '130', method: 'cash', client_key: key(), overpay_class: 'tip' }));
+    ok(await payout(pt, { boat: fx.alpha, holder: pt, currency: 'TRY', amount: '30' }));
+    await sql`update public.bookings set boat_id = ${fx.constantine}::uuid where id = ${b3}::uuid`;
+    const again3 = await payout(pt, { boat: fx.constantine, holder: pt, currency: 'TRY', amount: '30' });
+    expectErr(again3, 'P0001', 'escrow_insufficient', expect);
+    expect(JSON.parse((again3 as any).error.detail)).toEqual({ balance_minor: 0 });
   });
 });

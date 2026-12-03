@@ -9,8 +9,8 @@
 --      fin.fx_rate (TCMB bülteni, 1 birim başına), fin.fx_fetch_log (her çekim denemesi bir satır; spec'in "uyarı kaydı").
 --   2  bookings / expenses / channel_settlements / fin.movement para birimi CHECK → fin.currency FK (not valid + validate;
 --      aynı üç değeri kabul eder). recurring_expense_templates, boat_pricing_rows, agency_requests CHECK'leri kalır (S-12).
---   3  fin.movement: 10 boş bırakılabilir sütun (rate_base, margin_pct, rate_fetched_at, rate_entered_by, bulletin_date,
---      bc_rate, bc_rate_source, bc_rate_base, fee_pct, fee_segment), rate_source genişler, yeni türler tip / tip_payout /
+--   3  fin.movement: 11 boş bırakılabilir sütun (rate_base, margin_pct, rate_fetched_at, rate_entered_by, bulletin_date,
+--      bc_rate, bc_rate_source, bc_rate_base, fee_pct, fee_segment, escrow_boat_id), rate_source genişler, yeni türler tip / tip_payout /
 --      change / card_fee (movement_kind_rules açık biçime çevrilir + movement_kind_rules_fx). F1 satırlarının anlamı aynı.
 --   4  F1 fonksiyonlarından yalnız fin._counted_kinds() değişir ('change' eklenir; satırı olmayan tür → F1 davranışı aynı).
 --      fin.collect / reverse / ledger / movements / expected_summary / movement_guard gövdeleri DEĞİŞMEZ.
@@ -150,7 +150,12 @@ alter table fin.movement
   add column if not exists bc_rate_source text,
   add column if not exists bc_rate_base numeric check (bc_rate_base > 0),
   add column if not exists fee_pct numeric(5,2) check (fee_pct > 0 and fee_pct <= 30),
-  add column if not exists fee_segment text check (fee_segment in ('individual','corporate'));
+  add column if not exists fee_segment text check (fee_segment in ('individual','corporate')),
+  -- emanet teknesi: bahşişin (ve F5'te "bahşiş" sınıflı fazla tahsilatın) yazıldığı andaki tekne; rezervasyon sonradan başka
+  -- tekneye alınsa da emanet o teknede kalır (dağıtım satırının boat_id'si gibi sabit). F1 satırlarında null.
+  add column if not exists escrow_boat_id uuid references public.boats(id);
+alter table fin.movement drop constraint if exists movement_escrow_boat;
+alter table fin.movement add constraint movement_escrow_boat check (escrow_boat_id is null or kind in ('tip','collection','reversal'));
 
 alter table fin.movement drop constraint if exists movement_rate_source_check;
 alter table fin.movement add constraint movement_rate_source_check check (rate_source in
@@ -194,7 +199,7 @@ alter table fin.movement add constraint movement_kind_rules check (
 alter table fin.movement drop constraint if exists movement_kind_rules_fx;
 alter table fin.movement add constraint movement_kind_rules_fx check (kind not in ('tip','tip_payout','change','card_fee') or (
      (kind = 'tip' and booking_id is not null and amount_minor > 0 and method in ('cash','transfer','card','other')
-        and cash_effect and holder_profile_id is not null and pair_id is not null and not derived)
+        and cash_effect and holder_profile_id is not null and pair_id is not null and escrow_boat_id is not null and not derived)
   or (kind = 'change' and booking_id is not null and amount_minor < 0 and method = 'cash'
         and cash_effect and pair_id is not null and not derived)
   or (kind = 'card_fee' and booking_id is not null and amount_minor > 0 and method = 'card' and cash_effect
@@ -429,17 +434,19 @@ begin
   return jsonb_strip_nulls(o);
 end $$;
 
--- Emanet bakiyesi (kişi × tekne × para birimi), PARCA-F5 §4.8.
+-- Emanet bakiyesi (kişi × tekne × para birimi), PARCA-F5 §4.8. p_boat null → kişinin o para birimindeki bütün tekneleri.
+-- Tekne: satırın emanet teknesi (escrow_boat_id; bahşiş yazıldığı andaki tekne) ya da boat_id (dağıtım); yalnız F1'in
+-- sınıflandırılmış bahşişlerinde (escrow_boat_id yok) rezervasyonun bugünkü teknesi.
 create or replace function fin._escrow_balance(p_holder uuid, p_boat uuid, p_currency text) returns bigint
 language sql stable security definer set search_path = pg_catalog, pg_temp as $$
   select coalesce((select sum(m.amount_minor) from fin.movement m left join fin.movement o on o.id = m.reverses_id
                     left join public.bookings bk on bk.id = coalesce(m.booking_id, o.booking_id)
                    where m.holder_profile_id = p_holder and m.currency = p_currency
                      and (m.kind in ('tip', 'tip_payout') or (m.kind = 'reversal' and o.kind in ('tip', 'tip_payout')))
-                     and coalesce(m.boat_id, bk.boat_id) = p_boat), 0)
+                     and (p_boat is null or coalesce(m.escrow_boat_id, m.boat_id, bk.boat_id) = p_boat)), 0)
        + coalesce((select sum(m.overpay_minor) from fin.movement m join public.bookings bk on bk.id = m.booking_id
                    where m.overpay_class = 'tip' and m.holder_profile_id = p_holder and bk.currency = p_currency
-                     and bk.boat_id = p_boat and m.kind <> 'reversal'
+                     and (p_boat is null or coalesce(m.escrow_boat_id, bk.boat_id) = p_boat) and m.kind <> 'reversal'
                      and not exists (select 1 from fin.movement r where r.reverses_id = m.id)), 0)
 $$;
 
@@ -1043,6 +1050,8 @@ begin
     else
       r.client_key := public.uuid_generate_v5(fin._ns(), 'leg:' || r.kind || ':' || v_key::text);
     end if;
+    -- emanet teknesi yazıldığı anda sabitlenir (rezervasyon sonra başka tekneye alınsa da emanet bu teknede kalır)
+    if r.kind = 'tip' or (r.kind = 'collection' and v_class = 'tip' and v_over > 0) then r.escrow_boat_id := b.boat_id; end if;
     v := fin._insert(r);
     if r.kind = 'collection' then c := v; end if;
   end loop;
@@ -1053,7 +1062,8 @@ begin
 end $$;
 
 -- POST fin/reverse (FIN_FX açık): pair_id'siz rezervasyon satırı → F1 fin.reverse birebir; grup → bütün canlı bacaklar;
--- tip_payout (tekneye bağlı) → tek satır.
+-- tip_payout (tekneye bağlı) → tek satır. Emanetten düşen her ters kayıt (bahşiş bacağı ya da "bahşiş" sınıflı fazla
+-- tahsilat; F1 satırı dahil) emaneti eksiye düşürecekse escrow_would_go_negative (önce dağıtım kaydı ters kaydedilir).
 create or replace function fin.reverse_fx(p jsonb) returns jsonb
 language plpgsql security definer set search_path = pg_catalog, pg_temp set lock_timeout = '5s' as $$
 declare
@@ -1063,12 +1073,28 @@ declare
   v_reason text := nullif(btrim(coalesce(p ->> 'reason', '')), '');
   o fin.movement; leg fin.movement; r fin.movement; v fin.movement; b public.bookings;
   v_prev_fx text; v_prev_pr text; v_out jsonb := '[]'; v_k uuid; v_bal bigint; v_n int := 0;
+  v_ecur text; v_eamt bigint;
 begin
   select a.uid, a.is_admin into v_uid, v_admin from fin._actor() a;
   if v_mid is null or v_key is null then perform fin._fail('bad_request'); end if;
   select m.* into o from fin.movement m where m.id = v_mid;
   if not found then raise exception 'not_found' using errcode = 'P0002'; end if;
-  if o.booking_id is not null and o.pair_id is null then return fin.reverse(p); end if;
+  if o.booking_id is not null and o.pair_id is null then
+    -- "bahşiş" sınıflı fazla tahsilat emanettedir: ters kaydı dağıtılmış bahşişi eksiye düşürmesin. Denetim yalnız F1'in
+    -- kendi kontrolleri (gerekçe, rol, tekrar, ters kaydın tersi) geçecekken; gerisi F1 fin.reverse birebir.
+    if v_reason is not null and o.kind = 'collection' and o.overpay_class = 'tip' and o.overpay_minor > 0
+       and o.holder_profile_id is not null and not exists (select 1 from fin.movement x where x.reverses_id = o.id) then
+      b := fin._lock_booking(o.booking_id, false);
+      if v_admin or public.app_boat_role(b.boat_id)::text = 'partner' then
+        perform pg_advisory_xact_lock(hashtextextended('fin_escrow:' || o.holder_profile_id::text || b.currency, 0));
+        v_bal := fin._escrow_balance(o.holder_profile_id, coalesce(o.escrow_boat_id, b.boat_id), b.currency);
+        if v_bal - o.overpay_minor < 0 then
+          perform fin._fail('escrow_would_go_negative', jsonb_build_object('balance_minor', v_bal));
+        end if;
+      end if;
+    end if;
+    return fin.reverse(p);
+  end if;
   if v_reason is null then perform fin._fail('bad_reason'); end if;
 
   if o.booking_id is null then
@@ -1081,7 +1107,7 @@ begin
     v := fin._replay(v_key, null, 'reversal', null, null, v_uid, v_mid);
     if v.id is not null then return jsonb_build_object('ok', true, 'replay', true, 'movements', jsonb_build_array(fin._row_json(v)), 'summary', null); end if;
     if o.kind = 'reversal' then perform fin._fail('reverse_instead'); end if;
-    perform pg_advisory_xact_lock(hashtextextended('fin_escrow:' || o.boat_id::text || o.holder_profile_id::text || o.currency, 0));
+    perform pg_advisory_xact_lock(hashtextextended('fin_escrow:' || o.holder_profile_id::text || o.currency, 0));
     if exists (select 1 from fin.movement x where x.reverses_id = o.id) then perform fin._fail('already_reversed'); end if;
     r := o;
     r.id := null; r.kind := 'reversal'; r.reverses_id := o.id; r.reason := v_reason;
@@ -1122,10 +1148,16 @@ begin
               where m.pair_id = o.pair_id and m.kind <> 'reversal'
                 and not exists (select 1 from fin.movement x where x.reverses_id = m.id)
               order by m.created_at, m.id loop
-    if leg.kind = 'tip' then
-      perform pg_advisory_xact_lock(hashtextextended('fin_escrow:' || b.boat_id::text || leg.holder_profile_id::text || leg.currency, 0));
-      v_bal := fin._escrow_balance(leg.holder_profile_id, b.boat_id, leg.currency);
-      if v_bal - leg.amount_minor < 0 then perform fin._fail('escrow_would_go_negative', jsonb_build_object('balance_minor', v_bal)); end if;
+    -- emanetten düşen bacak: bahşiş (bacak para biriminde) ya da "bahşiş" sınıflı fazla tahsilat (rezervasyon para biriminde)
+    v_ecur := null; v_eamt := null;
+    if leg.kind = 'tip' then v_ecur := leg.currency; v_eamt := leg.amount_minor;
+    elsif leg.kind = 'collection' and leg.overpay_class = 'tip' and leg.overpay_minor > 0 and leg.holder_profile_id is not null then
+      v_ecur := b.currency; v_eamt := leg.overpay_minor;
+    end if;
+    if v_ecur is not null then
+      perform pg_advisory_xact_lock(hashtextextended('fin_escrow:' || leg.holder_profile_id::text || v_ecur, 0));
+      v_bal := fin._escrow_balance(leg.holder_profile_id, coalesce(leg.escrow_boat_id, b.boat_id), v_ecur);
+      if v_bal - v_eamt < 0 then perform fin._fail('escrow_would_go_negative', jsonb_build_object('balance_minor', v_bal)); end if;
     end if;
     v_k := public.uuid_generate_v5(fin._ns(), 'rev:' || v_key::text || ':' || leg.id::text);
     r := leg;
@@ -1230,7 +1262,7 @@ begin
   end if;
   return jsonb_build_object('rows', coalesce((
     with src as (
-      select m.holder_profile_id h, coalesce(m.boat_id, bk.boat_id, ob.boat_id) bt, m.currency cur,
+      select m.holder_profile_id h, coalesce(m.escrow_boat_id, m.boat_id, bk.boat_id, ob.boat_id) bt, m.currency cur,
              case when m.kind = 'tip' or (m.kind = 'reversal' and o.kind = 'tip') then m.amount_minor else 0 end tips,
              0::bigint ovp,
              case when m.kind = 'tip_payout' or (m.kind = 'reversal' and o.kind = 'tip_payout') then m.amount_minor else 0 end pay,
@@ -1240,7 +1272,7 @@ begin
         left join public.bookings ob on ob.id = o.booking_id
        where m.kind in ('tip', 'tip_payout') or (m.kind = 'reversal' and o.kind in ('tip', 'tip_payout'))
       union all
-      select m.holder_profile_id, bk.boat_id, bk.currency, 0, m.overpay_minor, 0, m.created_at
+      select m.holder_profile_id, coalesce(m.escrow_boat_id, bk.boat_id), bk.currency, 0, m.overpay_minor, 0, m.created_at
         from fin.movement m join public.bookings bk on bk.id = m.booking_id
        where m.overpay_class = 'tip' and m.kind <> 'reversal' and m.holder_profile_id is not null
          and not exists (select 1 from fin.movement r where r.reverses_id = m.id)
@@ -1291,9 +1323,11 @@ begin
   if not v_admin and v_date < v_today - 7 then
     perform fin._deny('crm_guard_fin_date', 'En çok 7 gün geriye tarihli kayıt girilebilir.');
   end if;
-  perform pg_advisory_xact_lock(hashtextextended('fin_escrow:' || v_boat::text || v_holder::text || v_cur, 0));
-  v_bal := fin._escrow_balance(v_holder, v_boat, v_cur);
-  if v_amt > v_bal then perform fin._fail('escrow_insufficient', jsonb_build_object('balance_minor', v_bal)); end if;
+  -- kilit kişi × para birimi (bütün teknelerin bakiyesi birlikte okunur); dağıtılabilir = tekne bakiyesi, kişinin toplam
+  -- bakiyesini aşamaz (F1'in tekneye sabitlenmemiş bahşişi rezervasyonla başka tekneye geçse de aynı bahşiş iki kez dağıtılmaz)
+  perform pg_advisory_xact_lock(hashtextextended('fin_escrow:' || v_holder::text || v_cur, 0));
+  v_bal := least(fin._escrow_balance(v_holder, v_boat, v_cur), fin._escrow_balance(v_holder, null, v_cur));
+  if v_amt > v_bal then perform fin._fail('escrow_insufficient', jsonb_build_object('balance_minor', greatest(v_bal, 0))); end if;
   v_r := fin._fx_side(v_date, v_cur, 'cash', 'value', 0, '{}'::jsonb);
   if v_r is null then perform fin._fail('rate_unavailable', jsonb_build_object('needs_manual', jsonb_build_array(v_cur),
                                                                                'health', fin.fx_health(v_date))); end if;
@@ -1361,10 +1395,10 @@ begin
     select m.* into o from fin.movement m where m.id = new.reverses_id;
     if found then
       if (new.rate_base, new.margin_pct, new.rate_fetched_at, new.rate_entered_by, new.bulletin_date, new.bc_rate, new.bc_rate_source,
-          new.bc_rate_base, new.fee_pct, new.fee_segment, new.pair_id)
+          new.bc_rate_base, new.fee_pct, new.fee_segment, new.pair_id, new.escrow_boat_id)
          is distinct from
          (o.rate_base, o.margin_pct, o.rate_fetched_at, o.rate_entered_by, o.bulletin_date, o.bc_rate, o.bc_rate_source,
-          o.bc_rate_base, o.fee_pct, o.fee_segment, o.pair_id) then
+          o.bc_rate_base, o.fee_pct, o.fee_segment, o.pair_id, o.escrow_boat_id) then
         raise exception 'Ters kayıt aslının birebir tersi olmalı.' using errcode = '42501', constraint = 'crm_guard_fin_reversal';
       end if;
       if o.pair_id is not null and coalesce(current_setting('cy.fin_pair_reverse', true), '') <> '1' then
@@ -1376,7 +1410,7 @@ begin
   end if;
   if (new.kind in ('tip', 'tip_payout', 'change', 'card_fee') or new.pair_id is not null or new.rate_source <> 'booking'
       or num_nonnulls(new.rate_base, new.margin_pct, new.rate_fetched_at, new.rate_entered_by, new.bulletin_date, new.bc_rate,
-                      new.bc_rate_source, new.bc_rate_base, new.fee_pct, new.fee_segment) > 0)
+                      new.bc_rate_source, new.bc_rate_base, new.fee_pct, new.fee_segment, new.escrow_boat_id) > 0)
      and coalesce(current_setting('cy.fin_fx', true), '') <> '1' then
     raise exception 'Döviz hareketi yalnız döviz uçlarından yazılır.' using errcode = '42501', constraint = 'crm_guard_fin_direct';
   end if;

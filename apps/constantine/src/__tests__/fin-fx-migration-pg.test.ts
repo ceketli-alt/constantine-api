@@ -115,8 +115,14 @@ describe.skipIf(!FIN_PG_ENABLED)('F5 migration 0036 (gerçek PG)', () => {
     // F5 hareketi (süper kullanıcıyla doğrudan; bekçi postgres'i geçirir)
     const tb = await newBooking(sql, { boat: fx.alpha, price: 100 });
     su(['-c', `insert into fin.movement(kind, booking_id, amount_minor, currency, rate, rate_source, amount_try_minor, amount_bc_minor, method,
-      cash_effect, holder_profile_id, pair_id, business_date, created_by, client_key)
-      values ('tip', '${tb}', 100, 'TRY', 1, 'booking', 100, 100, 'cash', true, '${fx.u.sa}', gen_random_uuid(), current_date, '${fx.u.sa}', gen_random_uuid())`]);
+      cash_effect, holder_profile_id, pair_id, business_date, created_by, client_key, escrow_boat_id)
+      values ('tip', '${tb}', 100, 'TRY', 1, 'booking', 100, 100, 'cash', true, '${fx.u.sa}', gen_random_uuid(), current_date, '${fx.u.sa}', gen_random_uuid(), '${fx.alpha}')`]);
+    for (const ok of [false, true]) expect(downFail(ok).stderr).toContain('döviz hareketi (F5 satırı) var');
+    su(['-c', `alter table fin.movement disable trigger user; delete from fin.movement where booking_id = '${tb}'; alter table fin.movement enable trigger user`]);
+    // 4 Ara: yalnız emanet teknesi dolu TL tahsilatı ("bahşiş" sınıflı fazla; kur sütunları boş) da F5 satırıdır
+    su(['-c', `insert into fin.movement(kind, booking_id, amount_minor, currency, rate, rate_source, amount_try_minor, amount_bc_minor, method,
+      cash_effect, holder_profile_id, overpay_class, overpay_minor, business_date, created_by, client_key, escrow_boat_id)
+      values ('collection', '${tb}', 13000, 'TRY', 1, 'booking', 13000, 13000, 'cash', true, '${fx.u.sa}', 'tip', 3000, current_date, '${fx.u.sa}', gen_random_uuid(), '${fx.alpha}')`]);
     for (const ok of [false, true]) expect(downFail(ok).stderr).toContain('döviz hareketi (F5 satırı) var');
     su(['-c', `alter table fin.movement disable trigger user; delete from fin.movement where booking_id = '${tb}'; alter table fin.movement enable trigger user`]);
     // kur satırı → fin_drop_ok'suz durur, ile geçer

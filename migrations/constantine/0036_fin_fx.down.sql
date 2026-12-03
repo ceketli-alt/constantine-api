@@ -45,10 +45,14 @@ begin
   end if;
   -- 1b: F5 hareketi (her durumda)
   if exists (select 1 from pg_attribute a where a.attrelid = to_regclass('fin.movement') and a.attname = 'fee_segment' and not a.attisdropped) then
-    execute $q$select exists (select 1 from fin.movement m where m.kind in ('tip','tip_payout','change','card_fee')
+    -- escrow_boat_id sonradan eklendi (inceleme düzeltmesi): sütun yoksa (eski 0036 kurulumu) ifade onsuz kurulur
+    execute format($q$select exists (select 1 from fin.movement m where m.kind in ('tip','tip_payout','change','card_fee')
                   or m.rate_source <> 'booking' or m.pair_id is not null
                   or num_nonnulls(m.rate_base, m.margin_pct, m.rate_fetched_at, m.rate_entered_by, m.bulletin_date, m.bc_rate,
-                                  m.bc_rate_source, m.bc_rate_base, m.fee_pct, m.fee_segment) > 0)$q$ into v_f5;
+                                  m.bc_rate_source, m.bc_rate_base, m.fee_pct, m.fee_segment%s) > 0)$q$,
+                   case when exists (select 1 from pg_attribute a where a.attrelid = to_regclass('fin.movement')
+                                      and a.attname = 'escrow_boat_id' and not a.attisdropped) then ', m.escrow_boat_id' else '' end)
+      into v_f5;
     if v_f5 then
       raise exception '0036 down: döviz hareketi (F5 satırı) var; down çalışmaz (geri dönüş = FIN_FX kapatmak, 0036 yerinde kalır)';
     end if;
@@ -172,6 +176,7 @@ begin
   if to_regclass('fin.movement') is null then return; end if;
   drop trigger if exists fin_movement_fx_guard on fin.movement;
   alter table fin.movement drop constraint if exists movement_kind_rules_fx;
+  alter table fin.movement drop constraint if exists movement_escrow_boat;
   alter table fin.movement drop constraint if exists movement_rate_meta;
   alter table fin.movement drop constraint if exists movement_bc_rate_source_check;
   select pg_get_constraintdef(c.oid) into v_def from pg_constraint c
@@ -198,14 +203,14 @@ begin
   end if;
   alter table fin.movement drop constraint if exists movement_rate_source_check;
   alter table fin.movement add constraint movement_rate_source_check check (rate_source in ('booking','manual'));
-  -- 6 dizinler ve 10 sütun
+  -- 6 dizinler ve 11 sütun
   drop index if exists fin.movement_pair;
   drop index if exists fin.movement_escrow;
   alter table fin.movement
     drop column if exists rate_base, drop column if exists margin_pct, drop column if exists rate_fetched_at,
     drop column if exists rate_entered_by, drop column if exists bulletin_date, drop column if exists bc_rate,
     drop column if exists bc_rate_source, drop column if exists bc_rate_base, drop column if exists fee_pct,
-    drop column if exists fee_segment;
+    drop column if exists fee_segment, drop column if exists escrow_boat_id;
 end $$;
 
 -- 7 FK'ler düşer, CHECK'ler aynı adla geri (PG ANY(ARRAY[...]) biçimine çevirir; döküm 0036 öncesiyle eşit)
