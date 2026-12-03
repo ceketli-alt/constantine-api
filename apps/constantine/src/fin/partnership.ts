@@ -18,6 +18,7 @@ import { loadSettlementConfig } from './partnership-config.js';
 import { computeSettlement, loadSettlementInput } from '../settlement.js';
 import { mapFinDbError } from './errors.js';
 import type { FinRouteOptions } from './routes.js';
+import { computeBoatSettlement, cutoverReady } from './cutover.js';
 
 type Tx = any;
 
@@ -99,6 +100,8 @@ export function parseCombinedQuery(q: Record<string, string | undefined>): Parse
 const TOTAL_KEYS = ['profit_share_try', 'expense_paid_from_pocket_try', 'collected_to_pocket_try', 'earned_try',
   'received_from_partners_try', 'paid_to_partners_try', 'balance_try'] as const;
 const round2 = (n: number) => Math.round(n * 100) / 100;
+/** F8: yalnız FIN_CUTOVER_DATE açık (ve hazır) iken toplamlara eklenen alanlar. */
+const CUTOVER_KEYS = ['kasa_given_try', 'kasa_received_try', 'pool_share_try'] as const;
 
 export function registerPartnershipRoutes(app: Hono, opts: FinRouteOptions, kit: FinRouteKit): void {
   const P = '/functions/v1/fin/partnership';
@@ -125,6 +128,12 @@ export function registerPartnershipRoutes(app: Hono, opts: FinRouteOptions, kit:
       if (s?.configured !== true) return { body: null, boat, raw: c.json(NOT_CONFIGURED, 403), denied: 'owner_not_configured' };
       if (s?.is_owner !== true) return { body: null, boat, raw: c.json(OWNER_ONLY, 403), denied: 'owner_only' };
       const rows = await tx.unsafe('SELECT fin.partnership_set($1::text::jsonb) AS r', [JSON.stringify(p.value)]);
+      // F8 (PARCA-F8 §4.1 madde 5): bayrak açık ve hazırken aynı işlemde geçiş kesiği (yeni girilen tekne de absorb'suz başlar).
+      if (opts.flags.cutover && (await cutoverReady(opts.flags.cutover)).ok) {
+        const cx = await tx.unsafe('SELECT fin.settlement_cutover_set($1::text::jsonb) AS r',
+          [JSON.stringify({ boat_id: boat, action: 'apply', cutover: opts.flags.cutover })]);
+        return { body: { ...(rows[0]?.r ?? {}), cutover: cx[0]?.r ?? null }, boat };
+      }
       return { body: rows[0]?.r ?? null, boat };
     });
   });
@@ -150,10 +159,22 @@ export function registerPartnershipRoutes(app: Hono, opts: FinRouteOptions, kit:
          ORDER BY b.name, b.id`;
       const [who] = await sql`SELECT coalesce(full_name, '') AS name FROM profiles WHERE id = ${partnerId}::uuid`;
       const out: Array<Record<string, unknown>> = [];
-      const totals: Record<string, number> = Object.fromEntries(TOTAL_KEYS.map((k) => [k, 0]));
+      // F8: bayrak açık ve hazırken her tekne computeBoatSettlement (dönem geçişi kesiyorsa iki parça); kapalıyken satır satır F6.
+      const C = opts.flags.cutover;
+      const cut = C && (await cutoverReady(C)).ok ? C : null;
+      const keys: readonly string[] = cut ? [...TOTAL_KEYS, ...CUTOVER_KEYS] : TOTAL_KEYS;
+      const totals: Record<string, number> = Object.fromEntries(keys.map((k) => [k, 0]));
       let hidden = 0;
       for (const b of boats as any[]) {
         if (b.visible !== true) { hidden++; continue; }
+        if (cut) {
+          const r = await computeBoatSettlement(b.id, start, end, cut) as { partners?: any[]; partnership?: { uncovered?: unknown } } | null;
+          if (!r) continue;
+          const standing = (r.partners ?? []).find((x: any) => x.partner_id === partnerId) ?? null;
+          if (standing) for (const k of keys) totals[k] = totals[k]! + Number(standing[k] ?? 0);
+          out.push({ boat_id: b.id, boat_name: b.name, standing, uncovered: r.partnership?.uncovered ?? null });
+          continue;
+        }
         const cfg = await loadSettlementConfig(sql, b.id, start, end);
         if (!cfg) continue;
         const r = computeSettlement(await loadSettlementInput(b.id, start, end), { ...cfg, meta: true }) as ReturnType<typeof computeSettlement> & {
@@ -163,7 +184,7 @@ export function registerPartnershipRoutes(app: Hono, opts: FinRouteOptions, kit:
         if (standing) for (const k of TOTAL_KEYS) totals[k] = totals[k]! + Number(standing[k] ?? 0);
         out.push({ boat_id: b.id, boat_name: b.name, standing, uncovered: r.partnership?.uncovered ?? null });
       }
-      for (const k of TOTAL_KEYS) totals[k] = round2(totals[k]!);
+      for (const k of keys) totals[k] = round2(totals[k]!);
       console.log(`[fin] partnership/combined ok boats=${out.length} ms=${Date.now() - t0}`);
       return c.json({ partner_id: partnerId, partner_name: String(who?.name ?? ''), start, end, boats: out, totals, hidden_boat_count: hidden });
     } catch (e) {

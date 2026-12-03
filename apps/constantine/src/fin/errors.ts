@@ -53,6 +53,8 @@ const P0001_STATUS: Readonly<Record<string, 400 | 409 | 422>> = {
   bad_account: 422, same_account: 422, route_not_allowed: 422, handover_pending: 409, count_pending: 409, adjust_pending: 409,
   not_pending: 409, already_approved: 409, adjust_stale: 409, allocation_exceeds: 422, not_merkez: 422, before_milat: 422,
   nothing_to_reverse: 422, bad_lines: 422,
+  // F8 (PARCA-F8 §5.7): geçiş günü. reconcile_required (P0001) = anlık görüntü mutabakat temiz değilken (gövdede sayılar).
+  cutover_before_milat: 422, before_cutover: 422, nothing_to_revert: 422, cutover_not_ready: 409, reconcile_required: 409,
 };
 /** F6: ortaklık tablolarının ertelenmiş dışlama kısıtları (23P01). Genel 23P01 eşlemesi YOK (F3 kendi kısıt adını eşler). */
 const PSHIP_EXCLUSION = new Set(['partnership_no_overlap', 'settlement_rule_no_overlap']);

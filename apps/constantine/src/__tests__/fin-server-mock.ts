@@ -33,6 +33,9 @@ export function createFinServerMock() {
     kasaOn: true,
     /** F7: açılıştaki fin.kasa_drift() sonucu */
     kasaDrift: 0,
+    /** F8: 0040 kurulu mu (cutoverReady sorgusu) ve fin._kasa_milat() değeri */
+    cutoverInstalled: true,
+    kasaMilat: '2026-12-01',
   };
   function fakeTx(ctx: any, trace: Rec[]) {
     const tag: any = (strings: TemplateStringsArray, ...values: unknown[]) => {
@@ -93,6 +96,8 @@ export function createFinServerMock() {
     if (/to_regclass\('fin\.currency'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.fxInstalled }]);
     if (/to_regclass\('fin\.account'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.kasaInstalled }]);
     if (/fin\.kasa_drift\(\)/.test(text)) return Promise.resolve([{ n: state.kasaDrift }]);
+    if (/to_regprocedure\('fin\._settlement_lines/.test(text)) return Promise.resolve([{ c: state.cutoverInstalled, k: state.kasaOn, hm: state.kasaInstalled }]);
+    if (/fin\._kasa_milat\(\)::text AS milat/.test(text)) return Promise.resolve([{ milat: state.kasaMilat }]);
     if (/boat_assignments/.test(text)) return Promise.resolve(u ? [{ role: u.role, active: u.active, sva: false, asg: [] }] : []);
     if (/FROM profiles/.test(text)) return Promise.resolve(u ? [{ role: u.role }] : []);
     return Promise.resolve([]);

@@ -78,6 +78,7 @@ import { registerOwnerRoutes } from './owner/routes.js';
 import { logDenied, ownerGuardConstraint } from './owner/denied.js';
 import { parseFinFlags } from './fin/flags.js';
 import { registerFinRoutes } from './fin/routes.js';
+import { handleCutoverSnapshot, cutoverReady } from './fin/cutover.js';
 import { UUID_RE as FIN_UUID_RE } from './owner/flag.js';
 import { clientBatchHeader } from './rest.js';
 import { writePasswordHash } from './auth.js';
@@ -723,7 +724,12 @@ app.post('/functions/v1/constantine-sync-run', (c) => handleConstantineSyncRun(c
 
 // Settlement (Hesaplaşma) — CONSTANTINE teknesi için ortak hesap kitap
 // SPEC-FIN §9 / PARCA-F6 §4.8: FIN_PARTNERSHIP açıkken aynı yollar tekne parametreli işleyicilere bağlanır (rota listesi aynı).
-if (FIN.partnership) {
+// PARCA-F8 §5.8: FIN_CUTOVER_DATE açıkken (⇒ FIN_PARTNERSHIP) hesaplaşma geçiş işleyicisine (dönem < geçiş → F6 aynen).
+if (FIN.cutover) {
+  const C = FIN.cutover;
+  app.post('/functions/v1/settlement-snapshot', (c) => handleCutoverSnapshot(c, C));
+  app.post('/functions/v1/settlement-transfer', (c) => handlePartnershipTransfer(c));
+} else if (FIN.partnership) {
   app.post('/functions/v1/settlement-snapshot', (c) => handlePartnershipSnapshot(c));
   app.post('/functions/v1/settlement-transfer', (c) => handlePartnershipTransfer(c));
 } else {
@@ -801,6 +807,15 @@ if (FIN.kasa) {
   );
 }
 
+// PARCA-F8 §5.8: açılışta bir kez geçiş hazırlığı (0040 ∧ 0039 ∧ tarih ≥ milat; beklemeden; kapalıyken sorgu ve log yok).
+if (FIN.cutover) {
+  const C = FIN.cutover;
+  void cutoverReady(C).then(
+    (r) => (r.ok ? console.log(`[fin] cutover=${C}`) : console.error(`[fin] FIN_CUTOVER_DATE=${C} ama ${r.reason} → hesaplaşma F6 yolunda`)),
+    () => console.error('[fin] cutover kontrolü başarısız'),
+  );
+}
+
 // Bilinmeyen /functions/v1/<fn> → temiz 404
 app.all('/functions/v1/:fn', (c) => c.json({
   error: 'function_not_found',
@@ -838,7 +853,7 @@ const server = serve({ fetch: app.fetch, port: PORT, hostname: '127.0.0.1' }, ({
   // In-process campaign worker (5s delay → ilk tick)
   startCampaignWorker();
   // Cron scheduler (warmup-tick daily + recompute-scores 15dk)
-  startCronScheduler({ finFx: FIN.fx });
+  startCronScheduler({ finFx: FIN.fx, finCutover: FIN.cutover });
   // Mailcow IMAP reply köprüsü (gated: MAILCOW_REPLY_POLLER_ENABLED)
   startMailcowReplyPoller();
 });

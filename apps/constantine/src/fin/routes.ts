@@ -28,6 +28,7 @@ import {
 import { syncBookingCalendar } from '../owner/calendar.js';
 import { registerFxRoutes } from './fx.js';
 import { registerKasaRoutes } from './kasa.js';
+import { registerCutoverRoutes, cutoverReady } from './cutover.js';
 
 export const FIN_PREFIX = '/functions/v1/fin';
 
@@ -149,6 +150,7 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
       // F4: FIN_CANCEL açıkken tek ek dal (sabit parçalardan kurulan metin; kapalıyken 4 dal birebir aynı).
       // F5 (PARCA-F5 §5.4): FIN_FX açıkken AYRI ek sorgu (önce); ana metinler değişmez, kapalıyken ek sorgu yok.
       // F7 (PARCA-F7 §5.2, S-19): FIN_KASA açıkken AYRI ek sorgu; kasa = bayrak ∧ 0038 ∧ 0039. Kapalıyken ek sorgu yok.
+      // F8 (PARCA-F8 §5.5): FIN_CUTOVER_DATE açıkken AYRI ek sorgu (cutoverReady: 0040 ∧ 0039 ∧ tarih ≥ milat); kapalıyken yok.
       let fxInstalled = false;
       let kasaOn = false;
       const rows = await withRequestContext(ctxOf(c, auth, false), async (tx) => {
@@ -181,11 +183,12 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
       });
       const s = (rows[0] ?? {}) as { active?: boolean; installed?: boolean; conflict_installed?: boolean; pinstalled?: boolean; cinstalled?: boolean };
       if (s.active !== true) return c.json({ error: 'forbidden', code: 'inactive' }, 403);
+      const cutover = opts.flags.cutover && (await cutoverReady(opts.flags.cutover)).ok ? opts.flags.cutover : null;
       return c.json({
         ledger: opts.flags.ledger && s.installed === true,
         conflict: opts.flags.conflict && s.conflict_installed === true,
         cancel: opts.flags.cancel && s.cinstalled === true,
-        fx: opts.flags.fx && fxInstalled, partnership: opts.flags.partnership && s.pinstalled === true, kasa: opts.flags.kasa && kasaOn, cutover: null,
+        fx: opts.flags.fx && fxInstalled, partnership: opts.flags.partnership && s.pinstalled === true, kasa: opts.flags.kasa && kasaOn, cutover,
       });
     } catch (e) {
       const m = mapFinDbError(e);
@@ -275,6 +278,8 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
   if (fx) registerFxRoutes(app, opts, { run, readJson, queryOf, badRequest });
   // F7 (PARCA-F7 §5.2): kasa uçları döviz uçlarından sonra (kasa ⇒ fx ⇒ ledger).
   if (opts.flags.kasa) registerKasaRoutes(app, opts, { run, readJson, queryOf, badRequest });
+  // F8 (PARCA-F8 §5.5): geçiş uçları defter dalının sonunda (cutover ⇒ kasa ⇒ fx ⇒ ledger; cutover ⇒ partnership, cancel).
+  if (opts.flags.cutover) registerCutoverRoutes(app, opts, { run, readJson, queryOf, badRequest });
 }
 
 /**
