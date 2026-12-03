@@ -126,7 +126,7 @@ create table if not exists fin.cancel_request (
   target_date date,                      -- rezervasyon / gider tarihi (liste süzgeci, rapor, milat)
   refund_type text not null check (refund_type in ('full','partial','none','void')),
   refund_minor bigint not null default 0 check (refund_minor >= 0),
-  currency text not null check (currency in ('TRY','EUR','USD')),   -- rezervasyon / gider para birimi
+  currency text not null check (currency ~ '^[A-Z]{3}$'),   -- rezervasyon / gider para birimi (F5: fin.currency kodları)
   reason_code text not null check (reason_code in ('guest','weather','duplicate','wrong_entry','other')),
   note text check (note is null or char_length(note) <= 500),
   prev_status text not null,             -- iptal öncesi durum ("Geri al" buraya döner)

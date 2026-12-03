@@ -229,6 +229,17 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 × F5 akışları (gerçek PG)', () => {
     expect(drift()).toBe(0);
   });
 
+  it('X-6: GBP rezervasyon (F5) parasız doğrudan ve paralı iptal edilir', async () => {
+    const b = await nb({ price: 100, currency: 'GBP', rate: 66 });
+    okR(await openCancel(sql, fx.u.sa, b, { approve_now: true }));
+    expect(status(b)).toBe('cancelled');
+    const b2 = await nb({ price: 100, currency: 'GBP', rate: 66 });
+    ok(await cfx(fx.u.sa, b2, '50', { currency: 'GBP' }));
+    const q = okR(await openCancel(sql, fx.u.sa, b2, { refund_type: 'full', approve_now: true }));
+    expect(q.request.currency).toBe('GBP');
+    expect(q.summary.S).toBe(0);
+  });
+
   it('X-7: hesaplaşma — döviz kaporasının iadesiz kısmı rezervasyon kuruyla; ortak bakiyeleri toplamı 0', async () => {
     const saved = { db: process.env.DATABASE_URL, l: process.env.FIN_LEDGER, c: process.env.FIN_CANCEL };
     process.env.DATABASE_URL = PG_URL; process.env.FIN_LEDGER = 'on'; process.env.FIN_CANCEL = 'on';
