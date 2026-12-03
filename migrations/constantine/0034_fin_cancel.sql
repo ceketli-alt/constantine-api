@@ -202,6 +202,19 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
           and (b.payment_status::text <> 'pending' or coalesce(b.deposit_amount, 0) <> 0))
 $$;
 
+-- Silme engeli (0035 DELETE bekçisi ve cancel_state.deletable AYNI koşul; inceleme R3/R4): hiç hareket satırı (ters
+-- kaydedilmiş dahil; FK restrict) ya da eski ödeme sütunu → 'crm_guard_fin_delete_money'; bekleyen iptal / değişiklik talebi →
+-- 'crm_guard_fin_delete_pending' (silinen hedefin talebi sonuçlanamazdı); yoksa null. Yönetici şartı çağıranda.
+create or replace function fin._cx_delete_block(b public.bookings) returns text
+language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+  select case
+    when exists (select 1 from fin.movement m where m.booking_id = b.id)
+         or b.payment_status::text <> 'pending' or coalesce(b.deposit_amount, 0) <> 0 then 'crm_guard_fin_delete_money'
+    when exists (select 1 from fin.cancel_request c where c.target_kind = 'booking' and c.target_id = b.id and c.status = 'pending')
+         or exists (select 1 from fin.change_request x where x.booking_id = b.id and x.status = 'pending') then 'crm_guard_fin_delete_pending'
+  end
+$$;
+
 -- Nakit S (rezervasyon para biriminde; acente, indirim ve fiyat dışı fazla hariç; iade düşer).
 create or replace function fin._cx_s_cash(p_booking uuid) returns bigint
 language sql stable security definer set search_path = pg_catalog, pg_temp as $$
@@ -596,7 +609,7 @@ declare
   v_now boolean := coalesce((p ->> 'approve_now')::boolean, false);
   b public.bookings; e public.expenses; r fin.cancel_request; x fin.cancel_request;
   v_pend jsonb; v_s bigint; v_r bigint := 0; v_mig int; v_link boolean := false; v_closed boolean;
-  v_title text; v_out jsonb;
+  v_title text; v_out jsonb; v_prev_cx text := current_setting('cy.fin_cancel', true);
 begin
   select q.uid, q.is_admin into v_uid, v_admin from fin._actor() q;
   if v_kind is null or v_kind not in ('booking','expense') then perform fin._fail('bad_request', '{"field":"target_kind"}'); end if;
@@ -700,8 +713,12 @@ begin
   if exists (select 1 from fin.movement q where q.booking_id = b.id) then
     perform fin._check_drift(b.id);
   else
+    -- "Kayda bağla"da rezervasyon zaten iptal: 0035 fin_movement_cancelled_guard iptal edilmiş rezervasyona hareketi yalnız
+    -- iptal akışında (cy.fin_cancel) geçirir → taşıma da o bağlamda (inceleme R1; onay çekirdeği aynı GUC'u kurar).
+    if v_link then perform set_config('cy.fin_cancel', '1', true); end if;
     v_mig := fin._migrate_legacy(b, v_uid);
     if v_mig > 0 then perform fin.apply_booking_summary(b.id); end if;
+    if v_link then perform set_config('cy.fin_cancel', coalesce(v_prev_cx, ''), true); end if;
     select * into b from public.bookings q where q.id = v_tid;
   end if;
   v_s := fin._cx_s_cash(b.id);
@@ -762,14 +779,17 @@ begin
     return fin._cx_approve_change(x, v_note);
   end if;
 
-  -- reject / withdraw: hedef kilidi → talep kilidi
+  -- reject / withdraw: hedef kilidi → talep kilidi. Hedef silinmişse (sahip geri alması / sistem; inceleme R3) talep yine
+  -- sonuçlanır: tekne talepteki anlık değerden (gider dalı bugün de böyle).
   if v_is_cancel and c.target_kind = 'booking' then
-    b := fin._lock_booking(c.target_id, false); v_boat := b.boat_id;
+    select * into b from public.bookings q where q.id = c.target_id for update;
+    v_boat := coalesce(b.boat_id, c.boat_id);
   elsif v_is_cancel then
     select * into e from public.expenses q where q.id = c.target_id for update;
     v_boat := coalesce(e.boat_id, c.boat_id);
   else
-    b := fin._lock_booking(x.booking_id, false); v_boat := b.boat_id;
+    select * into b from public.bookings q where q.id = x.booking_id for update;
+    v_boat := coalesce(b.boat_id, x.boat_id);
   end if;
   if v_is_cancel then
     select * into c from fin.cancel_request q where q.id = v_id for update;
@@ -1008,7 +1028,7 @@ begin
     v_pend := fin._cx_pending('expense', e.id);
     return jsonb_build_object(
       'target_kind', 'expense', 'target_id', e.id, 'status', e.status, 'date', e.date, 'currency', e.currency,
-      'money', false, 'amount', e.amount,
+      'money', false, 'amount', e.amount, 'deletable', v_admin,
       'direct_allowed', e.status::text = 'pending' and v_pend is null and (e.created_by = v_uid or v_can),
       'can_request', e.status::text in ('pending','approved') and v_pend is null,
       'can_approve', v_can, 'closed_period', false,
@@ -1045,6 +1065,7 @@ begin
   return jsonb_build_object(
     'target_kind', 'booking', 'target_id', b.id, 'status', b.status, 'approval_status', b.approval_status,
     'date', b.date, 'currency', b.currency, 'money', v_money, 'legacy', v_legacy,
+    'deletable', v_admin and fin._cx_delete_block(b) is null,
     'legacy_no_price', v_legacy and v_s is null, 's_cash_minor', coalesce(v_s, 0),
     'direct_allowed', not v_money and b.status::text <> 'cancelled' and v_pend is null
                       and (v_admin or coalesce(v_role in ('partner','captain'), false)),
@@ -1126,6 +1147,7 @@ begin
                              else concat_ws(' · ', ex.category, fin._cx_fmt(ex.amount) || ' ' || ex.currency) end,
         'guest_name', case when g.target_kind = 'booking' and public.app_can_access_boat(g.boat_id) then bk.guest_name end,
         'target_status', coalesce(bk.status::text, ex.status::text),
+        'target_missing', bk.id is null and ex.id is null,
         'refund_type', g.refund_type, 'refund_minor', g.refund_minor, 's_cash_minor', g.s_cash_minor,
         'forfeit_minor', g.forfeit_minor, 'currency', coalesce(g.currency, bk.currency), 'reason_code', g.reason_code,
         'note', g.note, 'field_changes', g.field_changes, 'status', g.status, 'direct', g.direct,
