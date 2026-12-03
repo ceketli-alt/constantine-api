@@ -53,30 +53,59 @@ end $$;
 set local role constantine_user;
 
 -- ─────────────────────────────────────────────────────────────────────────────
--- (a) fin.movement türleri (0029 ifadesinin devamı; down 0029 metnini aynen geri koyar)
+-- (a) fin.movement türleri — F5 ile ortak sözleşme (PARCA-F5 §3.4; 0034 ile 0036 HER İKİ SIRADA kurulur):
+--   movement_kind_check: kurulu listeden; F4 türleri F1 türlerinin hemen arkasına (F5 türleri varsa onlardan önce) →
+--     iki kurulum sırası aynı metni verir. movement_kind_rules: açık biçim (0036'daki metinle BAYT BAYT aynı);
+--     F4 kuralı ayrı adlı movement_kind_rules_cancel. Down 0029 metnine yalnız F5 kurulu değilse döner.
 -- ─────────────────────────────────────────────────────────────────────────────
-alter table fin.movement drop constraint if exists movement_kind_check;
-alter table fin.movement add constraint movement_kind_check check (kind in
-  ('collection','legacy_deposit','legacy_paid','legacy_adjust','agency','discount','reversal','refund','forfeit'));
+do $$
+declare v_def text; v_kinds text[];
+  f1 constant text[] := array['collection','legacy_deposit','legacy_paid','legacy_adjust','agency','discount','reversal'];
+  f4 constant text[] := array['refund','forfeit'];
+begin
+  select pg_get_constraintdef(c.oid) into v_def from pg_constraint c
+   where c.conrelid = 'fin.movement'::regclass and c.conname = 'movement_kind_check';
+  v_kinds := array(select m[1] from regexp_matches(coalesce(v_def, ''), '''([a-z_]+)''', 'g') with ordinality x(m, o) order by o);
+  if cardinality(v_kinds) = 0 then raise exception '0034: movement_kind_check okunamadı'; end if;
+  v_kinds := array(select k from unnest(v_kinds) with ordinality u(k, o) where k = any(f1) order by o)
+          || f4
+          || array(select k from unnest(v_kinds) with ordinality u(k, o) where not (k = any(f1) or k = any(f4)) order by o);
+  alter table fin.movement drop constraint if exists movement_kind_check;
+  execute format('alter table fin.movement add constraint movement_kind_check check (kind in (%s))',
+                 (select string_agg(quote_literal(k), ',' order by o) from unnest(v_kinds) with ordinality u(k, o)));
+end $$;
+-- F1 tür kuralı açık biçime (F1 türleri için anlamı birebir; 0029:72-79). 0036 aynı metni kurar (ortak sözleşme §3.4).
 alter table fin.movement drop constraint if exists movement_kind_rules;
 alter table fin.movement add constraint movement_kind_rules check (
-    (kind = 'collection' and amount_minor > 0 and booking_id is not null
+    kind not in ('collection','legacy_deposit','legacy_paid','legacy_adjust','agency','discount','reversal')
+ or (kind = 'collection' and amount_minor > 0 and booking_id is not null
        and method in ('cash','transfer','card','other') and cash_effect and not derived)
  or (kind in ('legacy_deposit','legacy_paid') and amount_minor >= 0 and derived and cash_effect)
  or (kind = 'legacy_adjust' and derived and reason is not null and cash_effect)
  or (kind = 'agency' and method = 'agency' and not cash_effect and amount_minor >= 0)
  or (kind = 'discount' and amount_minor > 0 and method is null and not cash_effect and reason is not null)
- or (kind = 'reversal' and reverses_id is not null and reason is not null)
- or (kind = 'refund' and amount_minor < 0 and booking_id is not null and method in ('cash','transfer','card','other')
-       and cash_effect and not derived and reason is not null and overpay_minor = 0)
- or (kind = 'forfeit' and amount_minor > 0 and booking_id is not null and method is null
-       and not cash_effect and not derived and reason is not null and overpay_minor = 0));
+ or (kind = 'reversal' and reverses_id is not null and reason is not null));
+alter table fin.movement drop constraint if exists movement_kind_rules_cancel;
+alter table fin.movement add constraint movement_kind_rules_cancel check (kind not in ('refund','forfeit') or (
+     (kind = 'refund' and amount_minor < 0 and booking_id is not null and method in ('cash','transfer','card','other')
+        and cash_effect and not derived and reason is not null and overpay_minor = 0)
+  or (kind = 'forfeit' and amount_minor > 0 and booking_id is not null and method is null
+        and not cash_effect and not derived and reason is not null and overpay_minor = 0)));
 
 -- (b) Özet hesabında sayılan türler: iade S'yi düşürür (negatif, yuva değil). İadesiz kapora SAYILMAZ.
-create or replace function fin._counted_kinds() returns text[]
-language sql immutable security definer set search_path = pg_catalog, pg_temp as $$
-  select array['collection','legacy_deposit','legacy_paid','legacy_adjust','agency','discount','refund']::text[]
-$$;
+--     Kurulu listeden (F5 kuruluysa 'change' korunur); 'refund' F1 türlerinin hemen arkasına (iki kurulum sırası aynı gövde).
+do $$
+declare v_k text[] := fin._counted_kinds();
+  f1 constant text[] := array['collection','legacy_deposit','legacy_paid','legacy_adjust','agency','discount'];
+begin
+  v_k := array(select k from unnest(v_k) with ordinality u(k, o) where k = any(f1) order by o)
+      || array['refund']::text[]
+      || array(select k from unnest(v_k) with ordinality u(k, o) where not (k = any(f1) or k = 'refund') order by o);
+  execute 'create or replace function fin._counted_kinds() returns text[] language sql immutable security definer '
+       || 'set search_path = pg_catalog, pg_temp as '
+       || quote_literal(E'\n  select array[' || (select string_agg(quote_literal(k), ',' order by o) from unnest(v_k) with ordinality u(k, o))
+                        || E']::text[]\n');
+end $$;
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- (c) Talep tabloları (FK yok: hedef silinebilir, kişiler ve tekne talep anının değeri; F3 §4.1 gerekçesi)

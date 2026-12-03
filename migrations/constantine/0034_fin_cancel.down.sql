@@ -7,7 +7,8 @@
 --      sudo -u postgres psql -d constantine -c "\copy (select * from fin.change_request) to '/root/arsiv/fin-<tarih>/change_request.csv' csv header"
 --   2) sudo -u postgres psql -d constantine -v ON_ERROR_STOP=1 -v fin_drop_ok=1 -f .../0034_fin_cancel.down.sql
 -- audit.change'teki geçmiş satırları kalır (değişiklik geçmişi silinmez).
--- fin.movement CHECK'lerini ve fin._counted_kinds()'i 0029 metnine döndürür (damga '0029'); tabloları ve 0034 fonksiyonlarını
+-- fin.movement CHECK'lerinden ve fin._counted_kinds()'ten F4 türlerini çıkarır (F5 kurulu değilse 0029 metni, damga '0029';
+-- kuruluysa F5 türleri ve açık biçim kalır, damga '0036'); tabloları ve 0034 fonksiyonlarını
 -- ADLA düşürür; 0034 korunan nesne satırlarını ve iki tracked_table satırını siler. İki kez çalıştırılabilir.
 \if :{?fin_drop_ok}
 \else
@@ -84,13 +85,19 @@ drop table if exists fin.change_request;
 drop table if exists fin.cancel_request;
 drop function if exists fin._cx_fields_ok(jsonb);
 
--- fin.movement CHECK'leri ve fin._counted_kinds(): 0029 metni AYNEN (pg_dump eşitliği).
-do $do$ begin
+-- fin.movement CHECK'leri ve fin._counted_kinds() (ortak sözleşme, PARCA-F5 §3.4): F4 türleri listeden çıkar, diğer kurulu
+-- dilimin (F5) türleri ve sırası kalır; movement_kind_rules_cancel düşer. F5 kurulu değilse 0029 metni AYNEN (pg_dump eşitliği);
+-- kuruluysa açık biçimli movement_kind_rules F5'e ait olduğu için kalır.
+do $do$
+declare v_def text; v_kinds text[]; v_k text[];
+begin
   if to_regclass('fin.movement') is null then return; end if;
-  execute 'alter table fin.movement drop constraint if exists movement_kind_check';
-  execute $q$alter table fin.movement add constraint movement_kind_check check (kind in ('collection','legacy_deposit','legacy_paid','legacy_adjust','agency','discount','reversal'))$q$;
-  execute 'alter table fin.movement drop constraint if exists movement_kind_rules';
-  execute $q$alter table fin.movement add constraint movement_kind_rules check (
+  execute 'alter table fin.movement drop constraint if exists movement_kind_rules_cancel';
+  if to_regclass('fin.currency') is null then
+    execute 'alter table fin.movement drop constraint if exists movement_kind_check';
+    execute $q$alter table fin.movement add constraint movement_kind_check check (kind in ('collection','legacy_deposit','legacy_paid','legacy_adjust','agency','discount','reversal'))$q$;
+    execute 'alter table fin.movement drop constraint if exists movement_kind_rules';
+    execute $q$alter table fin.movement add constraint movement_kind_rules check (
     (kind = 'collection' and amount_minor > 0 and booking_id is not null
        and method in ('cash','transfer','card','other') and cash_effect and not derived)
  or (kind in ('legacy_deposit','legacy_paid') and amount_minor >= 0 and derived and cash_effect)
@@ -98,13 +105,33 @@ do $do$ begin
  or (kind = 'agency' and method = 'agency' and not cash_effect and amount_minor >= 0)
  or (kind = 'discount' and amount_minor > 0 and method is null and not cash_effect and reason is not null)
  or (kind = 'reversal' and reverses_id is not null and reason is not null))$q$;
-  execute $q$create or replace function fin._counted_kinds() returns text[]
+    execute $q$create or replace function fin._counted_kinds() returns text[]
 language sql immutable security definer set search_path = pg_catalog, pg_temp as $$
   select array['collection','legacy_deposit','legacy_paid','legacy_adjust','agency','discount']::text[]
 $$$q$;
+  else
+    select pg_get_constraintdef(c.oid) into v_def from pg_constraint c
+     where c.conrelid = 'fin.movement'::regclass and c.conname = 'movement_kind_check';
+    v_kinds := array(select m[1] from regexp_matches(coalesce(v_def, ''), '''([a-z_]+)''', 'g') with ordinality x(m, o) order by o);
+    if cardinality(v_kinds) = 0 then raise exception '0034 down: movement_kind_check okunamadı'; end if;
+    if v_kinds && array['refund','forfeit'] then
+      v_kinds := array(select k from unnest(v_kinds) with ordinality u(k, o) where k not in ('refund','forfeit') order by o);
+      execute 'alter table fin.movement drop constraint if exists movement_kind_check';
+      execute format('alter table fin.movement add constraint movement_kind_check check (kind in (%s))',
+                     (select string_agg(quote_literal(k), ',' order by o) from unnest(v_kinds) with ordinality u(k, o)));
+    end if;
+    v_k := fin._counted_kinds();
+    if 'refund' = any(v_k) then
+      v_k := array(select k from unnest(v_k) with ordinality u(k, o) where k <> 'refund' order by o);
+      execute 'create or replace function fin._counted_kinds() returns text[] language sql immutable security definer '
+           || 'set search_path = pg_catalog, pg_temp as '
+           || quote_literal(E'\n  select array[' || (select string_agg(quote_literal(k), ',' order by o) from unnest(v_k) with ordinality u(k, o))
+                            || E']::text[]\n');
+    end if;
+  end if;
   perform set_config('search_path', 'pg_catalog, pg_temp', true);
   if to_regclass('audit.guarded_object') is not null then
-    perform audit._guard_put('function', 'fin', 'fin._counted_kinds()', '0029');
+    perform audit._guard_put('function', 'fin', 'fin._counted_kinds()', case when to_regclass('fin.currency') is null then '0029' else '0036' end);
   end if;
 end $do$;
 
