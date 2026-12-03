@@ -22,7 +22,8 @@ import { loadSettlementConfig } from '../fin/partnership-config.js';
 describe.skipIf(!FIN_PG_ENABLED)('F8 hesaplaşma satırları (gerçek PG)', () => {
   let sql: postgres.Sql;
   let fx: CutoverFx;
-  const END = istDay(1) > '2026-12-31' ? istDay(1) : '2026-12-31';
+  // beforeAll'da: describe gövdesi PG'siz koşuda da (atlanırken) toplanır; istDay psql çağırır (PG'siz koşuyu düşürüyordu).
+  let END = '2026-12-31';
   const err = (o: FinOut) => ({ code: (o as any).error?.code, message: (o as any).error?.message, constraint: (o as any).error?.constraint_name });
   const call = (uid: string, fn: string, arg: Record<string, unknown>) => finCall(sql, uid, fn, arg);
   const lines = async (boat: string): Promise<SettlementLine[]> => (await settlementLines(sql, boat, CUT, END)).map((l) => ({
@@ -36,6 +37,7 @@ describe.skipIf(!FIN_PG_ENABLED)('F8 hesaplaşma satırları (gerçek PG)', () =
   const ids: Record<string, string> = {};
 
   beforeAll(async () => {
+    END = istDay(1) > '2026-12-31' ? istDay(1) : '2026-12-31';
     sql = await openPg(6);
     fx = await setupCutover(sql);
     const cash = accountOf({ owner_kind: 'boat', boat: CONSTANTINE, kind: 'cash' })!;
