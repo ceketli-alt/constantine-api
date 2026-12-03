@@ -150,8 +150,23 @@ create_db() {
 # (fin-pg-helpers installFx/uninstallFx) ve F5'siz tabana göre yazıldı: önce 0036 down (fin_drop_ok=1: dökümde satır yok;
 # para birimi ve F5 hareketi koşulları dökümde tetiklenmez; S4-1 gövdesi döküm metninden geri takılır). 0029 down 0036
 # kuruluyken durduğu için F1 dalından ÖNCE; F6/F3 dallarından bağımsız.
+# 3 Ara 2026 (F7): 0038/0039 canlıya alınınca döküm fin.account / fin.count / ... , fin.movement'ın kasa sütunlarını ve
+# public.expenses tetikleyicilerini (boat_id NULL olabilir) taşır. 0036 down 0038 kuruluyken durduğu için ÖNCE 0039 down,
+# 0038 down (fin_drop_ok=1: döküm yalnız şema; tohum hesapları dökümde yok). create_db'de fikstürlerden önce de koşar.
+drop_kasa_layer() {
+  local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.account') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_trigger WHERE tgname IN ('fin_expenses_kasa_guard','fin_expenses_kasa_sync','fin_movement_kasa_stamp'))")" = t ]; then
+    echo "[testdb] dökümde F7 kasa katmanı var → kaldırılıyor (0039 down, 0038 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0039_fin_kasa_on.down.sql" >/dev/null
+    if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.account') IS NOT NULL")" = t ]; then
+      PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0038_fin_kasa.down.sql" >/dev/null
+    fi
+  fi
+}
+
 drop_fx_layer() {
   local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
+  drop_kasa_layer
   if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.currency') IS NOT NULL")" = t ]; then
     echo "[testdb] dökümde F5 döviz katmanı (0036) var → kaldırılıyor (0036 down)"
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0036_fin_fx.down.sql" >/dev/null
@@ -226,6 +241,8 @@ apply_owner_migrations() {
   # döküm fin taşıyorsa önce 0030 down, sonra 0029 down ile fin'siz tabana dönülür (şema dökümünde satır yok → güvenli).
   # F6 (0037) canlıya alınınca döküm ortaklık tablolarını / partner_transactions.boat_id'yi taşır: 0029 down 0037'yi
   # görünce durduğu için ÖNCE 0037 down (fin_drop_ok=1: dökümde satır yok). F1'den bağımsız (F6 F1'siz de kurulabilir).
+  # F7 (0038/0039): ortaklık ve döviz bloklarından ÖNCE (0036 down 0038 kuruluyken durur).
+  drop_kasa_layer
   if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.partnership') IS NOT NULL OR to_regclass('fin.settlement_rule') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.partner_transactions'::regclass AND attname = 'boat_id' AND NOT attisdropped)")" = t ]; then
     echo "[testdb] dökümde ortaklık katmanı (0037) var → ortaklıksız tabana dönülüyor (0037 down)"
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0037_fin_partnership.down.sql" >/dev/null

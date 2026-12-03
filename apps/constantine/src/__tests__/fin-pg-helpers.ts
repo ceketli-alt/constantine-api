@@ -260,3 +260,57 @@ export function expectErr(o: FinOut, code: string, constraintOrMessage: string, 
   if (code === '42501') expectFn(e?.constraint_name, String(e?.message)).toBe(constraintOrMessage);
   else if (code === 'P0001') expectFn(e?.message, String(e?.message)).toBe(constraintOrMessage);
 }
+
+/**
+ * F7 (0038 / 0039) durum sözleşmesi (PARCA-F7 §8.5): her F7 PG dosyası beforeAll'da installKasa(), afterAll'da uninstallKasa()
+ * — kasa hareketlerini ve Merkez giderlerini süper kullanıcıyla siler (yalnız atılabilir küme; canlıda hareket silinmez),
+ * 0039 down, 0038 down (fin_drop_ok=1). F5 (0036) ve F1 sonra uninstallFx() ile kalkar.
+ */
+const f7 = (n: string) => path.join(MIG, n);
+export const kasaInstalled = (): boolean => suJson<boolean>(`select to_json(to_regclass('fin.account') is not null)`) === true;
+export function installKasa(on = true): void {
+  installFx(true);
+  su(['-f', f7('0038_fin_kasa.sql')]);
+  if (on) su(['-f', f7('0039_fin_kasa_on.sql')]);
+}
+export function kasaOn(): void { su(['-f', f7('0039_fin_kasa_on.sql')]); }
+export function kasaOff(): void { su(['-f', f7('0039_fin_kasa_on.down.sql')]); }
+export function uninstallKasa(): void {
+  if (!kasaInstalled()) return;
+  su(['-c', `alter table fin.movement disable trigger user;
+    delete from fin.movement where account_id is not null or expense_id is not null
+       or reverses_id in (select id from fin.movement where account_id is not null or expense_id is not null);
+    alter table fin.movement enable trigger user;
+    delete from public.expenses where boat_id is null;`]);
+  su(['-f', f7('0039_fin_kasa_on.down.sql')]);
+  su(['-v', 'fin_drop_ok=1', '-f', f7('0038_fin_kasa.down.sql')]);
+}
+
+export interface NewExpense {
+  boat: string | null; amount: number; currency?: string; rate?: number; date?: string; status?: 'pending' | 'approved' | 'rejected';
+  created_by?: string | null; category?: string; description?: string;
+}
+/** Sistem bağlamında (claim'siz → bekçiler geçirir) gider açar. */
+export async function newExpense(sql: postgres.Sql, o: NewExpense): Promise<string> {
+  const id = randomUUID();
+  const rate = o.rate ?? 1;
+  await sql`insert into public.expenses(id, date, category, amount, currency, exchange_rate, amount_try, status, created_by, boat_id, description)
+    values (${id}::uuid, ${o.date ?? '2026-12-02'}::date, ${o.category ?? 'Yakıt'}, ${o.amount}, ${o.currency ?? 'TRY'}, ${rate},
+            ${Math.round(o.amount * rate * 100) / 100}, ${o.status ?? 'pending'}::public.expense_status, ${o.created_by ?? null}::uuid,
+            ${o.boat}::uuid, ${o.description ?? 'FX F7'})`;
+  return id;
+}
+
+/** Hesabın bakiyesi (fin.balance; süper kullanıcıyla). */
+export function balanceOf(accountId: string): number {
+  return Number(suJson<number>(`select to_json(coalesce((select balance_minor from fin.balance where account_id = '${accountId}'), 0))`));
+}
+
+/** Hesap kimliği (yoksa null). Merkez'de varsayılan hesap. */
+export function accountOf(o: { owner_kind: 'boat' | 'merkez' | 'escrow' | 'advance'; boat?: string | null; holder?: string | null;
+  currency?: string; kind?: 'cash' | 'bank' }): string | null {
+  const cond = [`owner_kind = '${o.owner_kind}'`, `currency = '${o.currency ?? 'TRY'}'`, `kind = '${o.kind ?? 'cash'}'`,
+    o.boat ? `boat_id = '${o.boat}'` : 'boat_id is null', o.holder ? `holder_profile_id = '${o.holder}'` : 'holder_profile_id is null'];
+  if (o.owner_kind === 'merkez') cond.push('is_default');
+  return suJson<string | null>(`select to_json((select id from fin.account where ${cond.join(' and ')} limit 1))`);
+}

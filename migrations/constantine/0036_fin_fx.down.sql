@@ -26,6 +26,13 @@ set local lock_timeout = '3s';
 set local statement_timeout = '60s';
 select set_config('cy.fin_drop_ok', :'fin_drop_ok', true) as fin_drop_ok \gset
 
+-- 3 Ara 2026 (F7): fin.account.currency fin.currency'ye FK; 0036 down F7 kuruluyken F1 kapalı biçim kurallarına dönebilirdi.
+do $$ begin
+  if to_regclass('fin.account') is not null then
+    raise exception '0036 down: F7 kasa (0038) kurulu; önce 0039 down, 0038 down';
+  end if;
+end $$;
+
 do $$
 declare
   v_bad boolean := false;
