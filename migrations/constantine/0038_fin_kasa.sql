@@ -1951,6 +1951,12 @@ create or replace function fin.kasa_table_guard() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
   if session_user = 'postgres' then return coalesce(new, old); end if;
+  -- Dağıtım ve planlanan kaynak ayar niteliğinde (S-23): yöneticinin sahip geri alması (audit.undo_apply, cy.undoing) geçer
+  -- (F3/F5 ayar bekçileriyle aynı kural).
+  if tg_table_name in ('merkez_allocation', 'expense_source') and coalesce(current_setting('cy.undoing', true), '') = '1'
+     and coalesce(public.app_is_admin(), false) then
+    return coalesce(new, old);
+  end if;
   if tg_op = 'DELETE' then
     if tg_table_name in ('merkez_allocation', 'expense_source') then
       if coalesce(current_setting('cy.fin_kasa', true), '') = '1'
@@ -2009,12 +2015,14 @@ end $$;
 -- ─────────────────────────────────────────────────────────────────────────────
 reset role;
 -- S-23: hesap / sayım / düzeltme talebi / teslim para kaydının parçası (geri alınamaz); dağıtım ve planlanan kaynak ayar.
+-- merkez_allocation'ın anahtarı bileşik (expense_id, boat_id): audit._undo_policy tek sütunlu anahtar ister → geri alınamaz
+-- olarak kaydedilir (dürüst kayıt; dağıtım "Dağıt" ile yeniden yapılır). expense_source tek anahtarlı, geri alınır.
 insert into audit.tracked_table(table_schema, table_name, pk_cols, ops, undoable) values
   ('fin', 'account', '{id}', 'IUD', false),
   ('fin', 'count', '{id}', 'IUD', false),
   ('fin', 'adjust_request', '{id}', 'IUD', false),
   ('fin', 'handover', '{id}', 'IUD', false),
-  ('fin', 'merkez_allocation', '{expense_id,boat_id}', 'IUD', true),
+  ('fin', 'merkez_allocation', '{expense_id,boat_id}', 'IUD', false),
   ('fin', 'expense_source', '{expense_id}', 'IUD', true)
 on conflict (table_schema, table_name) do update set undoable = excluded.undoable, enabled = true
   where audit.tracked_table.undoable is distinct from excluded.undoable or audit.tracked_table.enabled is distinct from true;
