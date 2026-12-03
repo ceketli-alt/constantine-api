@@ -127,5 +127,36 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 × F5 migration sırası (gerçek PG)', () 
     su(['-f', f('0030_fin_ledger_on.sql')]);
     expect(broken()).toBeNull();
   }, 300_000);
+  it('X-M3: acente onayı gövdesi (S4-1): F3/F4 dokunmaz; 0036 iki satırı takar (iki sırada aynı metin); 0036 down bayt bayt geri', () => {
+    const fn = `'public._rpc0020_approve_agency_request(uuid, numeric, uuid, uuid)'::regprocedure`;
+    const body = () => suJson<string>(`select to_json(pg_get_functiondef(${fn}))`);
+    const b0 = body();
+    // 0036'nın takas ettiği iki satır (0036_fin_fx.sql §9): sütun listesi ve değer listesi
+    const COLS_OLD = 'payment_status, status, approval_status, notes, channel_id, created_by';
+    const VALS_OLD = "'pending', 'confirmed', 'approved', v_notes, p_channel_id, p_user_id";
+    expect(b0.split(COLS_OLD).length - 1).toBe(1);
+    expect(b0.split(VALS_OLD).length - 1).toBe(1);
+    up34(); up35();
+    expect(body()).toBe(b0);                                  // F4 gövdeye dokunmaz
+    up36();
+    const b1 = body();
+    expect(b1).not.toBe(b0);
+    // fark yalnız iki satırın sonu: eski satırlar yeni satırların öneki
+    const strip = (t: string) => t
+      .replace(`${COLS_OLD}, currency, exchange_rate, total_price_try`, COLS_OLD)
+      .replace(new RegExp(`${VALS_OLD.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}, case when [^\n]*total_try'\\)::numeric end`), VALS_OLD);
+    expect(strip(b1)).toBe(b0);
+    expect(b1).toContain("current_setting('cy.fin_fx_agency', true)");
+    up36();
+    expect(body()).toBe(b1);                                  // ikinci kez: "zaten uygulanmış"
+    down36();
+    expect(body()).toBe(b0);
+    down35(); down34();
+    up36(); up34(); up35();                                   // ters sıra: aynı gövde
+    expect(body()).toBe(b1);
+    down35(); down34(); down36();
+    expect(body()).toBe(b0);
+    expect(broken()).toBeNull();
+  }, 300_000);
 });
 
