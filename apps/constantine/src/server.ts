@@ -762,6 +762,14 @@ if (FIN.partnership) {
   );
 }
 
+// PARCA-F4 §5.5: açılışta bir kez 0034 kontrolü (beklemeden; kapalıyken sorgu ve log yok).
+if (FIN.cancel) {
+  void Promise.resolve(sql`SELECT to_regclass('fin.cancel_request') IS NOT NULL AS ok`).then(
+    (r) => (r[0]?.ok === true ? console.log('[fin] cancel=on') : console.error('[fin] FIN_CANCEL=on ama 0034 uygulanmamış')),
+    () => console.error('[fin] cancel kontrolü başarısız'),
+  );
+}
+
 // Bilinmeyen /functions/v1/<fn> → temiz 404
 app.all('/functions/v1/:fn', (c) => c.json({
   error: 'function_not_found',

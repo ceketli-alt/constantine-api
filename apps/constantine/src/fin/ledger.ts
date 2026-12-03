@@ -14,6 +14,8 @@ export const CURRENCIES = ['TRY', 'EUR', 'USD'] as const;
 export const METHODS = ['cash', 'transfer', 'card', 'other'] as const;
 export const OVERPAY_CLASSES = ['price_update', 'tip', 'extra', 'to_refund'] as const;
 export const KINDS = ['collection', 'legacy_deposit', 'legacy_paid', 'legacy_adjust', 'agency', 'discount', 'reversal'] as const;
+/** F4 (FIN_CANCEL açıkken) ek hareket türleri: iade ve iadesiz kapora. */
+export const CANCEL_KINDS = ['refund', 'forfeit'] as const;
 
 function isObj(b: unknown): b is Record<string, unknown> {
   return !!b && typeof b === 'object' && !Array.isArray(b);
@@ -109,8 +111,9 @@ export function parseAdopt(b: unknown): Parsed {
   return { ok: true, value: { booking_id: String(b.booking_id).toLowerCase(), reason: b.reason.trim() } };
 }
 
-/** GET movements: from, to (≤ 400 gün), boat_id?, holder_id?, kind?, cursor?, limit? (≤ 500), format? */
-export function parseMovementsQuery(q: Record<string, string | undefined>): Parsed {
+/** GET movements: from, to (≤ 400 gün), boat_id?, holder_id?, kind?, cursor?, limit? (≤ 500), format?
+ *  opts.cancel (FIN_CANCEL açık): kind süzgeci refund / forfeit'i de kabul eder; kapalıyken bugünkü 7 tür. */
+export function parseMovementsQuery(q: Record<string, string | undefined>, opts: { cancel?: boolean } = {}): Parsed {
   const value: Record<string, unknown> = {};
   for (const k of ['from', 'to'] as const) {
     const v = q[k];
@@ -129,7 +132,9 @@ export function parseMovementsQuery(q: Record<string, string | undefined>): Pars
     value[k] = v.toLowerCase();
   }
   if (q.kind !== undefined && q.kind !== '') {
-    if (!KINDS.includes(q.kind as never)) return { ok: false, field: 'kind' };
+    if (!KINDS.includes(q.kind as never) && !(opts.cancel === true && CANCEL_KINDS.includes(q.kind as never))) {
+      return { ok: false, field: 'kind' };
+    }
     value.kind = q.kind;
   }
   if (q.cursor !== undefined && q.cursor !== '') {

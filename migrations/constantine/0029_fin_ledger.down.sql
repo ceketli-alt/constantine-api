@@ -1,5 +1,5 @@
 -- 0029 GERİ ALMA (2 Ara 2026). 0030 down'dan SONRA çalışır (0030 kuruluysa DURUR). F3 kuruluysa (0032) da DURUR:
--- önce 0033 down, 0032 down.
+-- önce 0033 down, 0032 down. F4 kuruluysa (0034) da DURUR: önce 0035 down, 0034 down.
 -- fin.movement'ta satır varsa DURUR. Bilerek düşürmek için:
 --   1) dışa aktar:
 --      sudo -u postgres psql -d constantine -c "\copy (select * from fin.movement) to '/root/arsiv/fin-<tarih>/movement.csv' csv header"
@@ -24,6 +24,10 @@ begin
   -- F3 (0032/0033) aynı fin şemasında: şema cascade ile düşerken F3 tablolarını sessizce silmesin (PARCA-F3 §9 S-17).
   if to_regclass('fin.conflict_setting') is not null then
     raise exception '0029 down: önce 0033 / 0032 down';
+  end if;
+  -- 3 Ara 2026 (F4): şema cascade ile talep tablolarını ve iade/iadesiz satırlarını sessizce silmesin.
+  if to_regclass('fin.cancel_request') is not null then
+    raise exception '0029 down: önce 0035 / 0034 down';
   end if;
   -- 3 Ara 2026 (F6): aşağıdaki `drop schema fin cascade` 0037'nin ortaklık tablolarını sessizce silerdi.
   if to_regclass('fin.partnership') is not null or to_regclass('fin.settlement_rule') is not null then

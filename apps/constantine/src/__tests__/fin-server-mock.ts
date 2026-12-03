@@ -20,6 +20,8 @@ export function createFinServerMock() {
     movementsPages: [] as unknown[],
     /** F6: 0037 kurulu mu (status sorgusu, FIN_PARTNERSHIP açıkken) */
     pinstalled: true,
+    /** F4: 0034 kurulu mu (status sorgusu cinstalled sütunu + açılış / hesaplaşma kontrolü, FIN_CANCEL açıkken) */
+    cinstalled: true,
     /** F6: sahip ön kontrolü (fin/partnership POST) */
     owner: { is_owner: false, configured: true } as { is_owner: boolean; configured: boolean },
   };
@@ -50,6 +52,12 @@ export function createFinServerMock() {
     tag.unsafe = (text: string, params?: unknown[]) => {
       trace.push({ unsafe: text, params });
       if (/^\s*(SET|RESET|SAVEPOINT|ROLLBACK)/i.test(text)) return Promise.resolve([]);
+      // F4: FIN_CANCEL açıkken fin/status metni unsafe ile kurulur (buildStatusSql).
+      if (/app_active_uid\(\) IS NOT NULL AS active/.test(text)) {
+        const u = state.users[String(ctx.userId)];
+        return Promise.resolve([{ active: !!u?.active, installed: state.installed, conflict_installed: state.conflictInstalled,
+          pinstalled: state.pinstalled, cinstalled: state.cinstalled }]);
+      }
       if (/fin\./.test(text)) {
         if (state.finThrow) return Promise.reject(state.finThrow);
         return Promise.resolve([{ r: state.finResult }]);
@@ -65,6 +73,7 @@ export function createFinServerMock() {
     if (/audit\.log_denied/.test(text)) { state.denied.push(values); return Promise.resolve([]); }
     if (/fin\.drift/.test(text)) return Promise.resolve([{ n: 0 }]);
     if (/to_regclass\('fin\.partnership'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.pinstalled }]);
+    if (/to_regclass\('fin\.cancel_request'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.cinstalled }]);
     if (/boat_assignments/.test(text)) return Promise.resolve(u ? [{ role: u.role, active: u.active, sva: false, asg: [] }] : []);
     if (/FROM profiles/.test(text)) return Promise.resolve(u ? [{ role: u.role }] : []);
     return Promise.resolve([]);

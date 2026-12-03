@@ -2,7 +2,7 @@
  * SPEC-FIN §2.2, PARCA-1 §3.1 — fin/flags.ts. Saf (DB yok).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { parseFinFlags, finAny, finConflictOn, finPartnership, resolveFinSlices, FIN_SLICES, type FinSliceDef } from '../fin/flags.js';
+import { parseFinFlags, finAny, finConflictOn, finPartnership, finCancelOn, resolveFinSlices, FIN_SLICES, type FinSliceDef } from '../fin/flags.js';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -10,9 +10,9 @@ const quiet = () => ({ warn: vi.fn(), error: vi.fn() });
 
 describe('FIN_LEDGER ayrıştırma', () => {
   it('tanımsız / off → kapalı; on → açık', () => {
-    expect(parseFinFlags({}, null)).toEqual({ ledger: false, conflict: false, partnership: false, any: false });
-    expect(parseFinFlags({ FIN_LEDGER: 'off' }, null)).toEqual({ ledger: false, conflict: false, partnership: false, any: false });
-    expect(parseFinFlags({ FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, conflict: false, partnership: false, any: true });
+    expect(parseFinFlags({}, null)).toEqual({ ledger: false, conflict: false, cancel: false, partnership: false, any: false });
+    expect(parseFinFlags({ FIN_LEDGER: 'off' }, null)).toEqual({ ledger: false, conflict: false, cancel: false, partnership: false, any: false });
+    expect(parseFinFlags({ FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, conflict: false, cancel: false, partnership: false, any: true });
   });
 
   it.each(['', 'ON', '1', 'true', ' on', 'Off', 'yes'])('%j → süreç başlamaz', (v) => {
@@ -35,7 +35,7 @@ describe('FIN_LEDGER ayrıştırma', () => {
 
   it('diğer süreç (anahtar yok) ve ilgisiz anahtarlar: kapalı, log yok', () => {
     const log = quiet();
-    expect(parseFinFlags({ OWNER_LAYER: 'on', RLS_MODE: 'shadow', PATH: '/bin' }, log)).toEqual({ ledger: false, conflict: false, partnership: false, any: false });
+    expect(parseFinFlags({ OWNER_LAYER: 'on', RLS_MODE: 'shadow', PATH: '/bin' }, log)).toEqual({ ledger: false, conflict: false, cancel: false, partnership: false, any: false });
     expect(log.warn).not.toHaveBeenCalled();
     expect(log.error).not.toHaveBeenCalled();
   });
@@ -44,8 +44,8 @@ describe('FIN_LEDGER ayrıştırma', () => {
 describe('bilinmeyen FIN_* anahtarı', () => {
   it('uyarı yazılır, yok sayılır (değeri ne olursa olsun throw etmez)', () => {
     const log = quiet();
-    expect(parseFinFlags({ FIN_LEDGER: 'on', FIN_CANCEL: 'on', FIN_X: 'bozuk' }, log)).toEqual({ ledger: true, conflict: false, partnership: false, any: true });
-    expect(log.warn.mock.calls.map((c) => c[0])).toEqual(['[fin] bilinmeyen anahtar FIN_CANCEL', '[fin] bilinmeyen anahtar FIN_X']);
+    expect(parseFinFlags({ FIN_LEDGER: 'on', FIN_KASA: 'on', FIN_X: 'bozuk' }, log)).toEqual({ ledger: true, conflict: false, cancel: false, partnership: false, any: true });
+    expect(log.warn.mock.calls.map((c) => c[0])).toEqual(['[fin] bilinmeyen anahtar FIN_KASA', '[fin] bilinmeyen anahtar FIN_X']);
     expect(log.error).not.toHaveBeenCalled();
   });
 
@@ -102,9 +102,11 @@ describe('bağımlılık grafiği (§2.2: eksik bağımlılık → dilim kapalı
     expect(() => resolveFinSlices({ FIN_LEDGER: 'on', FIN_KASA: 'On' }, G, null)).toThrow('[fin] FIN_KASA yalnız on|off olabilir');
   });
 
-  it('gerçek grafik (F1 + F3 + F6): FIN_LEDGER, FIN_CONFLICT, FIN_PARTNERSHIP; bağımlılıkları yok; her bağımlılık grafikte önce tanımlı', () => {
-    expect(FIN_SLICES.map((d) => d.env)).toEqual(['FIN_LEDGER', 'FIN_CONFLICT', 'FIN_PARTNERSHIP']);
-    expect(FIN_SLICES.every((d) => d.deps.length === 0)).toBe(true);
+  it('gerçek grafik (F1 + F3 + F4 + F6): FIN_CANCEL → FIN_LEDGER, diğerlerinin bağımlılığı yok; her bağımlılık grafikte önce tanımlı', () => {
+    expect(FIN_SLICES.map((d) => d.env)).toEqual(['FIN_LEDGER', 'FIN_CONFLICT', 'FIN_CANCEL', 'FIN_PARTNERSHIP']);
+    expect(Object.fromEntries(FIN_SLICES.map((d) => [d.env, d.deps]))).toEqual({
+      FIN_LEDGER: [], FIN_CONFLICT: [], FIN_CANCEL: ['FIN_LEDGER'], FIN_PARTNERSHIP: [],
+    });
     for (const g of [FIN_SLICES, G]) {
       const seen = new Set<string>();
       for (const d of g) {
@@ -117,9 +119,9 @@ describe('bağımlılık grafiği (§2.2: eksik bağımlılık → dilim kapalı
 
 describe('FIN_CONFLICT (F3, PARCA-F3 §5.1)', () => {
   it('on → conflict açık (F1 kapalıyken de: bağımlılık yok); any açık', () => {
-    expect(parseFinFlags({ FIN_CONFLICT: 'on' }, null)).toEqual({ ledger: false, conflict: true, partnership: false, any: true });
-    expect(parseFinFlags({ FIN_CONFLICT: 'on', FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, conflict: true, partnership: false, any: true });
-    expect(parseFinFlags({ FIN_CONFLICT: 'off', FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, conflict: false, partnership: false, any: true });
+    expect(parseFinFlags({ FIN_CONFLICT: 'on' }, null)).toEqual({ ledger: false, conflict: true, cancel: false, partnership: false, any: true });
+    expect(parseFinFlags({ FIN_CONFLICT: 'on', FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, conflict: true, cancel: false, partnership: false, any: true });
+    expect(parseFinFlags({ FIN_CONFLICT: 'off', FIN_LEDGER: 'on' }, null)).toEqual({ ledger: true, conflict: false, cancel: false, partnership: false, any: true });
     expect(finAny({ FIN_CONFLICT: 'on' })).toBe(true);
     expect(finConflictOn({ FIN_CONFLICT: 'on' })).toBe(true);
     expect(finConflictOn({})).toBe(false);
@@ -144,11 +146,11 @@ describe('FIN_CONFLICT (F3, PARCA-F3 §5.1)', () => {
 describe('FIN_PARTNERSHIP ayrıştırma (F6, PARCA-F6 §4.1, T-1)', () => {
   it('tanımsız / off → kapalı (uyarı yok); on → açık, FIN_LEDGER\'a bağlı değil; any', () => {
     const log = quiet();
-    expect(parseFinFlags({}, log)).toEqual({ ledger: false, conflict: false, partnership: false, any: false });
-    expect(parseFinFlags({ FIN_PARTNERSHIP: 'off' }, log)).toEqual({ ledger: false, conflict: false, partnership: false, any: false });
-    expect(parseFinFlags({ FIN_PARTNERSHIP: 'on' }, log)).toEqual({ ledger: false, conflict: false, partnership: true, any: true });
-    expect(parseFinFlags({ FIN_LEDGER: 'on', FIN_PARTNERSHIP: 'on' }, log)).toEqual({ ledger: true, conflict: false, partnership: true, any: true });
-    expect(parseFinFlags({ FIN_LEDGER: 'on', FIN_PARTNERSHIP: 'off' }, log)).toEqual({ ledger: true, conflict: false, partnership: false, any: true });
+    expect(parseFinFlags({}, log)).toEqual({ ledger: false, conflict: false, cancel: false, partnership: false, any: false });
+    expect(parseFinFlags({ FIN_PARTNERSHIP: 'off' }, log)).toEqual({ ledger: false, conflict: false, cancel: false, partnership: false, any: false });
+    expect(parseFinFlags({ FIN_PARTNERSHIP: 'on' }, log)).toEqual({ ledger: false, conflict: false, cancel: false, partnership: true, any: true });
+    expect(parseFinFlags({ FIN_LEDGER: 'on', FIN_PARTNERSHIP: 'on' }, log)).toEqual({ ledger: true, conflict: false, cancel: false, partnership: true, any: true });
+    expect(parseFinFlags({ FIN_LEDGER: 'on', FIN_PARTNERSHIP: 'off' }, log)).toEqual({ ledger: true, conflict: false, cancel: false, partnership: false, any: true });
     expect(log.warn).not.toHaveBeenCalled();
     expect(log.error).not.toHaveBeenCalled();
   });
@@ -172,6 +174,50 @@ describe('FIN_PARTNERSHIP ayrıştırma (F6, PARCA-F6 §4.1, T-1)', () => {
       expect(finPartnership()).toBe(true);
     } finally {
       if (saved === undefined) delete process.env.FIN_PARTNERSHIP; else process.env.FIN_PARTNERSHIP = saved;
+    }
+    expect(w).not.toHaveBeenCalled();
+    expect(e).not.toHaveBeenCalled();
+  });
+});
+
+describe('FIN_CANCEL ayrıştırma (F4, PARCA-F4 §5.1)', () => {
+  it('FIN_LEDGER kapalıyken → kapalı + tek satır hata (süreç durmaz)', () => {
+    const log = quiet();
+    expect(parseFinFlags({ FIN_CANCEL: 'on' }, log)).toEqual({ ledger: false, conflict: false, cancel: false, partnership: false, any: false });
+    expect(log.error.mock.calls.map((c) => c[0])).toEqual(['[fin] FIN_CANCEL=on ama FIN_LEDGER kapalı → FIN_CANCEL kapalı sayıldı']);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it('FIN_LEDGER açık → açık; off / tanımsız → kapalı, log yok', () => {
+    const log = quiet();
+    expect(parseFinFlags({ FIN_CANCEL: 'on', FIN_LEDGER: 'on' }, log)).toEqual({ ledger: true, conflict: false, cancel: true, partnership: false, any: true });
+    expect(parseFinFlags({ FIN_CANCEL: 'off', FIN_LEDGER: 'on' }, log)).toEqual({ ledger: true, conflict: false, cancel: false, partnership: false, any: true });
+    expect(parseFinFlags({ FIN_CANCEL: 'on', FIN_LEDGER: 'on', FIN_CONFLICT: 'on', FIN_PARTNERSHIP: 'on' }, log))
+      .toEqual({ ledger: true, conflict: true, cancel: true, partnership: true, any: true });
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  it.each(['', 'ON', '1', 'true'])('%j → süreç başlamaz', (v) => {
+    expect(() => parseFinFlags({ FIN_LEDGER: 'on', FIN_CANCEL: v }, null)).toThrow('[fin] FIN_CANCEL yalnız on|off olabilir');
+    expect(() => finCancelOn({ FIN_LEDGER: 'on', FIN_CANCEL: v })).toThrow('[fin] FIN_CANCEL yalnız on|off olabilir');
+  });
+
+  it('finCancelOn log yazmaz; bağımlılığı çözer; varsayılan process.env', () => {
+    const w = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const e = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(finCancelOn({ FIN_CANCEL: 'on' })).toBe(false);
+    expect(finCancelOn({ FIN_CANCEL: 'on', FIN_LEDGER: 'on' })).toBe(true);
+    expect(finCancelOn({})).toBe(false);
+    const saved = [process.env.FIN_CANCEL, process.env.FIN_LEDGER] as const;
+    try {
+      delete process.env.FIN_CANCEL;
+      expect(finCancelOn()).toBe(false);
+      process.env.FIN_CANCEL = 'on'; process.env.FIN_LEDGER = 'on';
+      expect(finCancelOn()).toBe(true);
+    } finally {
+      if (saved[0] === undefined) delete process.env.FIN_CANCEL; else process.env.FIN_CANCEL = saved[0];
+      if (saved[1] === undefined) delete process.env.FIN_LEDGER; else process.env.FIN_LEDGER = saved[1];
     }
     expect(w).not.toHaveBeenCalled();
     expect(e).not.toHaveBeenCalled();

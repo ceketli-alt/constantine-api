@@ -21,7 +21,11 @@ import type { FinRouteOptions } from './routes.js';
 
 type Tx = any;
 
-export interface FinRunOut { body: unknown; booking?: string | null; boat?: string | null; raw?: Response; denied?: string }
+export interface FinRunOut {
+  body: unknown; booking?: string | null; boat?: string | null; raw?: Response; denied?: string;
+  /** F4 (PARCA-F4 §5.2): işlem COMMIT edildikten SONRA çağrılır; dönüşü gövdeye `calendar` anahtarıyla eklenir. */
+  after?: () => Promise<Record<string, unknown>>;
+}
 export type FinRun = (c: Context, endpoint: string, opts: FinRouteOptions,
   fn: (tx: Tx, auth: AuthContext) => Promise<FinRunOut>) => Promise<Response>;
 
