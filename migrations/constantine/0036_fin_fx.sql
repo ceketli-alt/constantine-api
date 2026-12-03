@@ -370,12 +370,14 @@ $$;
 
 -- Kur farkı (TL kuruş): tahsilat / para üstü (ya da onların ters kaydı), kaynağı rezervasyon kuru değilse:
 -- tahsilat günü TL karşılığı − rezervasyon para birimindeki tutarın BUGÜNKÜ rezervasyon kuruyla TL'si. Değilse null.
+-- F4 (0034) birleşimi: döviz tahsilatının iadesi aslının kuruyla yazılır (rate_source aslınınki); onun farkı da sayılır, böylece
+-- tam iadede kur farkı toplamı 0 olur. F4 kurulu değilse 'refund' satırı yoktur (davranış aynı).
 create or replace function fin._fx_diff(m fin.movement, p_bcur text, p_brate numeric) returns bigint
 language plpgsql stable security definer set search_path = pg_catalog, pg_temp as $$
 declare v_kind text := m.kind;
 begin
   if m.kind = 'reversal' then select o.kind into v_kind from fin.movement o where o.id = m.reverses_id; end if;
-  if coalesce(v_kind, '') not in ('collection', 'change') or m.rate_source = 'booking' or m.amount_bc_minor is null or p_bcur is null then
+  if coalesce(v_kind, '') not in ('collection', 'change', 'refund') or m.rate_source = 'booking' or m.amount_bc_minor is null or p_bcur is null then
     return null;
   end if;
   return m.amount_try_minor - fin.convert_minor(m.amount_bc_minor, case when p_bcur = 'TRY' then 1 else p_brate end, false,

@@ -245,12 +245,14 @@ language sql stable security definer set search_path = pg_catalog, pg_temp as $$
 $$;
 
 -- Nakit S (rezervasyon para biriminde; acente, indirim ve fiyat dışı fazla hariç; iade düşer).
+-- F5 (0036) kuruluysa döviz tahsilatının para üstü bacağı ('change', negatif, S'ye sayılır) da düşer: aksi halde para üstü
+-- verilmiş tahsilatta iade alınandan fazla olurdu. Bahşiş / kart farkı S dışı (iadeye girmez).
 create or replace function fin._cx_s_cash(p_booking uuid) returns bigint
 language sql stable security definer set search_path = pg_catalog, pg_temp as $$
   select coalesce(sum(fin._price_part(m)), 0)::bigint
     from fin.movement m
    where m.booking_id = p_booking and m.cash_effect
-     and m.kind in ('collection','legacy_deposit','legacy_paid','legacy_adjust','refund')
+     and m.kind in ('collection','legacy_deposit','legacy_paid','legacy_adjust','refund','change')
      and not exists (select 1 from fin.movement r where r.reverses_id = m.id)
 $$;
 
@@ -451,7 +453,7 @@ declare
   v_prev text := current_setting('cy.fin_cancel', true);
   b public.bookings; c fin.cancel_request;
   v_s bigint; v_r bigint; v_ids uuid[] := '{}'; v_label text;
-  a record; x fin.movement; m fin.movement; v jsonb;
+  a record; x fin.movement; m fin.movement; src fin.movement; v jsonb; v_fxrow boolean; v_prev_fx text;
 begin
   select q.uid, q.is_admin into v_uid, v_admin from fin._actor() q;
   b := fin._lock_booking(r.target_id, false);
@@ -499,11 +501,29 @@ begin
   else
     for a in select * from fin._cx_alloc(b.id, v_r) loop
       if a.refund > 0 then
-        x := fin._row_bc(b, -a.refund);
+        select q.* into src from fin.movement q where q.id = a.src_id;
+        v_fxrow := src.rate_source <> 'booking' and src.amount_bc_minor > 0;
+        if v_fxrow then
+          -- F5 döviz satırı (TCMB / elle kur): iade tahsilatın para biriminde ve ASIL kuruyla (kur alanları birebir kopya;
+          -- tutarlar aslının oranıyla: bc = −iade, para birimi ve TL tutarı aynı oranda, fin.convert_minor ile).
+          -- F1 satırı (rezervasyon kuru) aşağıdaki gibi rezervasyon para biriminde kalır (PARCA-F4 §4.2 bilinen sınır).
+          x := src;
+          x.id := null; x.created_at := null; x.pair_id := null; x.reverses_id := null; x.account_id := null; x.holder_note := null;
+          x.overpay_class := null; x.overpay_minor := 0;
+          x := jsonb_populate_record(x, '{"escrow_boat_id": null, "fee_pct": null, "fee_segment": null}'::jsonb);
+          x.amount_bc_minor := -a.refund;
+          x.amount_minor := -fin.convert_minor(a.refund, src.amount_minor::numeric / src.amount_bc_minor, false);
+          x.amount_try_minor := -fin.convert_minor(a.refund, src.amount_try_minor::numeric / src.amount_bc_minor, false);
+          v_prev_fx := current_setting('cy.fin_fx', true);
+          perform set_config('cy.fin_fx', '1', true);      -- 0036 bekçisi: kur alanlı satır yalnız bu yollardan
+        else
+          x := fin._row_bc(b, -a.refund);
+        end if;
         x.kind := 'refund'; x.method := a.method; x.cash_effect := true; x.holder_profile_id := a.holder;
         x.reason := v_label; x.business_date := fin._today(); x.created_by := v_uid; x.derived := false;
         x.client_key := public.uuid_generate_v5(fin._ns(), 'refund:' || c.id::text || ':' || a.src_id::text);
         x := fin._insert(x);
+        if v_fxrow then perform set_config('cy.fin_fx', coalesce(v_prev_fx, ''), true); end if;
         v_ids := v_ids || x.id;
       end if;
       if a.forfeit > 0 then
