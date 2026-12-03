@@ -340,8 +340,8 @@ end $$;
 -- Onaylayıcı (eksi onayı, düzeltme onayı): yönetici; Merkez dışında teknenin ortağı.
 create or replace function fin._kasa_can_approve(a fin.account) returns boolean
 language sql stable security definer set search_path = pg_catalog, pg_temp as $$
-  select coalesce(public.app_is_admin(), false)
-      or (a.owner_kind <> 'merkez' and a.boat_id is not null and coalesce(public.app_boat_role(a.boat_id)::text = 'partner', false))
+  select coalesce(coalesce(public.app_is_admin(), false)
+      or (a.owner_kind <> 'merkez' and a.boat_id is not null and coalesce(public.app_boat_role(a.boat_id)::text = 'partner', false)), false)
 $$;
 
 -- Teslim alan taraf / teknede kasa işi yapabilen: yönetici, ortak, kaptan.
@@ -1074,7 +1074,7 @@ begin
       else
         -- tekne kasası: en az bir taraf onaylayıcı (yönetici / ortak)
         select * into a from fin.account x where x.id = (select (e.l ->> 'account_id')::uuid from jsonb_each(c.lines) e(k, l) limit 1);
-        v_approver := fin._kasa_can_approve(a);
+        v_approver := coalesce(fin._kasa_can_approve(a), false);
         if not v_approver and not exists (select 1 from public.profiles pr where pr.id = c.counted_by and pr.role::text = 'super_admin')
            and not exists (select 1 from public.boat_assignments ba where ba.user_id = c.counted_by and ba.boat_id = c.boat_id
                              and ba.role::text = 'partner') then
@@ -1151,7 +1151,7 @@ begin
   select * into a from fin.account x where x.id = (p ->> 'account_id')::uuid;
   if not found then raise exception 'not_found' using errcode = 'P0002'; end if;
   v_role := fin._kasa_role(a);
-  if not (v_role in ('admin','partner') or (v_role = 'captain' and a.owner_kind = 'boat' and a.kind = 'cash')) then
+  if not coalesce(v_role in ('admin','partner') or (v_role = 'captain' and a.owner_kind = 'boat' and a.kind = 'cash'), false) then
     perform fin._deny('crm_guard_fin_role', 'Bu kasa için düzeltme talebi açamazsın.');
   end if;
   if not a.active then perform fin._fail('account_inactive'); end if;
@@ -1380,7 +1380,7 @@ begin
   if f.currency = t.currency then perform fin._fail('currency_mismatch'); end if;
   if f.owner_kind = 'merkez' then
     if not coalesce(public.app_is_admin(), false) then perform fin._deny('crm_guard_fin_role', 'Merkez kasasında bozdurmayı yalnız yönetici yapar.'); end if;
-  elsif not (coalesce(r in ('admin','partner'), false) or (r = 'captain' and f.kind = 'cash' and t.kind = 'cash')) then
+  elsif not coalesce(r in ('admin','partner') or (r = 'captain' and f.kind = 'cash' and t.kind = 'cash'), false) then
     perform fin._deny('crm_guard_fin_role', 'Bozdurma yetkin yok (yönetici, ortak; kaptan yalnız tekne nakit kasasında).');
   end if;
 end $$;
@@ -1515,7 +1515,7 @@ begin
     if not found then raise exception 'not_found' using errcode = 'P0002'; end if;
     v_boat := e.boat_id; v_cur := e.currency; v_creator := e.created_by;
     select s.account_id into v_planned from fin.expense_source s where s.expense_id = e.id;
-    if not (v_admin or e.created_by = v_uid or fin._kasa_exp_can_approve(e.boat_id)) then
+    if not (v_admin or coalesce(e.created_by = v_uid, false) or fin._kasa_exp_can_approve(e.boat_id)) then
       perform fin._deny('crm_guard_fin_role', 'Bu giderin ödeme kaynağını göremezsin.');
     end if;
   else
@@ -1559,7 +1559,7 @@ begin
   if not found then raise exception 'not_found' using errcode = 'P0002'; end if;
   if v_acct is not null then select * into a from fin.account x where x.id = v_acct; end if;
   if e.status::text = 'pending' then
-    if not (e.created_by = v_uid or fin._kasa_exp_can_approve(e.boat_id)) then
+    if not (coalesce(e.created_by = v_uid, false) or fin._kasa_exp_can_approve(e.boat_id)) then
       perform fin._deny('crm_guard_fin_role', 'Ödeme kaynağını gideri giren ya da onaylayan seçer.');
     end if;
     if v_acct is not null then

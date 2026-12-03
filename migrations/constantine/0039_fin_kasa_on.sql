@@ -9,7 +9,7 @@
 --      - DELETE: ödeme hareketi olan gider (ters kaydedilmiş dahil) silinemez → crm_guard_fin_expense_paid (herkes; S-11)
 --      - geçer: claim yok (sistem / eşitleme / generate_recurring_expenses), cy.fin_expense (fin gider uçları),
 --        cy.undoing (sahip geri alması; para eşitleme tetikleyicisinde düzelir), cy.restoring, cy.fin_cancel (F4)
---      - INSERT status='approved' → crm_guard_fin_expense (S-10: onay ve ödeme kaynağı fin uçlarında)
+--      - INSERT status='approved' → crm_guard_fin_expense (S-10; istisna S-24: otomatik onaylı tekrarlayan gider şablonu)
 --      - UPDATE pending/rejected → approved, ya da onaylı giderde tutar / para birimi / tekne değişikliği → crm_guard_fin_expense
 --      - teknesiz (Merkez) gider yalnız yönetici → crm_guard_fin_merkez
 --   3  fin_expenses_kasa_sync (public.expenses, AFTER UPDATE) → fin.expenses_kasa_sync(): onay kalkarsa (F4 iptali, sahip
@@ -54,7 +54,10 @@ begin
     return new;
   end if;
   if tg_op = 'INSERT' then
-    if new.status::text = 'approved' then
+    -- S-24: tekrarlayan gider şablonunun "otomatik onay"ı (generate_recurring_expenses; Layout açılışta kullanıcı JWT'siyle de
+    -- çağırır) ödemesiz tahakkuk olarak geçer ("Ödenmedi"); başka onaylı INSERT reddedilir.
+    if new.status::text = 'approved' and not (new.recurring_template_id is not null and new.recurring_period is not null
+         and exists (select 1 from public.recurring_expense_templates t where t.id = new.recurring_template_id and t.auto_approve)) then
       raise exception 'Gider kaydedildikten sonra Onayla ile onaylanır; ödeme kaynağı orada seçilir.'
         using errcode = '42501', constraint = 'crm_guard_fin_expense', column = 'status';
     end if;
