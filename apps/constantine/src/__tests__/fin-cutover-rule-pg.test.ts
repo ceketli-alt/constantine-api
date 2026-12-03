@@ -5,11 +5,15 @@
  *   A %50 / B %50 (absorb B) → üç kural; (5) aynı tarihle "son dönemi düzelt" → yine üç kural; (6) 2026-12-15'ten yeni dönem →
  *   [..11-30] C, [12-01, 12-14] boş/C, [12-15, —] boş/X; (7) sahibin genel geri alması apply işlemini geri alır; (8) revert → tek
  *   satır, split_at null; kesik yokken revert → changed:false; (+) cutover < milat → cutover_before_milat; değişmez her adımda.
+ *   (10) inceleme: sahibin kendi girdiği, tam geçiş günü başlayan dönem (önceki dönemle aynı absorb) birleştirilmez: aynı tarihle
+ *   düzeltme olur (eskiden rule:2026-12-01:2), revert 0037 durumunu aynen geri verir ve sonrasında düzeltme yine olur; (11) aynısı
+ *   düzeltmesiz apply → revert (eskiden revert 01-01 satırını açık bırakıyordu).
  */
+import { randomUUID } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type postgres from 'postgres';
 import { openPg } from './docs-pg-helpers.js';
-import { suJson, commitAs } from './owner-pg-helpers.js';
+import { su, suJson, commitAs } from './owner-pg-helpers.js';
 import { FIN_PG_ENABLED, finCall, cutoverApply, type FinOut } from './fin-pg-helpers.js';
 import { setupCutover, teardownCutover, okR, CONSTANTINE, type CutoverFx } from './fin-cutover-fixture.js';
 import { loadSettlementConfig } from '../fin/partnership-config.js';
@@ -147,5 +151,61 @@ describe.skipIf(!FIN_PG_ENABLED)('F8 geçiş kuralı (gerçek PG)', () => {
       { f: '2026-04-01', t: '2026-11-30', a: fx.p2, l: null },
       { f: '2026-12-01', t: null, a: null, l: fx.p2 }]);
     expect(violation(boat)).toBeNull();
+  });
+
+  it('(10) inceleme: geçiş günü başlayan sahip dönemi (eş absorb) → aynı tarihle düzeltme, revert birleştirmez, revert sonrası düzeltme', async () => {
+    const boat = randomUUID();
+    await sql`insert into boats(id, name) values (${boat}::uuid, ${'FX-F8R-' + boat.slice(0, 8)})`;
+    const two = (pA: string, pB: string, absorb: string, from: string) => ({ boat_id: boat, valid_from: from, absorb_to_profile_id: absorb,
+      partners: [{ profile_id: fx.p, pct: pA }, { profile_id: fx.sa, pct: pB }] });
+    try {
+      okR(await setP(two('50', '50', fx.p, '2026-01-01')));
+      okR(await setP(two('60', '40', fx.p, '2026-12-01')));
+      const owner0037 = [{ f: '2026-01-01', t: '2026-11-30', a: fx.p, l: null }, { f: '2026-12-01', t: null, a: fx.p, l: null }];
+      expect(rules(boat)).toEqual(owner0037);
+      okR(await cutoverApply(sql, fx.sa, { boat }));
+      const cut = [{ f: '2026-01-01', t: '2026-11-30', a: fx.p, l: null }, { f: '2026-12-01', t: null, a: null, l: fx.p }];
+      expect(rules(boat)).toEqual(cut);
+      // aynı tarihle düzeltme (0037'de olur; eskiden _cutover_unsplit sahibin 12-01 satırını 01-01 satırına katıyordu → rule:2026-12-01:2)
+      const fix1 = await setP(two('70', '30', fx.p, '2026-12-01'));
+      expect(err(fix1).message, JSON.stringify((fix1 as any).error ?? null)).toBeUndefined();
+      expect(okR(fix1).replaced).toBe(true);
+      expect(rules(boat)).toEqual(cut);
+      expect(violation(boat)).toBeNull();
+      // revert: kesiği geri alır ama sahibin dönem sınırını (12-01) birleştirmez → 0037 durumu aynen
+      expect(okR(await cutoverApply(sql, fx.sa, { boat, action: 'revert' })).boats[0].changed).toBe(true);
+      expect(rules(boat)).toEqual(owner0037);
+      expect(violation(boat)).toBeNull();
+      // revert sonrası (0037 eşdeğeri yol, kesik yok) aynı dönem yine düzeltilir; kural sayısı 2 kalır
+      okR(await setP(two('70', '30', fx.sa, '2026-12-01')));
+      expect(rules(boat)).toEqual([{ f: '2026-01-01', t: '2026-11-30', a: fx.p, l: null }, { f: '2026-12-01', t: null, a: fx.sa, l: null }]);
+      expect(violation(boat)).toBeNull();
+      // kesiğin kendi açtığı satırın (dönem sınırı olmayan gün) revert'te birleşmesi (8)'de: CONSTANTINE tek satıra döner
+    } finally {
+      su(['-c', `delete from fin.settlement_rule where boat_id = '${boat}'; delete from fin.partnership where boat_id = '${boat}';
+                 delete from public.boats where id = '${boat}'`], true);
+    }
+  });
+
+  it('(11) inceleme: geçiş günü başlayan sahip dönemi → apply → revert (düzeltmesiz) 0037 durumunu verir; sonra düzeltme olur', async () => {
+    const boat = randomUUID();
+    await sql`insert into boats(id, name) values (${boat}::uuid, ${'FX-F8S-' + boat.slice(0, 8)})`;
+    const two = (pA: string, pB: string, absorb: string, from: string) => ({ boat_id: boat, valid_from: from, absorb_to_profile_id: absorb,
+      partners: [{ profile_id: fx.p, pct: pA }, { profile_id: fx.sa, pct: pB }] });
+    try {
+      okR(await setP(two('50', '50', fx.sa, '2026-01-01')));
+      okR(await setP(two('40', '60', fx.sa, '2026-12-01')));
+      const owner0037 = [{ f: '2026-01-01', t: '2026-11-30', a: fx.sa, l: null }, { f: '2026-12-01', t: null, a: fx.sa, l: null }];
+      okR(await cutoverApply(sql, fx.sa, { boat }));
+      okR(await cutoverApply(sql, fx.sa, { boat, action: 'revert' }));
+      expect(rules(boat)).toEqual(owner0037);
+      const fix = await setP(two('45', '55', fx.sa, '2026-12-01'));
+      expect(err(fix).message, JSON.stringify((fix as any).error ?? null)).toBeUndefined();
+      expect(rules(boat)).toEqual(owner0037);
+      expect(violation(boat)).toBeNull();
+    } finally {
+      su(['-c', `delete from fin.settlement_rule where boat_id = '${boat}'; delete from fin.partnership where boat_id = '${boat}';
+                 delete from public.boats where id = '${boat}'`], true);
+    }
   });
 });

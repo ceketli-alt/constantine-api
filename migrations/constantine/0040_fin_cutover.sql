@@ -110,7 +110,11 @@ begin
   return n;
 end $$;
 
--- Kesiği birleştirir: boş absorb satırlarına eski kişi geri yazılır; sınırda (kesim günü) bitişik eş kurallar tek satır olur.
+-- Kesiği birleştirir: boş absorb satırlarına eski kişi geri yazılır; sınırda (kesim günü) bitişik eş kurallar tek satır olur —
+-- YALNIZ o sınırı kesik açtıysa. 0037'de her kural sınırı bir ortaklık dönemi sınırıdır (partnership_set ikisini birlikte yazar);
+-- kesim gününde başlayan ortaklık dönemi varsa o gündeki kural sahibin kendi satırıdır (kesik onu yerinde değiştirmiştir, yeni satır
+-- açmamıştır) ve birleştirilmez. Aksi halde sahibin satırı bir öncekine katılır; revert / 0040 down sonrası kural ve ortaklık
+-- sınırları ayrışır ve o dönemin aynı tarihle düzeltilmesi rule:<gün>:2 ile durur (inceleme bulgusu, 3 Ara).
 -- Kesim günü (en erken boş-absorb başlangıcı) ya da kesik yoksa null.
 create or replace function fin._cutover_unsplit(p_boat uuid) returns date
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
@@ -122,7 +126,8 @@ begin
    where s.boat_id = p_boat and s.absorb_to_profile_id is null;
   select s.* into q from fin.settlement_rule s where s.boat_id = p_boat and s.valid_to = d - 1;
   select s.* into r from fin.settlement_rule s where s.boat_id = p_boat and s.valid_from = d;
-  if q.id is not null and r.id is not null and q.absorb_to_profile_id = r.absorb_to_profile_id then
+  if q.id is not null and r.id is not null and q.absorb_to_profile_id = r.absorb_to_profile_id
+     and not exists (select 1 from fin.partnership p where p.boat_id = p_boat and p.valid_from = d) then
     delete from fin.settlement_rule s where s.id = r.id;
     update fin.settlement_rule s set valid_to = r.valid_to where s.id = q.id;
   end if;
