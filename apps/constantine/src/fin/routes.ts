@@ -16,7 +16,7 @@ import type { FinFlags } from './flags.js';
 import { mapFinDbError } from './errors.js';
 import { movementsCsv, type FinCsvRow } from './csv.js';
 import {
-  parseCollect, parseReverse, parseAgency, parseClose, parseAdopt, parseMovementsQuery, type Parsed,
+  parseCollect, parseReverse, parseAgency, parseClose, parseAdopt, parseMovementsQuery, parseCollectFx, KINDS_FX, type Parsed,
 } from './ledger.js';
 import { parseCheck, parseOverride, parseSetting, parseConflictsQuery, parseResolve } from './conflict.js';
 import { UUID_RE } from '../owner/flag.js';
@@ -26,6 +26,7 @@ import {
   buildStatusSql,
 } from './cancel.js';
 import { syncBookingCalendar } from '../owner/calendar.js';
+import { registerFxRoutes } from './fx.js';
 
 export const FIN_PREFIX = '/functions/v1/fin';
 
@@ -123,7 +124,9 @@ function withBody(c: Context, endpoint: string, opts: FinRouteOptions, parse: (b
       const rows = await tx.unsafe(`SELECT fin.${sqlFn}($1::text::jsonb) AS r`, [JSON.stringify(p.value)]);
       const r = (rows[0]?.r ?? {}) as Record<string, unknown>;
       const booking = typeof p.value.booking_id === 'string' ? p.value.booking_id
-        : ((r.movement as Record<string, unknown> | undefined)?.booking_id as string | undefined) ?? null;
+        : ((r.movement as Record<string, unknown> | undefined)?.booking_id as string | undefined)
+          // F5 grup ters kaydı: {movements:[...]} (F1 yanıtında movement var → bu dal F1'de çalışmaz)
+          ?? ((r.movements as Array<Record<string, unknown>> | undefined)?.[0]?.booking_id as string | undefined) ?? null;
       return { body: r, booking };
     });
   })();
@@ -143,7 +146,14 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
     try {
       // F1 metni bayraklar kapalıyken aynen; F3/F6 açıkken kendi kurulum sütunlarıyla (PARCA-F3 §5, PARCA-F6 §4.4).
       // F4: FIN_CANCEL açıkken tek ek dal (sabit parçalardan kurulan metin; kapalıyken 4 dal birebir aynı).
-      const rows = await withRequestContext(ctxOf(c, auth, false), (tx) => (opts.flags.cancel
+      // F5 (PARCA-F5 §5.4): FIN_FX açıkken AYRI ek sorgu (önce); ana metinler değişmez, kapalıyken ek sorgu yok.
+      let fxInstalled = false;
+      const rows = await withRequestContext(ctxOf(c, auth, false), async (tx) => {
+        if (opts.flags.fx) {
+          const fr = await (tx as any)`SELECT to_regclass('fin.currency') IS NOT NULL AS fx_installed`;
+          fxInstalled = fr[0]?.fx_installed === true;
+        }
+        return (opts.flags.cancel
         ? tx.unsafe(buildStatusSql(opts.flags))
         : opts.flags.conflict && opts.flags.partnership
         ? tx`
@@ -159,14 +169,15 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
         SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed,
                to_regclass('fin.partnership') IS NOT NULL AS pinstalled`
         : tx`
-        SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed`));
+        SELECT public.app_active_uid() IS NOT NULL AS active, to_regclass('fin.movement') IS NOT NULL AS installed`);
+      });
       const s = (rows[0] ?? {}) as { active?: boolean; installed?: boolean; conflict_installed?: boolean; pinstalled?: boolean; cinstalled?: boolean };
       if (s.active !== true) return c.json({ error: 'forbidden', code: 'inactive' }, 403);
       return c.json({
         ledger: opts.flags.ledger && s.installed === true,
         conflict: opts.flags.conflict && s.conflict_installed === true,
         cancel: opts.flags.cancel && s.cinstalled === true,
-        fx: false, partnership: opts.flags.partnership && s.pinstalled === true, kasa: false, cutover: null,
+        fx: opts.flags.fx && fxInstalled, partnership: opts.flags.partnership && s.pinstalled === true, kasa: false, cutover: null,
       });
     } catch (e) {
       const m = mapFinDbError(e);
@@ -181,17 +192,21 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
 
   if (!opts.flags.ledger) return;
 
+  // F5 (PARCA-F5 §5.4): FIN_FX açıkken defter uçları F5 fonksiyonlarını çağırır; kapalıyken satırlar F1 ile birebir.
+  const fx = opts.flags.fx;
   app.get(`${P}/ledger`, async (c) => {
     const id = new URL(c.req.url).searchParams.get('booking_id') ?? '';
     if (!UUID_RE.test(id)) return badRequest(c, 'booking_id');
     return run(c, 'ledger', opts, async (tx) => {
-      const rows = await tx`SELECT fin.ledger(${id.toLowerCase()}::uuid) AS r`;
+      const rows = fx ? await tx`SELECT fin.ledger_fx(${id.toLowerCase()}::uuid) AS r`
+        : await tx`SELECT fin.ledger(${id.toLowerCase()}::uuid) AS r`;
       return { body: rows[0]?.r ?? null, booking: id.toLowerCase() };
     });
   });
 
-  app.post(`${P}/collect`, (c) => withBody(c, 'collect', opts, parseCollect, 'collect'));
-  app.post(`${P}/reverse`, (c) => withBody(c, 'reverse', opts, parseReverse, 'reverse'));
+  app.post(`${P}/collect`, (c) => (fx ? withBody(c, 'collect', opts, (b) => parseCollectFx(b), 'collect_fx')
+    : withBody(c, 'collect', opts, parseCollect, 'collect')));
+  app.post(`${P}/reverse`, (c) => withBody(c, 'reverse', opts, parseReverse, fx ? 'reverse_fx' : 'reverse'));
   app.post(`${P}/agency`, (c) => withBody(c, 'agency', opts, parseAgency, 'mark_agency'));
   app.post(`${P}/close`, (c) => withBody(c, 'close', opts, parseClose, 'close_remaining'));
 
@@ -217,12 +232,13 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
 
   app.get(`${P}/movements`, async (c) => {
     const q = queryOf(c);
-    const p = parseMovementsQuery(q, { cancel: opts.flags.cancel });
+    const p = parseMovementsQuery(q, { cancel: opts.flags.cancel, ...(fx ? { kinds: KINDS_FX } : {}) });
     if (!p.ok) return badRequest(c, p.field);
     const csv = q.format === 'csv';
     return run(c, csv ? 'movements.csv' : 'movements', opts, async (tx) => {
       if (!csv) {
-        const rows = await tx`SELECT fin.movements(${JSON.stringify(p.value)}::text::jsonb) AS r`;
+        const rows = fx ? await tx`SELECT fin.movements_fx(${JSON.stringify(p.value)}::text::jsonb) AS r`
+          : await tx`SELECT fin.movements(${JSON.stringify(p.value)}::text::jsonb) AS r`;
         return { body: rows[0]?.r ?? null };
       }
       const all: FinCsvRow[] = [];
@@ -230,20 +246,24 @@ export function registerFinRoutes(app: Hono, opts: FinRouteOptions): void {
       for (let i = 0; i < CSV_MAX_PAGES; i++) {
         const arg: Record<string, unknown> = { ...p.value, limit: 500 };
         if (cursor) arg.cursor = cursor;
-        const rows = await tx`SELECT fin.movements(${JSON.stringify(arg)}::text::jsonb) AS r`;
+        const rows = fx ? await tx`SELECT fin.movements_fx(${JSON.stringify(arg)}::text::jsonb) AS r`
+          : await tx`SELECT fin.movements(${JSON.stringify(arg)}::text::jsonb) AS r`;
         const r = (rows[0]?.r ?? {}) as { rows?: FinCsvRow[]; next_cursor?: string | null; from?: string; to?: string };
         all.push(...(r.rows ?? []));
         cursor = r.next_cursor ?? null;
         if (!cursor) break;
       }
       const name = `hareketler-${String(p.value.from ?? 'ay')}-${String(p.value.to ?? 'bugun')}.csv`.replace(/[^a-z0-9._-]/gi, '_');
-      const raw = new Response(movementsCsv(all), {
+      const raw = new Response(fx ? movementsCsv(all, { fx: true }) : movementsCsv(all), {
         status: 200,
         headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${name}"` },
       });
       return { body: null, raw };
     });
   });
+
+  // F5: döviz uçları (FX ledger'sız açılamaz: bayrak grafiği FIN_FX → FIN_LEDGER).
+  if (fx) registerFxRoutes(app, opts, { run, readJson, queryOf, badRequest });
 }
 
 /**

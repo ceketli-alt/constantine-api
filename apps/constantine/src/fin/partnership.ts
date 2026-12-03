@@ -27,7 +27,7 @@ export interface FinRunOut {
   after?: () => Promise<Record<string, unknown>>;
 }
 export type FinRun = (c: Context, endpoint: string, opts: FinRouteOptions,
-  fn: (tx: Tx, auth: AuthContext) => Promise<FinRunOut>) => Promise<Response>;
+  fn: (tx: Tx, auth: AuthContext) => Promise<FinRunOut>, runOpts?: { quiet?: boolean }) => Promise<Response>;
 
 export interface FinRouteKit {
   run: FinRun;

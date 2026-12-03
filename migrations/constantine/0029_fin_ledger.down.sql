@@ -1,5 +1,6 @@
 -- 0029 GERİ ALMA (2 Ara 2026). 0030 down'dan SONRA çalışır (0030 kuruluysa DURUR). F3 kuruluysa (0032) da DURUR:
--- önce 0033 down, 0032 down. F4 kuruluysa (0034) da DURUR: önce 0035 down, 0034 down.
+-- önce 0033 down, 0032 down. F4 kuruluysa (0034) da DURUR: önce 0035 down, 0034 down. F5 kuruluysa (0036) da DURUR:
+-- önce 0036 down.
 -- fin.movement'ta satır varsa DURUR. Bilerek düşürmek için:
 --   1) dışa aktar:
 --      sudo -u postgres psql -d constantine -c "\copy (select * from fin.movement) to '/root/arsiv/fin-<tarih>/movement.csv' csv header"
@@ -32,6 +33,11 @@ begin
   -- 3 Ara 2026 (F6): aşağıdaki `drop schema fin cascade` 0037'nin ortaklık tablolarını sessizce silerdi.
   if to_regclass('fin.partnership') is not null or to_regclass('fin.settlement_rule') is not null then
     raise exception '0029 down: önce 0037 down';
+  end if;
+  -- 3 Ara 2026 (F5): `drop schema fin cascade` 0036 tablolarını ve bookings/expenses/channel_settlements FK'lerini sessizce
+  -- düşürürdü; para birimi CHECK'leri geri gelmezdi.
+  if to_regclass('fin.currency') is not null then
+    raise exception '0029 down: önce 0036 down';
   end if;
   if to_regclass('fin.movement') is not null then
     execute 'select exists (select 1 from fin.movement)' into v_full;

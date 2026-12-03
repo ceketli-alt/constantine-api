@@ -16,6 +16,12 @@ export const OVERPAY_CLASSES = ['price_update', 'tip', 'extra', 'to_refund'] as 
 export const KINDS = ['collection', 'legacy_deposit', 'legacy_paid', 'legacy_adjust', 'agency', 'discount', 'reversal'] as const;
 /** F4 (FIN_CANCEL açıkken) ek hareket türleri: iade ve iadesiz kapora. */
 export const CANCEL_KINDS = ['refund', 'forfeit'] as const;
+/** F5 (PARCA-F5 §5.5): FIN_FX açıkken Hareketler süzgecinde ek türler. */
+export const KINDS_FX = [...KINDS, 'tip', 'tip_payout', 'change', 'card_fee'] as const;
+/** F5: herhangi bir ISO kodu (hangi kodların açık olduğu DB'de: fin.currency). */
+export const CURRENCY_RE = /^[A-Z]{3}$/;
+const MANUAL_RATE_RE = /^\d{1,6}(\.\d{1,6})?$/;
+const EXPECT_RATE_RE = /^\d{1,9}(\.\d{1,30})?$/;
 
 function isObj(b: unknown): b is Record<string, unknown> {
   return !!b && typeof b === 'object' && !Array.isArray(b);
@@ -112,8 +118,15 @@ export function parseAdopt(b: unknown): Parsed {
 }
 
 /** GET movements: from, to (≤ 400 gün), boat_id?, holder_id?, kind?, cursor?, limit? (≤ 500), format?
- *  opts.cancel (FIN_CANCEL açık): kind süzgeci refund / forfeit'i de kabul eder; kapalıyken bugünkü 7 tür. */
-export function parseMovementsQuery(q: Record<string, string | undefined>, opts: { cancel?: boolean } = {}): Parsed {
+ *  opts.cancel (FIN_CANCEL açık): kind süzgeci refund / forfeit'i de kabul eder; kapalıyken bugünkü 7 tür.
+ *  F5: tür listesi verilirse (FIN_FX açık → KINDS_FX; dizi ya da opts.kinds) taban liste odur; verilmezse F1 listesi (birebir).
+ *  İkisi birleşir: { cancel: true, kinds: KINDS_FX } → F1 ∪ F5 ∪ F4. */
+export function parseMovementsQuery(
+  q: Record<string, string | undefined>,
+  opts: { cancel?: boolean; kinds?: readonly string[] } | readonly string[] = {},
+): Parsed {
+  const o: { cancel?: boolean; kinds?: readonly string[] } = Array.isArray(opts) ? { kinds: opts as readonly string[] } : (opts as { cancel?: boolean; kinds?: readonly string[] });
+  const kinds: readonly string[] = o.kinds ?? KINDS;
   const value: Record<string, unknown> = {};
   for (const k of ['from', 'to'] as const) {
     const v = q[k];
@@ -132,7 +145,7 @@ export function parseMovementsQuery(q: Record<string, string | undefined>, opts:
     value[k] = v.toLowerCase();
   }
   if (q.kind !== undefined && q.kind !== '') {
-    if (!KINDS.includes(q.kind as never) && !(opts.cancel === true && CANCEL_KINDS.includes(q.kind as never))) {
+    if (!kinds.includes(q.kind) && !(o.cancel === true && CANCEL_KINDS.includes(q.kind as never))) {
       return { ok: false, field: 'kind' };
     }
     value.kind = q.kind;
@@ -146,5 +159,90 @@ export function parseMovementsQuery(q: Record<string, string | undefined>, opts:
     value.limit = Number(q.limit);
   }
   if (q.format !== undefined && q.format !== '' && q.format !== 'csv' && q.format !== 'json') return { ok: false, field: 'format' };
+  return { ok: true, value };
+}
+
+/** Elle kur dizesi: sayı ya da dize → en çok 6 tam + 6 ondalık pozitif dize; uymuyorsa null. */
+export function rateString(v: unknown, re: RegExp = MANUAL_RATE_RE): string | null {
+  let t: string;
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) return null;
+    t = String(v);
+  } else if (typeof v === 'string') {
+    t = v.trim();
+  } else {
+    return null;
+  }
+  if (!re.test(t) || !(Number(t) > 0)) return null;
+  return t;
+}
+
+/**
+ * F5 (PARCA-F5 §4.6, §5.5) — POST fin/collect (FIN_FX açık) ve fin/collect/quote. F1 alanları + herhangi bir 3 harfli
+ * para birimi, manual_rates (en çok 3), manual_confirm, tip, change, card_fee, expect. `quote` iken client_key isteğe bağlı.
+ * Hangi para biriminin açık olduğu, rol kuralları ve tutar üssü DB'de (fin.collect_fx / fin._collect_fx_plan).
+ */
+export function parseCollectFx(b: unknown, opts: { quote?: boolean } = {}): Parsed {
+  if (!isObj(b)) return { ok: false, field: 'body' };
+  const quote = opts.quote === true;
+  const base = parseCollect(quote && !isUuid(b.client_key) ? { ...b, client_key: '00000000-0000-4000-8000-000000000000', currency: undefined }
+    : { ...b, currency: undefined });
+  if (!base.ok) return base;
+  const value = base.value;
+  if (quote && !isUuid(b.client_key)) delete value.client_key;
+  if (b.currency !== undefined && b.currency !== null) {
+    if (typeof b.currency !== 'string' || !CURRENCY_RE.test(b.currency)) return { ok: false, field: 'currency' };
+    value.currency = b.currency;
+  }
+  if (b.manual_rates !== undefined && b.manual_rates !== null) {
+    if (!isObj(b.manual_rates)) return { ok: false, field: 'manual_rates' };
+    const keys = Object.keys(b.manual_rates);
+    if (keys.length > 3) return { ok: false, field: 'manual_rates' };
+    const out: Record<string, string> = {};
+    for (const k of keys) {
+      const r = rateString(b.manual_rates[k]);
+      if (!CURRENCY_RE.test(k) || k === 'TRY' || !r) return { ok: false, field: 'manual_rates' };
+      out[k] = r;
+    }
+    if (keys.length) value.manual_rates = out;
+  }
+  if (b.manual_confirm !== undefined && typeof b.manual_confirm !== 'boolean') return { ok: false, field: 'manual_confirm' };
+  if (b.manual_confirm === true) value.manual_confirm = true;
+  for (const k of ['tip', 'change'] as const) {
+    const t = b[k];
+    if (t === undefined || t === null) continue;
+    if (!isObj(t)) return { ok: false, field: k };
+    const amount = amountString(t.amount);
+    if (!amount) return { ok: false, field: k };
+    if (t.currency !== undefined && t.currency !== null && (typeof t.currency !== 'string' || !CURRENCY_RE.test(t.currency))) {
+      return { ok: false, field: k };
+    }
+    value[k] = { amount, ...(typeof t.currency === 'string' ? { currency: t.currency } : {}) };
+  }
+  // Para üstü tutarı yazılmadan önce önerinin para birimi (yalnız öneri; bacak yazılmaz). `change` varsa onun para birimi geçer.
+  if (b.change_currency !== undefined && b.change_currency !== null) {
+    if (typeof b.change_currency !== 'string' || !CURRENCY_RE.test(b.change_currency)) return { ok: false, field: 'change_currency' };
+    value.change_currency = b.change_currency;
+  }
+  if (b.card_fee !== undefined && b.card_fee !== null) {
+    const cf = b.card_fee;
+    if (!isObj(cf) || typeof cf.apply !== 'boolean') return { ok: false, field: 'card_fee' };
+    if (cf.segment !== undefined && cf.segment !== null && cf.segment !== 'individual' && cf.segment !== 'corporate') {
+      return { ok: false, field: 'card_fee' };
+    }
+    value.card_fee = { apply: cf.apply, ...(cf.segment ? { segment: cf.segment } : {}) };
+  }
+  if (b.expect !== undefined && b.expect !== null) {
+    const e = b.expect;
+    if (!isObj(e)) return { ok: false, field: 'expect' };
+    const out: Record<string, string> = {};
+    for (const k of ['rate', 'bc_rate'] as const) {
+      if (e[k] === undefined || e[k] === null) continue;
+      const r = rateString(e[k], EXPECT_RATE_RE);
+      if (!r) return { ok: false, field: 'expect' };
+      out[k] = r;
+    }
+    if (Object.keys(out).length) value.expect = out;
+  }
   return { ok: true, value };
 }

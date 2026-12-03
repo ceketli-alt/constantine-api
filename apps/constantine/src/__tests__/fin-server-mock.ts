@@ -24,6 +24,10 @@ export function createFinServerMock() {
     cinstalled: true,
     /** F6: sahip ön kontrolü (fin/partnership POST) */
     owner: { is_owner: false, configured: true } as { is_owner: boolean; configured: boolean },
+    /** F5: 0036 kurulu mu (fin/status ek sorgusu, FIN_FX açıkken) */
+    fxInstalled: true,
+    /** F5: fin/fx/refresh ön kontrolü (yönetici mi, son deneme < 2 dk mı) */
+    fxRefresh: { admin: true, recent: false } as { admin: boolean; recent: boolean },
   };
   function fakeTx(ctx: any, trace: Rec[]) {
     const tag: any = (strings: TemplateStringsArray, ...values: unknown[]) => {
@@ -34,6 +38,8 @@ export function createFinServerMock() {
         return Promise.resolve([{ active: !!u?.active, installed: state.installed, conflict_installed: state.conflictInstalled, pinstalled: state.pinstalled }]);
       }
       if (/app_is_owner\(\) AS is_owner/.test(text)) return Promise.resolve([{ ...state.owner }]);
+      if (/AS fx_installed/.test(text)) return Promise.resolve([{ fx_installed: state.fxInstalled }]);
+      if (/app_is_admin\(\) AS admin/.test(text)) return Promise.resolve([{ ...state.fxRefresh }]);
       if (/fin\.partnership_list/.test(text)) {
         if (state.finThrow) return Promise.reject(state.finThrow);
         return Promise.resolve([{ r: state.finResult }]);
@@ -74,6 +80,7 @@ export function createFinServerMock() {
     if (/fin\.drift/.test(text)) return Promise.resolve([{ n: 0 }]);
     if (/to_regclass\('fin\.partnership'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.pinstalled }]);
     if (/to_regclass\('fin\.cancel_request'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.cinstalled }]);
+    if (/to_regclass\('fin\.currency'\) IS NOT NULL AS ok/.test(text)) return Promise.resolve([{ ok: state.fxInstalled }]);
     if (/boat_assignments/.test(text)) return Promise.resolve(u ? [{ role: u.role, active: u.active, sva: false, asg: [] }] : []);
     if (/FROM profiles/.test(text)) return Promise.resolve(u ? [{ role: u.role }] : []);
     return Promise.resolve([]);
