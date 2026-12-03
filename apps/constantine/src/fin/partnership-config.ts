@@ -106,6 +106,10 @@ export function remapTo(segments: readonly PartnershipSegment[], id: string | nu
 export type ConfigDb = (strings: TemplateStringsArray, ...values: any[]) => any;
 
 /**
+ * F8 (PARCA-F8 §5.2): kural okuması coalesce(absorb, legacy_absorb_to) — geçiş kuralı (absorb boş) varken de F6 yolu (geçiş
+ * öncesi dönemler, pilot karşılaştırması, bayrak kapatılınca geri dönüş) eski kişiyi görür. 0040'sız tabanda `to_jsonb(r) ->>
+ * 'legacy_absorb_to'` null'dır (sütun yok) → sonuç birebir.
+ *
  * DB'den yapılandırma. Tekne yoksa ya da teknenin HİÇ ortaklık satırı yoksa null (uç 404 no_partnership).
  * Aralıkla kesişen satır yoksa boş segments (her kalem kapsam dışı). pct numeric(5,2) → db.ts parseFloat ('40.00' → 40).
  */
@@ -120,7 +124,7 @@ export async function loadSettlementConfig(db: ConfigDb, boatId: string, start: 
     WHERE p.boat_id = ${boatId}::uuid AND p.valid_from <= ${end}::date AND (p.valid_to IS NULL OR p.valid_to >= ${start}::date)
     ORDER BY p.valid_from, p.sort_order, p.partner_profile_id`;
   const rules = await db`SELECT to_char(r.valid_from, 'YYYY-MM-DD') AS valid_from, to_char(r.valid_to, 'YYYY-MM-DD') AS valid_to,
-      r.absorb_to_profile_id::text AS absorb_to
+      coalesce(r.absorb_to_profile_id::text, to_jsonb(r) ->> 'legacy_absorb_to') AS absorb_to
     FROM fin.settlement_rule r
     WHERE r.boat_id = ${boatId}::uuid AND r.valid_from <= ${end}::date AND (r.valid_to IS NULL OR r.valid_to >= ${start}::date)
     ORDER BY r.valid_from`;
