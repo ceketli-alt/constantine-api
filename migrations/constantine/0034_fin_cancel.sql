@@ -314,6 +314,15 @@ begin
   end loop;
 end $$;
 
+-- F5 (0036) birleşimi: kur kaynağı rezervasyon kuru olmayan (TCMB / elle) tahsilat satırının iadesi satırın KENDİ para
+-- biriminde ve asıl kuruyla yazılır; p_bc (rezervasyon para biriminde, pozitif) → kaynak para biriminde tutar. F1 satırında null
+-- (iade rezervasyon para biriminde, fin._row_bc). Onay çekirdeği ve cancel_state önizlemesi aynı hesabı kullanır.
+create or replace function fin._cx_src_amount(src fin.movement, p_bc bigint) returns bigint
+language sql immutable security definer set search_path = pg_catalog, pg_temp as $$
+  select case when src.rate_source <> 'booking' and src.amount_bc_minor > 0
+              then fin.convert_minor(p_bc, src.amount_minor::numeric / src.amount_bc_minor, false) end
+$$;
+
 -- Onaycı: yönetici ya da teknenin ortağı (F1 tanımı: app_boat_role = 'partner').
 create or replace function fin._cx_can_approve(p_boat uuid) returns boolean
 language sql stable security definer set search_path = pg_catalog, pg_temp as $$
@@ -517,7 +526,7 @@ begin
     for a in select * from fin._cx_alloc(b.id, v_r) loop
       if a.refund > 0 then
         select q.* into src from fin.movement q where q.id = a.src_id;
-        v_fxrow := src.rate_source <> 'booking' and src.amount_bc_minor > 0;
+        v_fxrow := fin._cx_src_amount(src, a.refund) is not null;
         if v_fxrow then
           -- F5 döviz satırı (TCMB / elle kur): iade tahsilatın para biriminde ve ASIL kuruyla (kur alanları birebir kopya;
           -- tutarlar aslının oranıyla: bc = −iade, para birimi ve TL tutarı aynı oranda, fin.convert_minor ile).
@@ -527,7 +536,7 @@ begin
           x.overpay_class := null; x.overpay_minor := 0;
           x := jsonb_populate_record(x, '{"escrow_boat_id": null, "fee_pct": null, "fee_segment": null}'::jsonb);
           x.amount_bc_minor := -a.refund;
-          x.amount_minor := -fin.convert_minor(a.refund, src.amount_minor::numeric / src.amount_bc_minor, false);
+          x.amount_minor := -fin._cx_src_amount(src, a.refund);
           x.amount_try_minor := -fin.convert_minor(a.refund, src.amount_try_minor::numeric / src.amount_bc_minor, false);
           v_prev_fx := current_setting('cy.fin_fx', true);
           perform set_config('cy.fin_fx', '1', true);      -- 0036 bekçisi: kur alanlı satır yalnız bu yollardan
@@ -1121,10 +1130,15 @@ begin
   if v_can and v_money and v_has_mov and b.status::text <> 'cancelled' then
     v_r := case when nullif(p ->> 'refund_amount', '') is null then v_s
                 else least(fin._amount_minor(p ->> 'refund_amount', 'refund'), v_s) end;
+    -- refund_currency / refund_in_currency_minor: iadenin gerçekte yazılacağı para birimi ve tutar (F5 döviz satırında
+    -- tahsilatın para birimi, asıl kurla; aksi halde rezervasyon para birimi = refund_minor).
     select coalesce(jsonb_agg(jsonb_build_object('holder_id', a.holder, 'holder_name', pr.full_name, 'method', a.method,
-                    'held_minor', a.held, 'refund_minor', a.refund, 'forfeit_minor', a.forfeit)), '[]'::jsonb)
+                    'held_minor', a.held, 'refund_minor', a.refund, 'forfeit_minor', a.forfeit,
+                    'refund_currency', case when fin._cx_src_amount(sm, a.refund) is null then b.currency else sm.currency end,
+                    'refund_in_currency_minor', coalesce(fin._cx_src_amount(sm, a.refund), a.refund))), '[]'::jsonb)
       into v_alloc
-      from fin._cx_alloc(b.id, v_r) a left join public.profiles pr on pr.id = a.holder;
+      from fin._cx_alloc(b.id, v_r) a left join public.profiles pr on pr.id = a.holder
+      left join fin.movement sm on sm.id = a.src_id;
   end if;
   return jsonb_build_object(
     'target_kind', 'booking', 'target_id', b.id, 'status', b.status, 'approval_status', b.approval_status,

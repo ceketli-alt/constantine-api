@@ -126,6 +126,10 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 × F5 akışları (gerçek PG)', () => {
     const c = (r.legs as any[]).find((x) => x.kind === 'collection');
     expect([c.amount_bc_minor, c.rate_source, String(c.rate)]).toEqual([17896, 'tcmb_cash_sell', '55.879361']);
     expect(await fxDiffTotal(b)).toBe(33616);
+    // önizleme (cancel_state): iadenin yazılacağı para birimi ve tutar
+    const st = okR(await finCall(sql, fx.u.sa, 'cancel_state', { target_kind: 'booking', target_id: b, refund_amount: '100' }) as any);
+    expect(st.allocation).toEqual([expect.objectContaining({ refund_minor: 10000, forfeit_minor: 7896, refund_currency: 'TRY',
+      refund_in_currency_minor: 558784 })]);
     // kısmi €100 → TL −558784 (asıl kurla), iadesiz €78,96 (rezervasyon para biriminde, nakit değil)
     const q = okR(await openCancel(sql, fx.u.sa, b, { refund_type: 'partial', refund_amount: '100', approve_now: true }));
     expect(q.request).toMatchObject({ refund_minor: 10000, forfeit_minor: 7896 });
