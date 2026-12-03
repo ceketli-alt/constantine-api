@@ -454,6 +454,7 @@ declare
   b public.bookings; c fin.cancel_request;
   v_s bigint; v_r bigint; v_ids uuid[] := '{}'; v_label text;
   a record; x fin.movement; m fin.movement; src fin.movement; v jsonb; v_fxrow boolean; v_prev_fx text;
+  v_arg jsonb; v_fx boolean;
 begin
   select q.uid, q.is_admin into v_uid, v_admin from fin._actor() q;
   b := fin._lock_booking(r.target_id, false);
@@ -488,15 +489,29 @@ begin
   perform set_config('cy.fin_cancel', '1', true);
   if c.refund_type = 'void' then
     -- Kayıt hatası: para gerçekte iki kez alınmadı → sayılan canlı satırlar F1 ters kaydıyla sıfırlanır.
+    -- F5 (0036) kuruluysa ters kayıt fin.reverse_fx ile: bacaklı döviz tahsilatı (para üstü / kart farkı / bahşiş) bütün grup
+    -- olarak ters kaydedilir (F1 fin.reverse tek bacağı crm_guard_fin_pair ile reddeder) ve dağıtılmış bahşiş emaneti eksiye
+    -- düşecekse escrow_would_go_negative ile durur (talep bekliyor kalır). Grubun bir bacağı ters kaydedilince diğerleri atlanır.
+    v_fx := to_regprocedure('fin.reverse_fx(jsonb)') is not null;
     for m in
       select q.* from fin.movement q
        where q.booking_id = b.id and q.kind = any(fin._counted_kinds()) and q.kind <> 'refund'
          and not exists (select 1 from fin.movement z where z.reverses_id = q.id)
        order by q.business_date, q.created_at, q.id
     loop
-      v := fin.reverse(jsonb_build_object('movement_id', m.id, 'reason', v_label,
-             'client_key', public.uuid_generate_v5(fin._ns(), 'void:' || c.id::text || ':' || m.id::text)));
-      v_ids := v_ids || ((v -> 'movement' ->> 'id')::uuid);
+      continue when exists (select 1 from fin.movement z where z.reverses_id = m.id);
+      v_arg := jsonb_build_object('movement_id', m.id, 'reason', v_label,
+             'client_key', public.uuid_generate_v5(fin._ns(), 'void:' || c.id::text || ':' || m.id::text));
+      if v_fx then
+        execute 'select fin.reverse_fx($1)' into v using v_arg;
+      else
+        v := fin.reverse(v_arg);
+      end if;
+      if jsonb_typeof(v -> 'movements') = 'array' then
+        v_ids := v_ids || array(select (e ->> 'id')::uuid from jsonb_array_elements(v -> 'movements') e);
+      else
+        v_ids := v_ids || ((v -> 'movement' ->> 'id')::uuid);
+      end if;
     end loop;
   else
     for a in select * from fin._cx_alloc(b.id, v_r) loop

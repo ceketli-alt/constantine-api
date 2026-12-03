@@ -21,7 +21,7 @@ import {
   FIN_PG_ENABLED, installFin, uninstallFin, installFx, uninstallFx, loadFinFx, newBooking, finCall, key, istDay, ingestBulletin,
   expectErr, type FinFx, type FinOut,
 } from './fin-pg-helpers.js';
-import { farDay, openCancel, revert, okR } from './fin-cancel-helpers.js';
+import { farDay, openCancel, decide, revert, okR, errOf } from './fin-cancel-helpers.js';
 
 const f = (n: string) => path.join(MIG, n);
 const up34 = () => su(['-f', f('0034_fin_cancel.sql')]);
@@ -68,6 +68,8 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 × F5 akışları (gerçek PG)', () => {
       exists (select 1 from fin.movement r where r.reverses_id = m.id) as reversed
     from fin.movement m where m.booking_id = ${b}::uuid order by m.created_at, m.id`) as any[];
   const live = async (b: string, kind: string) => (await rows(b)).filter((m) => m.kind === kind && !m.reversed);
+  const escrow = (holder: string, boat: string, cur: string) =>
+    suJson<number>(`select fin._escrow_balance('${holder}', '${boat}', '${cur}')`);
   const fxDiffTotal = async (b: string) => {
     const r = await sql.begin(async (tx: any) => {
       await tx`select set_config('request.jwt.claim.sub', ${fx.u.sa}, true)`;
@@ -144,6 +146,51 @@ describe.skipIf(!FIN_PG_ENABLED)('F4 × F5 akışları (gerçek PG)', () => {
     const rf2 = (await live(b, 'refund'))[0];
     expect([rf2.currency, Number(rf2.a), Number(rf2.bc)]).toEqual(['TRY', -1000000, -17896]);
     expect(await fxDiffTotal(b)).toBe(0);
+    expect(drift()).toBe(0);
+  });
+
+  it('X-3: void çok bacaklı tahsilatı grup olarak ters kaydeder; dağıtılmış bahşişte escrow_would_go_negative, talep bekler', async () => {
+    const b = await nb({ price: 3000 });
+    const r = ok(await cfx(fx.u.sa, b, '100', { currency: 'EUR', change: { amount: '2455.42', currency: 'TRY' }, tip: { amount: '10', currency: 'EUR' } }));
+    expect((r.legs as any[]).map((x) => x.kind).sort()).toEqual(['change', 'collection', 'tip']);
+    expect(escrow(fx.u.sa, fx.alpha, 'EUR')).toBeGreaterThanOrEqual(1000);
+    const before = escrow(fx.u.sa, fx.alpha, 'EUR');
+    // bahşiş dağıtıldı → void reddedilir (okunur hata), talep bekliyor kalır, rezervasyon iptal değil
+    const pay = ok(await finCall(sql, fx.u.sa, 'tip_payout', { boat_id: fx.alpha, holder_id: fx.u.sa, currency: 'EUR', amount: String(before / 100),
+      note: 'dağıtıldı', client_key: key() }));
+    const q = okR(await openCancel(sql, fx.u.sa, b, { refund_type: 'void', reason_code: 'duplicate', approve_now: false }));
+    const x = await decide(sql, fx.u.sa, q.request.id, 'approve');
+    expect(errOf(x)).toMatchObject({ code: 'P0001', message: 'escrow_would_go_negative' });
+    expect(status(b)).toBe('confirmed');
+    expect(suJson<string>(`select to_json(status) from fin.cancel_request where id = '${q.request.id}'`)).toBe('pending');
+    // dağıtımı ters kaydet → onay geçer: bütün grup (tahsilat, para üstü, bahşiş) ters kaydedilir
+    ok(await finCall(sql, fx.u.sa, 'reverse_fx', { movement_id: pay.movement.id, reason: 'yanlış dağıtım', client_key: key() }));
+    const a = okR(await decide(sql, fx.u.sa, q.request.id, 'approve'));
+    expect(a.summary.S).toBe(0);
+    expect(status(b)).toBe('cancelled');
+    const all = await rows(b);
+    expect(all.filter((m) => m.kind !== 'reversal').every((m) => m.reversed)).toBe(true);
+    expect(all.filter((m) => m.kind === 'reversal')).toHaveLength(3);
+    expect((a.request.movement_ids as string[]).length).toBe(3);
+    expect(all.filter((m) => m.kind === 'refund' || m.kind === 'forfeit')).toHaveLength(0);
+    expect(escrow(fx.u.sa, fx.alpha, 'EUR')).toBe(before - 1000);
+    // Geri al: void ters kayıtların tersi alınmaz; yalnız durum döner
+    const rv = okR(await revert(sql, fx.u.sa, a.request.id));
+    expect(rv.void_note).toBeTruthy();
+    expect(status(b)).toBe('confirmed');
+    expect(drift()).toBe(0);
+  });
+
+  it('X-3b: void tek bacaklı döviz tahsilatı + kart farklı grup: hepsi ters kaydedilir (kart farkı dahil)', async () => {
+    const b = await nb({ price: 500, currency: 'EUR', rate: 54 });
+    ok(await cfx(fx.u.sa, b, '100', { currency: 'EUR' }));
+    const r = ok(await cfx(fx.u.sa, b, '400', { currency: 'EUR', method: 'card' }));
+    expect((r.legs as any[]).map((x) => x.kind).sort()).toEqual(['card_fee', 'collection']);
+    const q = okR(await openCancel(sql, fx.u.sa, b, { refund_type: 'void', reason_code: 'wrong_entry', approve_now: true }));
+    expect(q.summary.S).toBe(0);
+    const all = await rows(b);
+    expect(all.filter((m) => m.kind !== 'reversal').every((m) => m.reversed)).toBe(true);
+    expect(all.filter((m) => m.kind === 'reversal')).toHaveLength(3);
     expect(drift()).toBe(0);
   });
 
