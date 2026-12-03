@@ -72,6 +72,18 @@ describe.skipIf(!FIN_PG_ENABLED)('F8 hatırlatıcılar (gerçek PG)', () => {
     expect(notes(b)).toEqual([]);
   });
 
+  it('(1b) kapora: fiyatı girilmemiş turda "Tutar: 0,00" yazmaz, fiyat girilmesini ister', async () => {
+    const b = await cBooking(sql, fx, { price: 0, date: '2026-12-13' });
+    remind('remind_unpaid_kapora', '2026-12-01', false, TODAY);
+    const n = notes(b);
+    expect(n.length).toBeGreaterThan(0);
+    for (const x of n) {
+      expect(x.body).toBe('FX FIN — 13.12.2026 tarihinde kapora alınmamış; fiyat girilmemiş.');
+      expect(x.body).not.toContain('0,00');
+    }
+    su(['-c', `delete from public.notifications where dedupe_key like '%${b}%'`]);
+  });
+
   it('(2) kalan: hareketten okunur; tamamı tahsil → yok; geçiş öncesi tur → yok; EUR; hareketsiz eski deposit', async () => {
     const b1 = await cBooking(sql, fx, { price: 3000, date: '2026-12-05' });
     okR(await finCall(sql, fx.A, 'collect_fx', { booking_id: b1, amount: '1000', method: 'cash', client_key: key() }));

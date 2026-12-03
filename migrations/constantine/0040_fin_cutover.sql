@@ -852,8 +852,10 @@ begin
                        else bk.payment_status::text = 'pending' end
             order by bk.date, bk.id loop
     v_cand := v_cand + 1;
-    v_body := coalesce(b.guest_name, '(isimsiz)') || ' — ' || to_char(b.date, 'DD.MM.YYYY') || ' tarihinde kapora alınmamış. Tutar: '
-              || fin._fmt_money(fin._due_minor(b), b.currency);
+    -- 3 Ara prova: canlıdaki 3 adayın üçü de fiyatsızdı ("Tutar: 0,00"); fiyatsız turda fiyat girilmesi istenir.
+    v_body := coalesce(b.guest_name, '(isimsiz)') || ' — ' || to_char(b.date, 'DD.MM.YYYY') || ' tarihinde kapora alınmamış'
+              || case when coalesce(fin._due_minor(b), 0) <= 0 then '; fiyat girilmemiş.'
+                      else '. Tutar: ' || fin._fmt_money(fin._due_minor(b), b.currency) end;
     v_key := 'kapora_' || b.id::text || '_' || to_char(v_today, 'YYYYMMDD');
     for u in select x from fin._remind_recipients(b.boat_id, array['partner', 'accountant']) x loop
       v_notes := v_notes + 1;
