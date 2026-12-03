@@ -754,7 +754,9 @@ begin
             'kasa_minor', pg.kasa, 'running_minor', pg.running,
             'booking_date', bk.date,
             'guest_name', case when bk.id is not null and (v_admin or public.app_boat_role(bk.boat_id) is not null) then bk.guest_name end,
-            'expense_category', ex.category, 'expense_description', ex.description,
+            -- gider kategorisi / açıklaması yalnız gideri görebilene (P7 crm_expenses_sel ile aynı koşul: maaş satırı personelden gizli)
+            'expense_category', case when ex_vis.ok then ex.category end,
+            'expense_description', case when ex_vis.ok then ex.description end,
             'created_by_name', cp.full_name,
             'counterpart_label', (select string_agg(fin._kasa_label(xa), ', ' order by x.created_at)
                                     from fin.movement x join fin.account xa on xa.id = x.account_id
@@ -764,6 +766,12 @@ begin
            from pg join fin.movement m on m.id = pg.id
            left join public.bookings bk on bk.id = m.booking_id
            left join public.expenses ex on ex.id = m.expense_id
+           left join lateral (select ex.id is not null and (
+                  coalesce(public.app_is_admin(), false)
+                  or ex.boat_id = any (public.app_boat_ids_with('{partner,accountant}'::public.boat_role[]))
+                  or (ex.boat_id = any (public.app_expense_staff_boat_ids())
+                      and not coalesce(lower(btrim(ex.category)) = any (public.app_salary_categories()), false))
+                  or ex.created_by = public.app_active_uid()) as ok) ex_vis on true
            left join public.profiles cp on cp.id = m.created_by
           where pg.rn <= v_limit), '[]'::jsonb),
          (select count(*) from pg),
