@@ -22,7 +22,7 @@ vi.mock('../cron-scheduler.js', async (o) => ({ ...(await o<object>()), startCro
 vi.mock('../mailcow-reply-poller.js', async (o) => ({ ...(await o<object>()), startMailcowReplyPoller: () => {}, stopMailcowReplyPoller: () => {} }));
 
 const KEYS = ['OWNER_LAYER', 'RLS_MODE', 'RLS_FN_CHECKS', 'RLS_RPC_CHECKS', 'RLS_ENFORCE_TABLES', 'RPC_ALLOWLIST', 'AUTH_2FA', 'DATABASE_URL',
-  'FIN_LEDGER', 'FIN_CONFLICT', 'RLS_SHADOW_SAMPLE'] as const;
+  'FIN_LEDGER', 'FIN_CONFLICT', 'RLS_SHADOW_SAMPLE', 'FIN_CANCEL'] as const;
 const saved: Record<string, string | undefined> = {};
 
 describe.skipIf(!FIN_PG_ENABLED)('F3 uçtan uca (server.ts + PG, FIN_CONFLICT=on, RLS_MODE=shadow)', () => {

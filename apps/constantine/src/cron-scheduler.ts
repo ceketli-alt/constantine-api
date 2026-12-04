@@ -22,6 +22,7 @@ import { runWeeklyTrendDigest } from './cron-weekly-digest.js';
 import { runOpsDailyDigest } from './daily-digest.js';
 import { runPartnerCalendarSync } from './partner-calendar-sync.js';
 import { runConstantineSync } from './constantine-sync.js';
+import { runFxFetch, type FxTrigger } from './fin/fx-fetch.js';
 
 let warmupTask: ScheduledTask | null = null;
 let scoresTask: ScheduledTask | null = null;
@@ -34,6 +35,33 @@ let opsEveningDigestTask: ScheduledTask | null = null;
 let notifCleanupTask: ScheduledTask | null = null;
 let partnerSyncTask: ScheduledTask | null = null;
 let constantineSyncTask: ScheduledTask | null = null;
+// SPEC-FIN F5 (PARCA-F5 §5.3): yalnız FIN_FX=on iken
+let fxMorningTask: ScheduledTask | null = null;
+let fxAfternoonTask: ScheduledTask | null = null;
+let fxStartupTimer: ReturnType<typeof setTimeout> | null = null;
+/** Açılış yetişme çekimi: son başarılı çekim bundan eskiyse (ya da hiç yoksa) çekilir. */
+export const FX_STARTUP_DELAY_MS = 30_000;
+export const FX_STARTUP_MAX_AGE_MS = 3 * 3600_000;
+
+/** TCMB kur çekimi (sales.cron_enabled'a bağlı değil, S-15; kayıt fin.fx_fetch_log, writeLastRun yok). Asla throw etmez. */
+export async function runFxTick(trigger: FxTrigger): Promise<void> {
+  await runFxFetch(async (payload) => {
+    const r = await sql`SELECT fin.fx_ingest(${JSON.stringify(payload)}::text::jsonb) AS r`;
+    return (r[0]?.r ?? null) as Record<string, unknown> | null;
+  }, { trigger });
+}
+
+async function fxStartupCatchUp(): Promise<void> {
+  try {
+    const r = await sql`SELECT max(attempted_at) AS t FROM fin.fx_fetch_log WHERE ok`;
+    const t = r[0]?.t ? new Date(r[0].t as string).getTime() : 0;
+    if (t > 0 && Date.now() - t < FX_STARTUP_MAX_AGE_MS) return;
+  } catch {
+    console.error('[fin] fx startup check failed (0036 uygulanmamış olabilir)');
+    return;
+  }
+  await runFxTick('startup');
+}
 
 async function loadCronEnabled(): Promise<boolean> {
   try {
@@ -301,7 +329,51 @@ export async function runRecurringTick(): Promise<{ ok: true; tasks?: number; ex
   return { ok: true, tasks, expenses };
 }
 
-export function startCronScheduler(): void {
+// ─────────────────────────────────────────────────────────────────────────────
+// F8 (PARCA-F8 §5.9): hatırlatıcılar — yalnız FIN_CUTOVER_DATE açıkken. fin.remind_* (0040) kalan tutarı hareketten okur ve
+// YALNIZ uygulama içi bildirim yazar (public.notify_unique). Asla throw etmez; log yalnız sayı.
+// ─────────────────────────────────────────────────────────────────────────────
+let cutoverDailyTask: ScheduledTask | null = null;
+let cutoverAlertTask: ScheduledTask | null = null;
+let cutoverMissingLogged = false;
+
+async function cutoverInstalled(): Promise<boolean> {
+  const [r] = await sql`SELECT to_regprocedure('fin.remind_outstanding(date,boolean,date)') IS NOT NULL AS ok`;
+  if (r?.ok === true) return true;
+  if (!cutoverMissingLogged) { cutoverMissingLogged = true; console.error('[fin] reminders: 0040 uygulanmamış'); }
+  return false;
+}
+
+/** Günlük (09:00 İstanbul): kapora bekleniyor + tahsil edilmemiş kalan. */
+export async function runCutoverReminders(cutover: string): Promise<{ kapora: number; outstanding: number } | null> {
+  try {
+    if (!(await cutoverInstalled())) return null;
+    const [r] = await sql`SELECT fin.remind_unpaid_kapora(${cutover}::date, false) AS k, fin.remind_outstanding(${cutover}::date, false) AS o`;
+    const kapora = Number((r?.k as any)?.inserted ?? 0);
+    const outstanding = Number((r?.o as any)?.inserted ?? 0);
+    if (kapora + outstanding > 0) console.log(`[fin] reminders kapora=${kapora} outstanding=${outstanding}`);
+    return { kapora, outstanding };
+  } catch (e: any) {
+    console.error(`[fin] reminders error code=${String(e?.code ?? 'unknown').slice(0, 5)}`);
+    return null;
+  }
+}
+
+/** 5 dakikada bir: tur başı / bitişe yakın bakiye uyarısı. */
+export async function runCutoverAlerts(cutover: string): Promise<number | null> {
+  try {
+    if (!(await cutoverInstalled())) return null;
+    const [r] = await sql`SELECT fin.remind_collection_alerts(${cutover}::date, false) AS a`;
+    const n = Number((r?.a as any)?.inserted ?? 0);
+    if (n > 0) console.log(`[fin] reminders alerts=${n}`);
+    return n;
+  } catch (e: any) {
+    console.error(`[fin] reminders alerts error code=${String(e?.code ?? 'unknown').slice(0, 5)}`);
+    return null;
+  }
+}
+
+export function startCronScheduler(opts: { finFx?: boolean; finCutover?: string | null } = {}): void {
   if (warmupTask || scoresTask) {
     console.warn('[cron-scheduler] already started');
     return;
@@ -380,6 +452,39 @@ export function startCronScheduler(): void {
   console.log('  - lead_scores cleanup: cron("0 1 * * *", UTC = TR 04:00) — lead başına son 20 snapshot tut');
   console.log('  - partner-calendar-sync: cron("*/10 * * * *", UTC) — agency_only tekneler freeBusy → boat_busy_slots');
   console.log('  - constantine-sync: cron("5-59/10 * * * *", UTC) — sync_enabled tekneler çift-yön (Simon)');
+
+  // SPEC-FIN F5: TCMB kur çekimi — yalnız FIN_FX=on (kapalıyken bu blok yok: iş, log satırı, zamanlayıcı yok).
+  // 10:00 önceki günün bülteni (bugünün kuru), 15:45 bugünün bülteni (yarının kuru); İstanbul saati.
+  if (opts.finFx === true) {
+    fxMorningTask = cron.schedule('0 10 * * *', () => {
+      runFxTick('cron').catch((e) => console.error('[cron-scheduler] fx-morning unhandled:', e?.message));
+    }, { timezone: 'Europe/Istanbul' });
+    fxAfternoonTask = cron.schedule('45 15 * * *', () => {
+      runFxTick('cron').catch((e) => console.error('[cron-scheduler] fx-afternoon unhandled:', e?.message));
+    }, { timezone: 'Europe/Istanbul' });
+    fxStartupTimer = setTimeout(() => {
+      fxStartupTimer = null;
+      fxStartupCatchUp().catch((e) => console.error('[cron-scheduler] fx-startup unhandled:', e?.message));
+    }, FX_STARTUP_DELAY_MS);
+    fxStartupTimer.unref?.();
+    console.log('  - fx-morning (TCMB kur): cron("0 10 * * *", Europe/Istanbul)');
+    console.log('  - fx-afternoon (TCMB kur): cron("45 15 * * *", Europe/Istanbul)');
+  }
+
+  // SPEC-FIN F8 (cutover-reminders): yalnız FIN_CUTOVER_DATE açık (kapalıyken bu blok yok: iş, log satırı yok).
+  // sales.cron_enabled'a bağlı değil (F5 TCMB işi deseni). Yalnız uygulama içi bildirim.
+  if (typeof opts.finCutover === 'string' && opts.finCutover !== '') {
+    const C = opts.finCutover;
+    cutoverDailyTask = cron.schedule('0 9 * * *', () => {
+      runCutoverReminders(C).catch(() => console.error('[fin] reminders unhandled'));
+    }, { timezone: 'Europe/Istanbul' });
+    cutoverAlertTask = cron.schedule('*/5 * * * *', () => {
+      runCutoverAlerts(C).catch(() => console.error('[fin] reminders alerts unhandled'));
+    }, { timezone: 'Europe/Istanbul' });
+    console.log('  - fin-reminders (kapora + kalan): cron("0 9 * * *", Europe/Istanbul)');
+    console.log('  - fin-reminders (tur uyarısı): cron("*/5 * * * *", Europe/Istanbul)');
+  }
+  // cutover-reminders sonu
 }
 
 export function stopCronScheduler(): void {
@@ -394,5 +499,10 @@ export function stopCronScheduler(): void {
   if (notifCleanupTask) { notifCleanupTask.stop(); notifCleanupTask = null; }
   if (partnerSyncTask) { partnerSyncTask.stop(); partnerSyncTask = null; }
   if (constantineSyncTask) { constantineSyncTask.stop(); constantineSyncTask = null; }
+  if (fxMorningTask) { fxMorningTask.stop(); fxMorningTask = null; }
+  if (fxAfternoonTask) { fxAfternoonTask.stop(); fxAfternoonTask = null; }
+  if (fxStartupTimer) { clearTimeout(fxStartupTimer); fxStartupTimer = null; }
+  if (cutoverDailyTask) { cutoverDailyTask.stop(); cutoverDailyTask = null; }
+  if (cutoverAlertTask) { cutoverAlertTask.stop(); cutoverAlertTask = null; }
   console.log('[cron-scheduler] stopped');
 }

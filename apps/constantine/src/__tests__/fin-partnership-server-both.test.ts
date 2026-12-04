@@ -29,7 +29,7 @@ vi.mock('../campaign-worker.js', async (o) => ({ ...(await o<object>()), startCa
 vi.mock('../cron-scheduler.js', async (o) => ({ ...(await o<object>()), startCronScheduler: () => {}, stopCronScheduler: () => {} }));
 vi.mock('../mailcow-reply-poller.js', async (o) => ({ ...(await o<object>()), startMailcowReplyPoller: () => {}, stopMailcowReplyPoller: () => {} }));
 
-const KEYS = ['OWNER_LAYER', 'RLS_MODE', 'RLS_FN_CHECKS', 'RLS_RPC_CHECKS', 'RPC_ALLOWLIST', 'AUTH_2FA', 'CORS_ORIGINS', 'FIN_LEDGER', 'FIN_PARTNERSHIP'] as const;
+const KEYS = ['OWNER_LAYER', 'RLS_MODE', 'RLS_FN_CHECKS', 'RLS_RPC_CHECKS', 'RPC_ALLOWLIST', 'AUTH_2FA', 'CORS_ORIGINS', 'FIN_LEDGER', 'FIN_PARTNERSHIP', 'FIN_CANCEL'] as const;
 const savedEnv: Record<string, string | undefined> = {};
 for (const k of KEYS) { savedEnv[k] = process.env[k]; delete process.env[k]; }
 process.env.FIN_PARTNERSHIP = 'on';

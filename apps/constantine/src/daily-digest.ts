@@ -41,6 +41,7 @@ import {
   type BoatOccupancy,
 } from './digest-render.js';
 import { topCanonicalCategories } from './expense-categories.js';
+import { finKasaOn } from './fin/flags.js';
 
 const OPS_SENDER_EMAIL = process.env.OPS_SENDER_EMAIL ?? 'ops@send.constantineyachts.com';
 const OPS_SENDER_NAME = process.env.OPS_SENDER_NAME ?? 'Constantine Operasyon';
@@ -358,7 +359,18 @@ export async function fetchMonthlyFinancials(boatIds: string[], dateIso: string)
     let expenseTry = 0;
     let topCategories: Array<{ category: string; amount_try: number }> = [];
     try {
-      const exp = await sql<Array<{ total: string }>>`
+      // PARCA-F7 §5.7 (S-13): FIN_KASA açıkken teknesiz (Merkez) gider ortak / muhasebeci özetine girmez (yalnız yönetici ve
+      // "tüm tekneler"). Kapalıyken iki sorgu metni BİREBİR bugünkü (ayrı dal; postgres.js parça birleştirmesi metni değiştirmesin).
+      const merkezOut = finKasaOn();
+      const exp = merkezOut
+        ? await sql<Array<{ total: string }>>`
+        SELECT COALESCE(SUM(amount_try), 0) AS total
+        FROM expenses
+        WHERE date >= ${monthStart} AND date <= ${dateIso}
+          AND status = 'approved'
+          AND boat_id IN ${sql(boatIds)}
+      `
+        : await sql<Array<{ total: string }>>`
         SELECT COALESCE(SUM(amount_try), 0) AS total
         FROM expenses
         WHERE date >= ${monthStart} AND date <= ${dateIso}
@@ -366,7 +378,16 @@ export async function fetchMonthlyFinancials(boatIds: string[], dateIso: string)
           AND (boat_id IS NULL OR boat_id IN ${sql(boatIds)})
       `;
       expenseTry = Number(exp[0]?.total ?? 0);
-      const cats = await sql<Array<{ category: string; total: string }>>`
+      const cats = merkezOut
+        ? await sql<Array<{ category: string; total: string }>>`
+        SELECT category, COALESCE(SUM(amount_try), 0) AS total
+        FROM expenses
+        WHERE date >= ${monthStart} AND date <= ${dateIso}
+          AND status = 'approved'
+          AND boat_id IN ${sql(boatIds)}
+        GROUP BY category
+      `
+        : await sql<Array<{ category: string; total: string }>>`
         SELECT category, COALESCE(SUM(amount_try), 0) AS total
         FROM expenses
         WHERE date >= ${monthStart} AND date <= ${dateIso}

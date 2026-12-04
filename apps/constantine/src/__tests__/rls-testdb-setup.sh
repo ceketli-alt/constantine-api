@@ -140,6 +140,50 @@ create_db() {
   psql_su -d postgres -c "CREATE DATABASE $DB OWNER constantine_user TEMPLATE template0 ENCODING 'UTF8'"
   psql_su -d "$DB" -c "ALTER SCHEMA public OWNER TO constantine_user"
   PGOPTIONS="-c client_min_messages=error" psql_su -d "$DB" -f "$SCHEMA" >/dev/null
+  # F5: döküm 0036 taşıyorsa fin.currency BOŞ gelir (yalnız şema) ve bookings.currency FK'si fikstür INSERT'ini reddederdi →
+  # fikstürlerden ÖNCE kaldırılır (apply_owner_migrations'taki blok yarım kalmış test koşusunu da temizler).
+  drop_fx_layer
+}
+
+# 3 Ara 2026 (F5): 0036 canlıya alınınca döküm fin.currency / fin.setting / fin.fx_* tablolarını, para birimi FK'lerini,
+# fin.movement'ın F5 sütunlarını ve acente onayı gövdesinin 0036 halini taşır. Testler F5'i KENDİSİ kurar/kaldırır
+# (fin-pg-helpers installFx/uninstallFx) ve F5'siz tabana göre yazıldı: önce 0036 down (fin_drop_ok=1: dökümde satır yok;
+# para birimi ve F5 hareketi koşulları dökümde tetiklenmez; S4-1 gövdesi döküm metninden geri takılır). 0029 down 0036
+# kuruluyken durduğu için F1 dalından ÖNCE; F6/F3 dallarından bağımsız.
+# 3 Ara 2026 (F7): 0038/0039 canlıya alınınca döküm fin.account / fin.count / ... , fin.movement'ın kasa sütunlarını ve
+# public.expenses tetikleyicilerini (boat_id NULL olabilir) taşır. 0036 down 0038 kuruluyken durduğu için ÖNCE 0039 down,
+# 0038 down (fin_drop_ok=1: döküm yalnız şema; tohum hesapları dökümde yok). create_db'de fikstürlerden önce de koşar.
+# 3 Ara 2026 (F8): 0040 canlıya alınınca döküm fin._settlement_lines / geçiş fonksiyonlarını ve fin.settlement_rule.
+# legacy_absorb_to sütununu taşır. 0034/0037/0038 down 0040 kuruluyken durduğu için drop_kasa_layer'ın İLK adımı (create_db →
+# drop_fx_layer → drop_kasa_layer ve apply_owner_migrations → drop_kasa_layer yolları 0040'ı önce düşürür). Döküm yalnız şema:
+# boş-absorb satırı yok → 0040 down durmaz.
+drop_cutover_layer() {
+  local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regprocedure('fin._settlement_lines(uuid,date,date)') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('fin.settlement_rule') AND attname = 'legacy_absorb_to' AND NOT attisdropped)")" = t ]; then
+    echo "[testdb] dökümde F8 geçiş katmanı var → kaldırılıyor (0040 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0040_fin_cutover.down.sql" >/dev/null
+  fi
+}
+
+drop_kasa_layer() {
+  local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
+  drop_cutover_layer
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.account') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_trigger WHERE tgname IN ('fin_expenses_kasa_guard','fin_expenses_kasa_sync','fin_movement_kasa_stamp'))")" = t ]; then
+    echo "[testdb] dökümde F7 kasa katmanı var → kaldırılıyor (0039 down, 0038 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0039_fin_kasa_on.down.sql" >/dev/null
+    if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.account') IS NOT NULL")" = t ]; then
+      PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0038_fin_kasa.down.sql" >/dev/null
+    fi
+  fi
+}
+
+drop_fx_layer() {
+  local mig; mig="$(cd "$(dirname "$0")/../../../../migrations/constantine" && pwd)"
+  drop_kasa_layer
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.currency') IS NOT NULL")" = t ]; then
+    echo "[testdb] dökümde F5 döviz katmanı (0036) var → kaldırılıyor (0036 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0036_fin_fx.down.sql" >/dev/null
+  fi
 }
 
 load_fixtures() {
@@ -210,9 +254,22 @@ apply_owner_migrations() {
   # döküm fin taşıyorsa önce 0030 down, sonra 0029 down ile fin'siz tabana dönülür (şema dökümünde satır yok → güvenli).
   # F6 (0037) canlıya alınınca döküm ortaklık tablolarını / partner_transactions.boat_id'yi taşır: 0029 down 0037'yi
   # görünce durduğu için ÖNCE 0037 down (fin_drop_ok=1: dökümde satır yok). F1'den bağımsız (F6 F1'siz de kurulabilir).
+  # F7 (0038/0039): ortaklık ve döviz bloklarından ÖNCE (0036 down 0038 kuruluyken durur).
+  drop_kasa_layer
   if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.partnership') IS NOT NULL OR to_regclass('fin.settlement_rule') IS NOT NULL OR EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.partner_transactions'::regclass AND attname = 'boat_id' AND NOT attisdropped)")" = t ]; then
     echo "[testdb] dökümde ortaklık katmanı (0037) var → ortaklıksız tabana dönülüyor (0037 down)"
     PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0037_fin_partnership.down.sql" >/dev/null
+  fi
+  # F5 (0036): 0037'den sonra, F4'ten önce (create_db'de fikstürlerden önce de koşar; burada yarım kalmış koşuyu temizler).
+  # 0036 down F4 kuruluyken F4'ün türlerini ve açık biçimli movement_kind_rules'u korur (ortak sözleşme, PARCA-F5 §3.4).
+  drop_fx_layer
+  # F4 (0034/0035) canlıya alınınca döküm fin.cancel_request / fin.change_request taşır ve fin.movement CHECK'lerini
+  # genişletir: F3/F1 dallarından önce (0029 down 0034 kuruluyken durur). Önce 0035 down, sonra 0034 down
+  # (fin_drop_ok=1: döküm yalnız şema, satır yok → güvenli). 0029 down 0034 kuruluyken durur (PARCA-F4 §4.5).
+  if [ "$(psql_su -d "$DB" -At -c "SELECT to_regclass('fin.cancel_request') IS NOT NULL OR to_regclass('fin.change_request') IS NOT NULL")" = t ]; then
+    echo "[testdb] dökümde F4 iptal katmanı var → kaldırılıyor (0035 down, 0034 down)"
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -f "$mig/0035_fin_cancel_on.down.sql" >/dev/null
+    PGOPTIONS="-c client_min_messages=warning" psql_su -d "$DB" -v fin_drop_ok=1 -f "$mig/0034_fin_cancel.down.sql" >/dev/null
   fi
   # F3 (0032/0033) canlıya çıkınca döküm fin.conflict_* de taşır: önce 0033 down + 0032 down (döküm yalnız şema, satır yok →
   # fin_drop_ok güvenli), sonra F1 dalı. 0029 down F3 kuruluyken durur (PARCA-F3 §9 S-17).

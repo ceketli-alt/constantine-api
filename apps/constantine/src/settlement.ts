@@ -27,6 +27,10 @@ import { UUID_RE } from './owner/flag.js';
 import {
   loadSettlementConfig, segmentOf, remapTo, type SettlementConfig, type PartnershipSegment,
 } from './fin/partnership-config.js';
+import { finCancelOn } from './fin/flags.js';
+
+/** PARCA-F4 §5.4: FIN_CANCEL açık mı (süreç başına; server.ts FIN ile aynı çözüm). Kapalıyken iadesiz kapora sorgusu yok. */
+const FIN_CANCEL_ON = finCancelOn();
 
 const CONSTANTINE_BOAT_ID = '222a10f8-6d66-41ec-9162-198d26d84cde';
 const MERT_ID    = '07fb3763-e2ce-4fde-ae29-398b586cdd6f';
@@ -87,6 +91,18 @@ async function requireSettlementAccess(c: Context): Promise<{ userId: string } |
   return { userId: auth.userId };
 }
 
+/** F4 (S5): iptal edilmiş rezervasyonun iadesiz kapora satırı (TL; tutar hareketin TL karşılığı, pay oranı uygulanmamış). */
+export interface ForfeitRow {
+  booking_id: string;
+  /** tur tarihi (rezervasyonun) */
+  date: string;
+  /** kaporayı tutan (hareketin tahsil edeni); boşsa kimsenin cebine yazılmaz (bugünkü boş tahsil eden kuralı) */
+  holder_id: string | null;
+  amount_try: number;
+  total_price_try: number;
+  our_share_try: number;
+}
+
 /** Hesaplaşma girdisi: handleSettlementSnapshot'un üç sorgusunun satırları (sıra sorgudaki gibi). */
 export interface SettlementInput {
   start: string;
@@ -94,6 +110,8 @@ export interface SettlementInput {
   bookings: any[];
   expenses: any[];
   transactions: any[];
+  /** F4 (FIN_CANCEL açık + 0034 kurulu): iadesiz kapora satırları. Yoksa ya da boşsa çıktı bugünküyle birebir aynı. */
+  forfeits?: ForfeitRow[];
 }
 
 /**
@@ -146,7 +164,16 @@ export function computeSettlement(input: SettlementInput, cfg: SettlementConfig 
     (s, e) => s + Number(e.amount_try || 0),
     0,
   );
-  const net_profit_try = gross_revenue_try - expense_try;
+  // F4 (S5, PARCA-F4 §5.4): iadesiz kapora ayrı satır, nete dahil; pay oranı (our_share / total_price) uygulanır.
+  const forfeitIn = input.forfeits ?? [];
+  const hasF = forfeitIn.length > 0;
+  const forfeitShares = forfeitIn.map((f) => {
+    const total = Number(f.total_price_try || 0);
+    const ratio = total > 0 ? Number(f.our_share_try || 0) / total : 1;
+    return { row: f, ratio, share: Number(f.amount_try || 0) * ratio };
+  });
+  const forfeit_try = forfeitShares.reduce((s, f) => s + f.share, 0);
+  const net_profit_try = hasF ? gross_revenue_try - expense_try + forfeit_try : gross_revenue_try - expense_try;
 
   // Referans bilgi: acente kanalıyla giden hacim
   const agency_volume_try = bookings
@@ -157,7 +184,9 @@ export function computeSettlement(input: SettlementInput, cfg: SettlementConfig 
   const segNet = segments.map((seg) => {
     const g = paidBookings.filter((b) => segOf(asIso(b.date)) === seg).reduce((s, b) => s + Number(b.our_share_try || 0), 0);
     const x = expenses.filter((e) => segOf(asIso(e.date)) === seg).reduce((s, e) => s + Number(e.amount_try || 0), 0);
-    return g - x;
+    // F4: iadesiz kaporanın payı kendi tarihinin parçasının netine girer (parça dışıysa yalnız özette).
+    const f = hasF ? forfeitShares.filter((r) => segOf(asIso(r.row.date)) === seg).reduce((t, r) => t + r.share, 0) : 0;
+    return hasF ? g - x + f : g - x;
   });
   const profit_share = partnerDefs.map((p) => {
     let acc: number | null = null;
@@ -226,15 +255,25 @@ export function computeSettlement(input: SettlementInput, cfg: SettlementConfig 
   }
 
   const allCollectorParts = paidBookings.flatMap(collectorParts);
+  // F4: iadesiz kapora payı kaporayı tutanın (o günün ortağına eşlenmiş) cebine giren; boş / eşlenemeyen → kimseye.
+  const forfeitParts = forfeitShares.flatMap((f) => {
+    const to = remap(f.row.holder_id, asIso(f.row.date));
+    return to ? [{ collector_id: to, amount: f.share }] : [];
+  });
 
   // Partner detayları — herkes aynı format, kasa kavramı yok
   const partners = partnerDefs.map((p) => {
     const partnerShare =
       profit_share.find((ps) => ps.partner_id === p.id)?.amount_try ?? 0;
 
-    const collected = allCollectorParts
-      .filter((c) => c.collector_id === p.id)
-      .reduce((s, c) => s + c.amount, 0);
+    const forfeitPocket = hasF
+      ? forfeitParts.filter((c) => c.collector_id === p.id).reduce((s, c) => s + c.amount, 0)
+      : 0;
+    const collected = hasF
+      ? allCollectorParts.filter((c) => c.collector_id === p.id).reduce((s, c) => s + c.amount, 0) + forfeitPocket
+      : allCollectorParts
+        .filter((c) => c.collector_id === p.id)
+        .reduce((s, c) => s + c.amount, 0);
     // expense: ortak dışındaki kullanıcıların kayıtları o günün absorb kişisine (sabit yolda Caner) remap edilir
     const expense_paid = expenses
       .filter((e) => remap(e.created_by, asIso(e.date)) === p.id)
@@ -264,6 +303,7 @@ export function computeSettlement(input: SettlementInput, cfg: SettlementConfig 
       profit_share_try: round2(partnerShare),
       expense_paid_from_pocket_try: round2(expense_paid),
       collected_to_pocket_try: round2(collected),
+      ...(hasF ? { forfeit_to_pocket_try: round2(forfeitPocket) } : {}),
       earned_try: round2(earned),
       received_from_partners_try: round2(received_from_partners),
       paid_to_partners_try: round2(paid_to_partners),
@@ -362,6 +402,7 @@ export function computeSettlement(input: SettlementInput, cfg: SettlementConfig 
       unpaid_booking_count: unpaid_bookings.length,
       total_booking_count: bookings.length,
       expense_count: expenses.length,
+      ...(hasF ? { forfeit_try: round2(forfeit_try), forfeit_count: forfeitIn.length } : {}),
     },
     profit_share,
     partners,
@@ -377,6 +418,12 @@ export function computeSettlement(input: SettlementInput, cfg: SettlementConfig 
       occurred_at: asIso(t.occurred_at),
       note: t.note,
     })),
+    ...(hasF ? {
+      forfeits: forfeitShares.map((f) => ({
+        booking_id: f.row.booking_id, date: asIso(f.row.date), holder_id: f.row.holder_id,
+        amount_try: round2(f.share), ratio: f.ratio,
+      })),
+    } : {}),
   };
   if (!cfg.meta) return body;
 
@@ -463,7 +510,9 @@ export async function handleSettlementSnapshot(c: Context) {
       ORDER BY pt.occurred_at ASC
     `;
 
-    return c.json(computeSettlement({ start, end, bookings, expenses, transactions }));
+    // F4: FIN_CANCEL kapalıyken sorgu yok ve girdide forfeits anahtarı yok (gövde birebir bugünkü).
+    const forfeits = FIN_CANCEL_ON ? await loadForfeits(CONSTANTINE_BOAT_ID, start, end) : undefined;
+    return c.json(computeSettlement({ start, end, bookings, expenses, transactions, ...(forfeits ? { forfeits } : {}) }));
   } catch (e: any) {
     console.error('settlement-snapshot error:', e);
     return c.json({ error: e?.message || 'snapshot error' }, 500);
@@ -619,8 +668,46 @@ export async function loadSettlementInput(boatId: string, start: string, end: st
       AND (pt.boat_id = ${boatId}::uuid OR (pt.boat_id IS NULL AND ${boatId}::uuid = ${CONSTANTINE_BOAT_ID}::uuid))
     ORDER BY pt.occurred_at ASC
   `;
-  return { start, end, bookings, expenses, transactions };
+  const forfeits = FIN_CANCEL_ON ? await loadForfeits(boatId, start, end) : undefined;
+  return { start, end, bookings, expenses, transactions, ...(forfeits ? { forfeits } : {}) };
 }
+
+/**
+ * PARCA-F4 §5.4 — iadesiz kapora satırları: yalnız iptal edilmiş rezervasyon, tekne, tur tarihi aralıkta ve milat sonrası,
+ * ters kaydı olmayan forfeit. TL karşılığı hareketin amount_try_minor'undan (çevirme SQL'de yapılmış; TS yalnız payı çarpar).
+ */
+export const FORFEITS_SQL = `
+  SELECT m.booking_id::text AS booking_id, bk.date::text AS date, m.holder_profile_id::text AS holder_id,
+         (m.amount_try_minor::numeric / 100) AS amount_try, bk.total_price_try, bk.our_share_try
+    FROM fin.movement m JOIN public.bookings bk ON bk.id = m.booking_id
+   WHERE m.kind = 'forfeit' AND NOT EXISTS (SELECT 1 FROM fin.movement r WHERE r.reverses_id = m.id)
+     AND bk.status = 'cancelled' AND bk.boat_id = $1::uuid AND bk.date BETWEEN $2::date AND $3::date
+     AND bk.date >= fin._cx_milat()
+   ORDER BY bk.date, m.created_at, m.id`;
+
+/** 0034 kurulu mu (süreç başına; yalnız `true` önbelleğe yazılır). */
+let cancelInstalled = false;
+let cancelMissingLogged = false;
+export async function loadForfeits(boatId: string, start: string, end: string): Promise<ForfeitRow[] | undefined> {
+  if (!cancelInstalled) {
+    const [r] = await sql`SELECT to_regclass('fin.cancel_request') IS NOT NULL AS ok`;
+    if (r?.ok !== true) {
+      if (!cancelMissingLogged) {
+        cancelMissingLogged = true;
+        console.error('[fin] FIN_CANCEL=on ama 0034 uygulanmamış → iadesiz kapora okunmaz');
+      }
+      return undefined;
+    }
+    cancelInstalled = true;
+  }
+  const rows = await sql.unsafe(FORFEITS_SQL, [boatId, start, end]);
+  return (rows as any[]).map((r) => ({
+    booking_id: String(r.booking_id), date: String(r.date).slice(0, 10), holder_id: r.holder_id ?? null,
+    amount_try: Number(r.amount_try), total_price_try: Number(r.total_price_try || 0), our_share_try: Number(r.our_share_try || 0),
+  }));
+}
+/** Yalnız testler için. */
+export function _resetCancelReady(): void { cancelInstalled = false; cancelMissingLogged = false; }
 
 /** 0037 kurulu mu (süreç başına; yalnız `true` önbelleğe yazılır). */
 let partnershipInstalled = false;

@@ -25,7 +25,7 @@ vi.mock('../cron-scheduler.js', async (o) => ({ ...(await o<object>()), startCro
 vi.mock('../mailcow-reply-poller.js', async (o) => ({ ...(await o<object>()), startMailcowReplyPoller: () => {}, stopMailcowReplyPoller: () => {} }));
 
 const KEYS = ['OWNER_LAYER', 'RLS_MODE', 'RLS_FN_CHECKS', 'RLS_RPC_CHECKS', 'RLS_ENFORCE_TABLES', 'RPC_ALLOWLIST', 'AUTH_2FA', 'DATABASE_URL',
-  'FIN_LEDGER', 'FIN_PARTNERSHIP'] as const;
+  'FIN_LEDGER', 'FIN_PARTNERSHIP', 'FIN_CANCEL'] as const;
 const saved: Record<string, string | undefined> = {};
 const CONSTANTINE = '222a10f8-6d66-41ec-9162-198d26d84cde';
 const [M, Hh] = [PSHIP_PARTNERS[0].id, PSHIP_PARTNERS[1].id];

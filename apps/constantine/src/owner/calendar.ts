@@ -89,6 +89,20 @@ let ops: CalendarOps = defaultCalendarOps;
 /** Test için: null → varsayılan. */
 export function _setCalendarOps(o: CalendarOps | null): void { ops = o ?? defaultCalendarOps; }
 
+/**
+ * PARCA-F4 §5.2 (S-18): iptal / Geri al işlemi COMMIT edildikten SONRA rezervasyonun takvim durumu (owner undo ile aynı
+ * karar: iptal edilmiş → etkinlik silinir + damgalar boşalır; onaylı → açılır / güncellenir; tekne bağlı değil → atlanır).
+ * Hata yutulur: dönüş ok:false + error_code (kişisel veri yok). Testte _setCalendarOps ile sahte.
+ */
+export async function syncBookingCalendar(bookingId: string): Promise<CalendarResult> {
+  try {
+    const r = await ops.upsertBooking(bookingId);
+    return { booking_id: bookingId, action: 'upsert', ok: true, ...(r.skipped ? { skipped: r.skipped } : {}), ...(r.event_removed ? { event_removed: true } : {}) };
+  } catch (e) {
+    return { booking_id: bookingId, action: 'upsert', ok: false, error_code: errCode(e) };
+  }
+}
+
 interface BatchSide {
   side_effects?: { calendar?: { delete?: Array<Record<string, unknown>>; upsert?: unknown[] } };
   calendar?: Array<{ results?: CalendarResult[] }>;

@@ -78,6 +78,7 @@ import { registerOwnerRoutes } from './owner/routes.js';
 import { logDenied, ownerGuardConstraint } from './owner/denied.js';
 import { parseFinFlags } from './fin/flags.js';
 import { registerFinRoutes } from './fin/routes.js';
+import { handleCutoverSnapshot, cutoverReady } from './fin/cutover.js';
 import { UUID_RE as FIN_UUID_RE } from './owner/flag.js';
 import { clientBatchHeader } from './rest.js';
 import { writePasswordHash } from './auth.js';
@@ -405,6 +406,9 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
   // (0020 RPC'si booking'i talep hâlâ pending iken yazar). Bayrak kapalıyken null: ek sorgu yok.
   const conflictReq = FIN.conflict && fn === 'approve_agency_request' && typeof params.p_request_id === 'string'
     && FIN_UUID_RE.test(params.p_request_id) ? params.p_request_id.toLowerCase() : null;
+  // SPEC-FIN F5 (PARCA-F5 §3.3, S4-1): onaylanan acente talebinin rezervasyonu talebin para birimiyle (€) ve TCMB değerleme
+  // kuruyla açılsın. Bayrak kapalıyken GUC yok → 0036 gövdesi sütun varsayılanlarını (TRY / 1 / 0) yazar (bugünkü satır).
+  const fxAgency = FIN.fx && fn === 'approve_agency_request';
   const argList = argNames.map((n, i) => `"${n}" => $${i + 1}`).join(', ');
   const sqlText = `SELECT public."${fn}"(${argList}) AS result`;
   const ctx: { userId?: string; role: string; email?: string; jwt?: string; clientBatch?: string } =
@@ -421,6 +425,7 @@ app.post('/rest/v1/rpc/:fn', async (c) => {
         await applyRpcChecks(tx as any, rpcChecks, rlsCfg, auth, fn, params, rpcIsSA);
       }
       if (conflictReq) await (tx as any)`SELECT set_config('cy.fin_conflict_request', ${conflictReq}, true)`;
+      if (fxAgency) await (tx as any)`SELECT set_config('cy.fin_fx_agency', 'EUR', true)`;
       const rows = await (tx as any).unsafe(sqlText, argNames.map((n) => params[n]));
       const result = rows[0]?.result;
       // PostgREST: skaler ya da array dönebilir
@@ -719,7 +724,12 @@ app.post('/functions/v1/constantine-sync-run', (c) => handleConstantineSyncRun(c
 
 // Settlement (Hesaplaşma) — CONSTANTINE teknesi için ortak hesap kitap
 // SPEC-FIN §9 / PARCA-F6 §4.8: FIN_PARTNERSHIP açıkken aynı yollar tekne parametreli işleyicilere bağlanır (rota listesi aynı).
-if (FIN.partnership) {
+// PARCA-F8 §5.8: FIN_CUTOVER_DATE açıkken (⇒ FIN_PARTNERSHIP) hesaplaşma geçiş işleyicisine (dönem < geçiş → F6 aynen).
+if (FIN.cutover) {
+  const C = FIN.cutover;
+  app.post('/functions/v1/settlement-snapshot', (c) => handleCutoverSnapshot(c, C));
+  app.post('/functions/v1/settlement-transfer', (c) => handlePartnershipTransfer(c));
+} else if (FIN.partnership) {
   app.post('/functions/v1/settlement-snapshot', (c) => handlePartnershipSnapshot(c));
   app.post('/functions/v1/settlement-transfer', (c) => handlePartnershipTransfer(c));
 } else {
@@ -762,6 +772,50 @@ if (FIN.partnership) {
   );
 }
 
+// PARCA-F4 §5.5: açılışta bir kez 0034 kontrolü (beklemeden; kapalıyken sorgu ve log yok).
+if (FIN.cancel) {
+  void Promise.resolve(sql`SELECT to_regclass('fin.cancel_request') IS NOT NULL AS ok`).then(
+    (r) => (r[0]?.ok === true ? console.log('[fin] cancel=on') : console.error('[fin] FIN_CANCEL=on ama 0034 uygulanmamış')),
+    () => console.error('[fin] cancel kontrolü başarısız'),
+  );
+}
+
+// PARCA-F5 §5.7: açılışta bir kez 0036 kontrolü (beklemeden; kapalıyken sorgu yok).
+if (FIN.fx) {
+  void Promise.resolve(sql`SELECT to_regclass('fin.currency') IS NOT NULL AS ok`).then(
+    (r) => (r[0]?.ok === true ? console.log('[fin] fx=on') : console.error('[fin] FIN_FX=on ama 0036 uygulanmamış → döviz uçları 503')),
+    () => console.error('[fin] fx kontrolü başarısız'),
+  );
+}
+
+// PARCA-F7 §5.6: açılışta bir kez 0038 kontrolü + kasa eşitleme sayısı (beklemeden; kapalıyken sorgu ve log yok).
+if (FIN.kasa) {
+  void Promise.resolve(sql`SELECT to_regclass('fin.account') IS NOT NULL AS ok`).then(
+    (r) => {
+      if (r[0]?.ok !== true) { console.error('[fin] FIN_KASA=on ama 0038 uygulanmamış → kasa uçları 503'); return; }
+      console.log('[fin] kasa=on');
+      return Promise.resolve(sql`SELECT fin.kasa_drift() AS n`).then(
+        (d) => {
+          const n = Number(d[0]?.n ?? 0);
+          if (n > 0) console.error(`[fin] kasa_drift=${n} (fin/kasa/reconcile)`);
+          else console.log('[fin] kasa_drift=0');
+        },
+        () => console.error('[fin] kasa_drift kontrolü başarısız'),
+      );
+    },
+    () => console.error('[fin] kasa kontrolü başarısız'),
+  );
+}
+
+// PARCA-F8 §5.8: açılışta bir kez geçiş hazırlığı (0040 ∧ 0039 ∧ tarih ≥ milat; beklemeden; kapalıyken sorgu ve log yok).
+if (FIN.cutover) {
+  const C = FIN.cutover;
+  void cutoverReady(C).then(
+    (r) => (r.ok ? console.log(`[fin] cutover=${C}`) : console.error(`[fin] FIN_CUTOVER_DATE=${C} ama ${r.reason} → hesaplaşma F6 yolunda`)),
+    () => console.error('[fin] cutover kontrolü başarısız'),
+  );
+}
+
 // Bilinmeyen /functions/v1/<fn> → temiz 404
 app.all('/functions/v1/:fn', (c) => c.json({
   error: 'function_not_found',
@@ -799,7 +853,7 @@ const server = serve({ fetch: app.fetch, port: PORT, hostname: '127.0.0.1' }, ({
   // In-process campaign worker (5s delay → ilk tick)
   startCampaignWorker();
   // Cron scheduler (warmup-tick daily + recompute-scores 15dk)
-  startCronScheduler();
+  startCronScheduler({ finFx: FIN.fx, finCutover: FIN.cutover });
   // Mailcow IMAP reply köprüsü (gated: MAILCOW_REPLY_POLLER_ENABLED)
   startMailcowReplyPoller();
 });
