@@ -3811,7 +3811,7 @@ exports[`off golden: REST ayrıntıları > POST merge + on_conflict [partner] 1`
             "p1",
             "X",
           ],
-          "unsafe": "INSERT INTO "profiles" ("id", "full_name") VALUES ($1, $2) RETURNING *",
+          "unsafe": "INSERT INTO "profiles" ("id", "full_name") VALUES ($1, $2) ON CONFLICT ("id") DO UPDATE SET "full_name" = EXCLUDED."full_name" RETURNING *",
         },
       ],
     },

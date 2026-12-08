@@ -405,7 +405,9 @@ export async function handleRest(c: Context, method: string, table: string): Pro
       const rows = Array.isArray(body) ? body : [body];
       return afterWrite(await withRequestContext(ctx, async (tx) => {
         const params: unknown[] = [];
-        const { sqlText } = buildInsertSQL(table, rows, params, prefer.includes('resolution=ignore-duplicates') ? 'ignore' : undefined);
+        const resolution = prefer.includes('resolution=ignore-duplicates') ? 'ignore'
+          : prefer.includes('resolution=merge-duplicates') ? 'merge' : undefined;
+        const { sqlText } = buildInsertSQL(table, rows, params, resolution, url.searchParams.get('on_conflict'));
         const probe = shadow ? await shadowWriteProbe(tx as any, rlsCfg, { sqlText, params }) : null;
         const inserted = await (tx as any).unsafe(sqlText, params, { simple: false });
         written = inserted;
