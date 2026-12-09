@@ -14,8 +14,7 @@ import {
   buildDeleteSQL,
   buildPatchSQL,
   droppedFilterKeys,
-  buildExistsSQL,
-} from '../pgrst-parser.js';
+  buildExistsSQL, buildInsertSQL } from '../pgrst-parser.js';
 
 function url(path: string): URL {
   return new URL('http://x' + path);
@@ -225,6 +224,41 @@ describe('buildPatchSQL', () => {
     const pq = parseQuery(url('/rest/v1/leads?id=eq.abc'));
     const params: unknown[] = [];
     expect(() => buildPatchSQL('leads', pq, {}, params)).toThrow(/Empty PATCH/);
+  });
+});
+
+describe('buildInsertSQL — upsert (resolution=merge-duplicates + on_conflict)', () => {
+  const row = { name: 'a', subject: 's', body_text: 't' };
+  it('çözüm yoksa düz INSERT', () => {
+    const p: unknown[] = [];
+    expect(buildInsertSQL('email_templates', [row], p).sqlText)
+      .toBe('INSERT INTO "email_templates" ("name", "subject", "body_text") VALUES ($1, $2, $3) RETURNING *');
+    expect(p).toEqual(['a', 's', 't']);
+  });
+  it('merge + on_conflict → ON CONFLICT DO UPDATE, hedef sütun SET dışında', () => {
+    expect(buildInsertSQL('email_templates', [row], [], 'merge', 'name').sqlText).toBe(
+      'INSERT INTO "email_templates" ("name", "subject", "body_text") VALUES ($1, $2, $3)'
+      + ' ON CONFLICT ("name") DO UPDATE SET "subject" = EXCLUDED."subject", "body_text" = EXCLUDED."body_text" RETURNING *');
+  });
+  it('bileşik hedef', () => {
+    expect(buildInsertSQL('unsubscribes', [{ channel: 'email', identifier: 'x', reason: null }], [], 'merge', 'channel, identifier').sqlText)
+      .toContain(' ON CONFLICT ("channel", "identifier") DO UPDATE SET "reason" = EXCLUDED."reason" RETURNING *');
+  });
+  it('yalnız hedef sütunlar varsa DO NOTHING', () => {
+    expect(buildInsertSQL('t', [{ name: 'a' }], [], 'merge', 'name').sqlText).toContain(' ON CONFLICT ("name") DO NOTHING RETURNING *');
+  });
+  it('merge ama on_conflict yok → düz INSERT (eski davranış)', () => {
+    for (const target of [undefined, null, '']) {
+      expect(buildInsertSQL('t', [{ name: 'a', x: 1 }], [], 'merge', target).sqlText).not.toContain('ON CONFLICT');
+    }
+  });
+  it('ignore, on_conflict olsa da DO NOTHING', () => {
+    expect(buildInsertSQL('t', [{ name: 'a', x: 1 }], [], 'ignore', 'name').sqlText).toContain(' ON CONFLICT DO NOTHING RETURNING *');
+  });
+  it('geçersiz hedef sütunu reddedilir (enjeksiyon, JSONB oku)', () => {
+    for (const bad of ['name) DO NOTHING; DROP TABLE x --', 'meta->>a', '"name"', 'a b', ' , ']) {
+      expect(() => buildInsertSQL('t', [{ name: 'a', x: 1 }], [], 'merge', bad)).toThrow();
+    }
   });
 });
 

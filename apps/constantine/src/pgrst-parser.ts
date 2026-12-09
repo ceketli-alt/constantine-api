@@ -382,6 +382,7 @@ export function buildInsertSQL(
   rows: Record<string, unknown>[],
   params: unknown[],
   onConflict?: 'ignore' | 'merge',
+  conflictTarget?: string | null,
 ) {
   if (!rows.length) throw new Error('Empty INSERT');
   const safeTable = identifier(table);
@@ -399,7 +400,22 @@ export function buildInsertSQL(
   }
   let conflict = '';
   if (onConflict === 'ignore') conflict = ' ON CONFLICT DO NOTHING';
-  // 'merge' upsert için açık çağrı (PUT)
+  // 'merge' (Prefer: resolution=merge-duplicates) yalnız `?on_conflict=a,b` verildiyse gerçek upsert olur:
+  // ON CONFLICT (a, b) DO UPDATE SET <gövdedeki diğer sütunlar> = EXCLUDED.<sütun>. Hedef yoksa düz INSERT
+  // (eski davranış; PK'yı bilmiyoruz). Hedef sütunlar düz tanımlayıcı olmalı (JSONB oku yok).
+  if (onConflict === 'merge' && conflictTarget) {
+    const targets = conflictTarget.split(',').map((t) => t.trim()).filter(Boolean);
+    if (!targets.length) throw new Error('on_conflict boş');
+    for (const t of targets) {
+      if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t)) throw new Error(`Geçersiz on_conflict sütunu: ${t}`);
+    }
+    const targetSet = new Set(targets);
+    const sets = cols.filter((c) => !targetSet.has(c)).map((c) => `${identifier(c)} = EXCLUDED.${identifier(c)}`);
+    const targetList = targets.map(identifier).join(', ');
+    conflict = sets.length
+      ? ` ON CONFLICT (${targetList}) DO UPDATE SET ${sets.join(', ')}`
+      : ` ON CONFLICT (${targetList}) DO NOTHING`;
+  }
   return {
     sqlText: `INSERT INTO ${safeTable} (${colList}) VALUES ${valuesFrags.join(', ')}${conflict} RETURNING *`,
     params,
